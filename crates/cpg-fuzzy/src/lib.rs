@@ -259,8 +259,8 @@ impl<'a> FuzzyLowerCtx<'a> {
                     }
                 }
             }
-            "namespace_definition" | "linkage_specification" | "preproc_ifdef" | "preproc_if"
-            | "preproc_else" | "preproc_elif" => {
+            "namespace_definition" | "linkage_specification" | "declaration_list"
+            | "preproc_ifdef" | "preproc_if" | "preproc_else" | "preproc_elif" => {
                 let mut c = n.walk();
                 for ch in n.named_children(&mut c) {
                     self.visit_top_level(ch, parent);
@@ -959,7 +959,11 @@ impl<'a> FuzzyLowerCtx<'a> {
             "expression_statement" => {
                 let mut c = st.walk();
                 let mut cur = prev_cfg.to_vec();
+                let mut is_noreturn = false;
                 for ch in st.named_children(&mut c) {
+                    if is_noreturn_call_stmt(ch, self.src) {
+                        is_noreturn = true;
+                    }
                     if let Some(nid) = self.visit_expr(ch, parent, false) {
                         self.connect_cfg(&cur, nid);
                         if let Some(ctrl) = cdg_ctrl {
@@ -968,7 +972,11 @@ impl<'a> FuzzyLowerCtx<'a> {
                         cur = vec![nid];
                     }
                 }
-                cur
+                if is_noreturn {
+                    Vec::new()
+                } else {
+                    cur
+                }
             }
             "else_clause" | "labeled_statement" => {
                 let mut c = st.walk();
@@ -1591,6 +1599,31 @@ fn estimate_type_size(ty: &str) -> i64 {
         "long" | "uint64_t" | "int64_t" | "double" | "size_t" => 8,
         _ => 1,
     }
+}
+
+fn is_noreturn_call_stmt(n: Node<'_>, src: &[u8]) -> bool {
+    if n.kind() == "call_expression" {
+        if let Some(fn_n) = n.child_by_field_name("function") {
+            let name = std::str::from_utf8(&src[fn_n.start_byte()..fn_n.end_byte()])
+                .unwrap_or("")
+                .trim();
+            return matches!(
+                name,
+                "exit"
+                    | "_exit"
+                    | "_Exit"
+                    | "abort"
+                    | "quick_exit"
+                    | "thrd_exit"
+                    | "pthread_exit"
+                    | "longjmp"
+                    | "siglongjmp"
+                    | "__assert_fail"
+                    | "uv_fatal_error"
+            );
+        }
+    }
+    false
 }
 
 fn classify_raii_kind(ty: &str) -> u8 {

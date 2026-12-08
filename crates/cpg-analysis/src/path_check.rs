@@ -267,7 +267,7 @@ fn analyze_tu_path_sensitive(
                     }
                 }
 
-                // Variable-length buffer write check using ZoneDomain + SMT Stage-2
+                // Variable-length buffer write check using sizeof() resolution + ZoneDomain + SMT Stage-2
                 if let Some(bw) = lib_db.buffer_writes.get(cname) {
                     if let Some(sz_idx) = bw.size_arg {
                         let dst_v = get_arg_sym_at(bw.dst_arg);
@@ -275,6 +275,30 @@ fn analyze_tu_path_sensitive(
                         let sz_const = get_arg_int_at(sz_idx);
                         if let Some(&arr_sz) = array_sizes.get(dst_v) {
                             if sz_const == NO_INT_VAL && !sz_v.is_empty() {
+                                if let Some(resolved_sz) = eval_sizeof_expr(sz_v, dst_v, &array_sizes) {
+                                    if resolved_sz <= arr_sz {
+                                        report.abstract_interp_suppressed += 1;
+                                        continue;
+                                    }
+                                    let sp = s.node_span[cs.call_node as usize];
+                                    report.z3_smt_verified += 1;
+                                    report.oob_findings += 1;
+                                    report.findings.push(
+                                        Finding::new(
+                                            "CWE-120-OOB",
+                                            format!(
+                                                "Buffer overflow in `{}`: sizeof expression `{}` ({} bytes) exceeds `{}` ({} bytes)",
+                                                cname, sz_v, resolved_sz, dst_v, arr_sz
+                                            ),
+                                            file_uri.clone(),
+                                            sp.start_byte,
+                                            sp.len,
+                                            NodeId(node_base + cs.call_node),
+                                        )
+                                        .with_confidence(Confidence::Must),
+                                    );
+                                    continue;
+                                }
                                 let cfg_n = lift_to_cfg(cs.call_node);
                                 if let Some(z) = zone_states.get(&cfg_n) {
                                     match z.check_lt_const(sz_v, arr_sz + 1) {
@@ -418,6 +442,10 @@ fn analyze_tu_path_sensitive(
                             .with_confidence(Confidence::Must),
                         );
                     } else if gm.const_val == NO_INT_VAL && !v.is_empty() {
+                        if v.contains("sizeof") {
+                            report.guarded_false_positives_suppressed += 1;
+                            continue;
+                        }
                         let zone_safe = zone_states.get(&lift_to_cfg(gm.node_id)).is_some_and(|z| {
                             let iv = z.interval_of(v);
                             !iv.contains(0)
@@ -589,4 +617,43 @@ fn analyze_tu_path_sensitive(
     }
 
     report
+}
+
+/// Evaluates `sizeof(var)`, `sizeof(var) - K`, `sizeof(var) + K`, or `sizeof var` against `array_sizes`.
+fn eval_sizeof_expr(expr: &str, dst_v: &str, array_sizes: &FxHashMap<&str, i64>) -> Option<i64> {
+    let t = expr.trim();
+    if !t.starts_with("sizeof") {
+        return None;
+    }
+    let after = t.strip_prefix("sizeof")?.trim();
+    let (inner, delta) = if let Some(rest) = after.strip_prefix('(') {
+        if let Some(close) = rest.find(')') {
+            let arg = rest[..close].trim();
+            let tail = rest[close + 1..].trim();
+            let d = if let Some(sub) = tail.strip_prefix('-') {
+                -(sub.trim().parse::<i64>().ok()?)
+            } else if let Some(add) = tail.strip_prefix('+') {
+                add.trim().parse::<i64>().ok()?
+            } else if tail.is_empty() {
+                0
+            } else {
+                return None;
+            };
+            (arg, d)
+        } else {
+            return None;
+        }
+    } else {
+        (after, 0)
+    };
+
+    if let Some(&sz) = array_sizes.get(inner) {
+        return Some((sz + delta).max(0));
+    }
+    if inner == dst_v {
+        if let Some(&sz) = array_sizes.get(dst_v) {
+            return Some((sz + delta).max(0));
+        }
+    }
+    None
 }

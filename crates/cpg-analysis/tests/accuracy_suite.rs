@@ -215,5 +215,52 @@ void worker2_task() {
     let (_, _, conc_raii, _, _) = run_pipeline(&tmp, &[f4]);
     assert_eq!(conc_raii.deadlocks_detected, 0);
 
+    // 4. Noreturn exit() + sizeof() + C++ namespace declaration_list
+    let f5 = tmp.join("noreturn_sizeof.c");
+    let f6 = tmp.join("ns_cpp.cpp");
+    std::fs::write(
+        &f5,
+        r#"
+#include <stdlib.h>
+#include <string.h>
+void safe_cleanup(int err, int len) {
+    char* p = (char*)malloc(16);
+    char buf[32];
+    if (err) {
+        free(p);
+        exit(1);
+    }
+    memset(buf, 0, sizeof(buf));
+    snprintf(buf, sizeof(buf) - 1, "ok");
+    int x = len / sizeof(buf);
+    (void)x;
+    free(p);
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &f6,
+        r#"
+namespace mylib {
+    class Engine {
+    public:
+        int run(int v) { return v + 1; }
+    };
+    int helper_ns(int x) { return x * 2; }
+}
+"#,
+    )
+    .unwrap();
+
+    let (_, path_nr, _, _, _) = run_pipeline(&tmp, &[f5]);
+    assert_eq!(path_nr.uaf_double_free_findings, 0, "exit(1) must terminate CFG path before second free");
+    assert_eq!(path_nr.oob_findings, 0, "sizeof(buf) must be recognized as safe");
+    assert_eq!(path_nr.div_zero_findings, 0, "sizeof(buf) divisor must be non-zero");
+
+    let (_, _, _, _, g_ns) = run_pipeline(&tmp, &[f6]);
+    let fn_cnt = cpg_core::algo::count_nodes_by_kind(&g_ns, cpg_core::NodeKind::FunctionDecl);
+    assert!(fn_cnt >= 2, "C++ namespace declaration_list functions must be extracted, got {}", fn_cnt);
+
     let _ = std::fs::remove_dir_all(&tmp);
 }

@@ -423,10 +423,12 @@ pub fn run_ifds_taint(
         fn is_exit_node(&self, node: u32) -> bool {
             if let Some(&efn) = self.owner_fn.get(node as usize) {
                 if let Some(rets) = self.fn_returns.get(&efn) {
-                    return rets.contains(&node);
+                    if rets.contains(&node) {
+                        return true;
+                    }
                 }
             }
-            false
+            self.svfg.adj.get(&node).is_none_or(|es| es.is_empty())
         }
         fn enclosing_fn(&self, node: u32) -> Option<u32> {
             self.owner_fn
