@@ -158,6 +158,12 @@ pub enum RelConstraint {
     VarNeConst(String, i64),
     /// `lhs - rhs <= bound` (e.g. `i < len` is `VarSubVarLe("i", "len", -1)`).
     VarSubVarLe(String, String, i64),
+    /// Bitmask range: `0 <= var <= (mask as i64)` (e.g., `y = x & 0xFF` -> `BitMaskBound("y", 0xFF)`).
+    BitMaskBound(String, u64),
+    /// Unsigned right-shift range: `0 <= var <= ((1 << (bits - shift)) - 1)`.
+    RightShiftBound(String, u32, u32),
+    /// Unsigned integer bit-width range: `0 <= var <= (2^bits - 1)` (clamped to `i64::MAX`).
+    UnsignedRange(String, u32),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -191,6 +197,23 @@ pub fn check_path_feasible(constraints: &[RelConstraint]) -> FeasibilityResult {
                 if li != 0 && ri != 0 {
                     zone.add_diff_constraint(li, ri, *b);
                 }
+            }
+            RelConstraint::BitMaskBound(v, mask) => {
+                let hi = (*mask).min(i64::MAX as u64) as i64;
+                zone.refine_cond(v, None, 0, 3);  // v >= 0
+                zone.refine_cond(v, None, hi, 1); // v <= mask
+            }
+            RelConstraint::RightShiftBound(v, bits, shift) => {
+                let rem = bits.saturating_sub(*shift).min(63);
+                let hi = if rem == 63 { i64::MAX } else { (1i64 << rem) - 1 };
+                zone.refine_cond(v, None, 0, 3);
+                zone.refine_cond(v, None, hi, 1);
+            }
+            RelConstraint::UnsignedRange(v, bits) => {
+                let b = (*bits).min(63);
+                let hi = if b == 63 { i64::MAX } else { (1i64 << b) - 1 };
+                zone.refine_cond(v, None, 0, 3);
+                zone.refine_cond(v, None, hi, 1);
             }
         }
         if zone.is_bottom {
@@ -253,6 +276,26 @@ pub fn check_path_feasible(constraints: &[RelConstraint]) -> FeasibilityResult {
                         let args = [get_var(l), get_var(r)];
                         let diff = Z3_mk_sub(ctx, 2, args.as_ptr());
                         Z3_mk_le(ctx, diff, Z3_mk_int64(ctx, *b, int_sort))
+                    }
+                    RelConstraint::BitMaskBound(v, mask) => {
+                        let hi = (*mask).min(i64::MAX as u64) as i64;
+                        let vv = get_var(v);
+                        Z3_solver_assert(ctx, solver, Z3_mk_ge(ctx, vv, Z3_mk_int64(ctx, 0, int_sort)));
+                        Z3_mk_le(ctx, vv, Z3_mk_int64(ctx, hi, int_sort))
+                    }
+                    RelConstraint::RightShiftBound(v, bits, shift) => {
+                        let rem = bits.saturating_sub(*shift).min(63);
+                        let hi = if rem == 63 { i64::MAX } else { (1i64 << rem) - 1 };
+                        let vv = get_var(v);
+                        Z3_solver_assert(ctx, solver, Z3_mk_ge(ctx, vv, Z3_mk_int64(ctx, 0, int_sort)));
+                        Z3_mk_le(ctx, vv, Z3_mk_int64(ctx, hi, int_sort))
+                    }
+                    RelConstraint::UnsignedRange(v, bits) => {
+                        let b = (*bits).min(63);
+                        let hi = if b == 63 { i64::MAX } else { (1i64 << b) - 1 };
+                        let vv = get_var(v);
+                        Z3_solver_assert(ctx, solver, Z3_mk_ge(ctx, vv, Z3_mk_int64(ctx, 0, int_sort)));
+                        Z3_mk_le(ctx, vv, Z3_mk_int64(ctx, hi, int_sort))
                     }
                 };
                 Z3_solver_assert(ctx, solver, expr);
@@ -347,6 +390,82 @@ pub fn z3_check_feasible(constraints: &[LinearConstraint]) -> bool {
     }
 }
 
+
+/// Infers sound integer interval `[lo, hi]` for bitmask / bitwise-OR / shift expressions:
+/// - `(x & 0xFF)` -> `[0, 255]`
+/// - `(x & 0xFF) + 1` -> `[1, 256]`
+/// - `(x | 1)` -> `[1, i64::MAX]` (proven non-zero!)
+/// - `(1 << n)` / `(1U << n)` -> `[1, i64::MAX]` (proven non-zero for valid shift)
+/// - `(x >> 24)` (for 32-bit) -> `[0, 255]`
+pub fn infer_bitmask_or_shift_bounds(expr: &str) -> Option<(i64, i64)> {
+    let t = expr.trim().trim_matches('(').trim_matches(')').trim();
+    if t.is_empty() {
+        return None;
+    }
+    // Check `(expr) + K` where K > 0
+    if let Some((l, r)) = t.rsplit_once('+') {
+        if let Some(k) = parse_int_lit(r.trim()) {
+            if let Some((lo, hi)) = infer_bitmask_or_shift_bounds(l.trim()) {
+                return Some((lo.saturating_add(k), hi.saturating_add(k)));
+            }
+        }
+    }
+    // Bitwise OR with non-zero constant: `x | K` (K > 0) -> always != 0 (at least 1 if unsigned/non-neg)
+    if let Some((_, r)) = t.rsplit_once('|') {
+        if !t.contains("||") {
+            if let Some(k) = parse_int_lit(r.trim()) {
+                if k > 0 {
+                    return Some((k, i64::MAX));
+                }
+            }
+        }
+    }
+    // Bitwise AND with constant mask: `x & mask` -> `[0, mask]`
+    if let Some((_, r)) = t.rsplit_once('&') {
+        if !t.contains("&&") {
+            if let Some(mask) = parse_int_lit(r.trim()) {
+                if mask >= 0 {
+                    return Some((0, mask));
+                }
+            }
+        }
+    }
+    // Left shift of positive constant: `1 << n`, `1U << n`, `1UL << n`
+    if let Some((l, _)) = t.split_once("<<") {
+        if let Some(base) = parse_int_lit(l.trim()) {
+            if base > 0 {
+                return Some((base, i64::MAX));
+            }
+        }
+    }
+    // Right shift by constant: `x >> k` (assuming up to 64-bit unsigned)
+    if let Some((_, r)) = t.rsplit_once(">>") {
+        if let Some(sh) = parse_int_lit(r.trim()) {
+            if sh > 0 && sh < 63 {
+                let hi = (1i64 << (63 - sh)) - 1;
+                return Some((0, hi));
+            }
+        }
+    }
+    None
+}
+
+fn parse_int_lit(s: &str) -> Option<i64> {
+    let t = s
+        .trim()
+        .trim_matches('(')
+        .trim_matches(')')
+        .trim()
+        .trim_end_matches(|c| matches!(c, 'u' | 'U' | 'l' | 'L'));
+    if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        i64::from_str_radix(hex, 16).ok()
+    } else if let Some(bin) = t.strip_prefix("0b").or_else(|| t.strip_prefix("0B")) {
+        i64::from_str_radix(bin, 2).ok()
+    } else {
+        t.parse::<i64>().ok()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -393,5 +512,36 @@ mod tests {
             ]),
             FeasibilityResult::Sat
         );
+    }
+
+    #[test]
+    fn smt_proves_bitmask_shift_and_unsigned_bounds() {
+        // `y = x & 0xFF` AND `y > 255` -> UNSAT!
+        assert_eq!(
+            check_path_feasible(&[
+                RelConstraint::BitMaskBound("y".into(), 0xFF),
+                RelConstraint::VarGtConst("y".into(), 255),
+            ]),
+            FeasibilityResult::Unsat
+        );
+        // `z = (u32)x >> 24` AND `z >= 256` -> UNSAT!
+        assert_eq!(
+            check_path_feasible(&[
+                RelConstraint::RightShiftBound("z".into(), 32, 24),
+                RelConstraint::VarGeConst("z".into(), 256),
+            ]),
+            FeasibilityResult::Unsat
+        );
+        // `u` is uint8_t AND `u < 0` -> UNSAT!
+        assert_eq!(
+            check_path_feasible(&[
+                RelConstraint::UnsignedRange("u".into(), 8),
+                RelConstraint::VarLtConst("u".into(), 0),
+            ]),
+            FeasibilityResult::Unsat
+        );
+        assert_eq!(infer_bitmask_or_shift_bounds("(x & 0xFF) + 1"), Some((1, 256)));
+        assert_eq!(infer_bitmask_or_shift_bounds("flags | 1"), Some((1, i64::MAX)));
+        assert_eq!(infer_bitmask_or_shift_bounds("1U << n"), Some((1, i64::MAX)));
     }
 }

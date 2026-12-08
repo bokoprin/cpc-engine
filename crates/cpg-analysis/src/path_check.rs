@@ -10,10 +10,12 @@
 use crate::abstract_interp::run_zone_abstract_interp;
 use crate::lib_models::LibraryModelDb;
 use crate::points_to::AndersenResult;
-use crate::smt_z3::{check_path_feasible, FeasibilityResult, RelConstraint};
+use crate::smt_z3::{
+    check_path_feasible, infer_bitmask_or_shift_bounds, FeasibilityResult, RelConstraint,
+};
 use crate::summary::FunctionSummaries;
 use cpg_builder::{PathCondMeta, TuShard, NO_INT_VAL};
-use cpg_core::{EdgeLayer, NodeId};
+use cpg_core::{EdgeLayer, NodeId, NodeKind};
 use cpg_io::{Confidence, Finding, TraceStep};
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -179,6 +181,51 @@ fn analyze_tu_path_sensitive(
         ));
     }
 
+    let mut scoped_fn_by_id: FxHashMap<u32, &str> = FxHashMap::default();
+    let mut scoped_var_by_fn: FxHashMap<(u32, &str), &str> = FxHashMap::default();
+    for um in &s.symbol_usrs {
+        let nid = um.node_id as usize;
+        if nid >= n {
+            continue;
+        }
+        let k = s.node_kind[nid];
+        let sc = s.symbol_str(um.scoped_sym);
+        if sc.is_empty() {
+            continue;
+        }
+        if k == NodeKind::FunctionDecl.as_u8() || k == NodeKind::MethodDecl.as_u8() {
+            scoped_fn_by_id.insert(um.node_id, sc);
+        } else if k == NodeKind::VarDecl.as_u8() || k == NodeKind::ParamDecl.as_u8() {
+            let raw = s.symbol_str(s.node_sym[nid].0);
+            if !raw.is_empty() {
+                // Walk AST parent to find enclosing fn
+                let mut cur = um.node_id;
+                for _ in 0..32 {
+                    let p = ast_parent[cur as usize];
+                    if p == u32::MAX {
+                        break;
+                    }
+                    let pk = s.node_kind[p as usize];
+                    if pk == NodeKind::FunctionDecl.as_u8() || pk == NodeKind::MethodDecl.as_u8() {
+                        scoped_var_by_fn.insert((p, raw), sc);
+                        break;
+                    }
+                    cur = p;
+                }
+            }
+        }
+    }
+
+    let mut heap_alloc_vars_by_fn: FxHashMap<u32, FxHashSet<&str>> = FxHashMap::default();
+    for &pc in &s.ptr_constraints {
+        if pc.kind == 4 && pc.enclosing_fn != u32::MAX {
+            let v = s.symbol_str(pc.lhs_sym);
+            if !v.is_empty() {
+                heap_alloc_vars_by_fn.entry(pc.enclosing_fn).or_default().insert(v);
+            }
+        }
+    }
+
     for (fn_id, indices) in by_fn {
         let fn_conds = conds_by_fn.get(&fn_id).map(|v| v.as_slice()).unwrap_or(&[]);
         let zone_states = if !fn_conds.is_empty() {
@@ -191,8 +238,16 @@ fn analyze_tu_path_sensitive(
         let mut cfg_frees: FxHashMap<u32, Vec<(&str, u32)>> = FxHashMap::default();
         let mut cfg_reassigns: FxHashMap<u32, Vec<&str>> = FxHashMap::default();
         let mut cfg_derefs: FxHashMap<u32, Vec<(&str, u32, u8)>> = FxHashMap::default();
-        let mut local_heap_vars: FxHashSet<&str> = FxHashSet::default();
+        let mut local_heap_vars: FxHashSet<&str> = heap_alloc_vars_by_fn
+            .get(&fn_id)
+            .cloned()
+            .unwrap_or_default();
+        let mut nonnull_reassigned_vars: FxHashSet<&str> = FxHashSet::default();
         let mut raii_managed_vars: FxHashSet<&str> = FxHashSet::default();
+        let scoped_fn_name = scoped_fn_by_id
+            .get(&fn_id)
+            .copied()
+            .unwrap_or_else(|| s.symbol_str(s.node_sym[fn_id as usize].0));
 
         if let Some(dtors) = raii_by_fn.get(&fn_id) {
             for &(_, v, dk) in dtors {
@@ -257,7 +312,7 @@ fn analyze_tu_path_sensitive(
                         }
                     }
                 }
-                if summaries.returns_heap.contains(cname) {
+                if summaries.returns_heap.contains(cname) && !summaries.nonnull_returns.contains(cname) {
                     let parent = ast_parent[cs.call_node as usize];
                     if parent != u32::MAX {
                         let psym = s.symbol_str(s.node_sym[parent as usize].0);
@@ -390,6 +445,12 @@ fn analyze_tu_path_sensitive(
                 7 => {
                     if !v.is_empty() {
                         cfg_reassigns.entry(lift_to_cfg(gm.node_id)).or_default().push(v);
+                        if gm.const_val == 1 {
+                            nonnull_reassigned_vars.insert(v);
+                        } else if gm.const_val == 2 {
+                            nonnull_reassigned_vars.remove(v);
+                            local_heap_vars.insert(v);
+                        }
                     }
                 }
                 2 => {
@@ -398,15 +459,52 @@ fn analyze_tu_path_sensitive(
                             .entry(lift_to_cfg(gm.node_id))
                             .or_default()
                             .push((v, gm.node_id, gm.is_guarded));
-                        let is_heap_ptr = (local_heap_vars.contains(v)
-                            || andersen
-                                .pts
-                                .get(v)
-                                .is_some_and(|set| set.iter().any(|t| t.starts_with("heap@"))))
-                            && !raii_managed_vars.contains(v);
+                        let scoped_v_key = scoped_var_by_fn
+                            .get(&(fn_id, v))
+                            .map(|sc| sc.to_string())
+                            .or_else(|| {
+                                if !scoped_fn_name.is_empty() && !v.contains("::") {
+                                    Some(format!("{}::{}", scoped_fn_name, v))
+                                } else {
+                                    None
+                                }
+                            });
+                        let is_local_or_param = scoped_var_by_fn.contains_key(&(fn_id, v));
+                        let pts_has_heap = scoped_v_key
+                            .as_deref()
+                            .and_then(|k| andersen.pts.get(k))
+                            .is_some_and(|set| set.iter().any(|t| t.starts_with("heap@")))
+                            || (!is_local_or_param
+                                && andersen
+                                    .pts
+                                    .get(v)
+                                    .is_some_and(|set| set.iter().any(|t| t.starts_with("heap@"))));
+                        let is_heap_ptr = (local_heap_vars.contains(v) || pts_has_heap)
+                            && !raii_managed_vars.contains(v)
+                            && !nonnull_reassigned_vars.contains(v);
                         if is_heap_ptr {
-                            if gm.is_guarded == 1 {
+                            let cfg_n = lift_to_cfg(gm.node_id);
+                            let zone_nonnull = zone_states.get(&cfg_n).is_some_and(|z| {
+                                let iv = z.interval_of(v);
+                                if !iv.contains(0) {
+                                    let mut rels = vec![RelConstraint::VarEqConst(v.to_string(), 0)];
+                                    if iv.lo > i64::MIN / 4 {
+                                        rels.push(RelConstraint::VarGeConst(v.to_string(), iv.lo));
+                                    }
+                                    if iv.hi < i64::MAX / 4 {
+                                        rels.push(RelConstraint::VarLeConst(v.to_string(), iv.hi));
+                                    }
+                                    check_path_feasible(&rels) == FeasibilityResult::Unsat
+                                } else {
+                                    false
+                                }
+                            });
+                            if gm.is_guarded == 1 || zone_nonnull {
                                 report.guarded_false_positives_suppressed += 1;
+                                if zone_nonnull {
+                                    report.z3_smt_verified += 1;
+                                    report.abstract_interp_suppressed += 1;
+                                }
                             } else {
                                 report.null_deref_findings += 1;
                                 report.findings.push(
@@ -447,12 +545,37 @@ fn analyze_tu_path_sensitive(
                             continue;
                         }
                         let zone_ref = zone_states.get(&lift_to_cfg(gm.node_id));
-                        let zone_safe = zone_ref.is_some_and(|z| !z.interval_of(v).contains(0))
-                            || is_sum_positive_in_zone(v, zone_ref);
+                        let bitmask_safe = infer_bitmask_or_shift_bounds(v).is_some_and(|(lo, hi)| {
+                            let rels = [
+                                RelConstraint::VarGeConst(v.to_string(), lo),
+                                RelConstraint::VarLeConst(v.to_string(), hi),
+                                RelConstraint::VarEqConst(v.to_string(), 0),
+                            ];
+                            check_path_feasible(&rels) == FeasibilityResult::Unsat
+                        });
+                        let zone_smt_safe = zone_ref.is_some_and(|z| {
+                            let iv = z.interval_of(v);
+                            if !iv.contains(0) {
+                                let mut rels = vec![RelConstraint::VarEqConst(v.to_string(), 0)];
+                                if iv.lo > i64::MIN / 4 {
+                                    rels.push(RelConstraint::VarGeConst(v.to_string(), iv.lo));
+                                }
+                                if iv.hi < i64::MAX / 4 {
+                                    rels.push(RelConstraint::VarLeConst(v.to_string(), iv.hi));
+                                }
+                                check_path_feasible(&rels) == FeasibilityResult::Unsat
+                            } else {
+                                false
+                            }
+                        });
+                        let zone_safe = zone_smt_safe || bitmask_safe || is_sum_positive_in_zone(v, zone_ref);
                         if gm.is_guarded == 1 || zone_safe {
                             report.guarded_false_positives_suppressed += 1;
                             if zone_safe {
                                 report.abstract_interp_suppressed += 1;
+                            }
+                            if zone_smt_safe || bitmask_safe {
+                                report.z3_smt_verified += 1;
                             }
                         } else {
                             report.div_zero_findings += 1;
@@ -501,23 +624,33 @@ fn analyze_tu_path_sensitive(
                         out_map.remove(v);
                     }
                 }
-                // Gen: free(v) marks v AND its Andersen aliases (same function scope or global) as Freed
+                // Gen: free(v) marks v AND its scoped Andersen aliases (same function scope) as Freed
                 if let Some(frees) = cfg_frees.get(&u) {
-                    let fn_name = s.symbol_str(s.node_sym[fn_id as usize].0);
-                    let fn_prefix = format!("{}::", fn_name);
+                    let fn_prefix = format!("{}::", scoped_fn_name);
                     for &(v, orig_nid) in frees {
                         out_map.insert(v, orig_nid);
-                        let scoped_v = if !fn_name.is_empty() && !v.contains("::") {
-                            Some(format!("{}{}", fn_prefix, v))
-                        } else {
-                            None
-                        };
-                        let lookup_key = scoped_v.as_deref().unwrap_or(v);
-                        for alias in andersen.aliases_of(lookup_key).into_iter().chain(andersen.aliases_of(v)) {
-                            if let Some(short) = alias.strip_prefix(&fn_prefix) {
-                                out_map.entry(short).or_insert(orig_nid);
-                            } else if !alias.contains("::") {
-                                out_map.entry(alias).or_insert(orig_nid);
+                        let scoped_v = scoped_var_by_fn
+                            .get(&(fn_id, v))
+                            .map(|sc| sc.to_string())
+                            .or_else(|| {
+                                if !scoped_fn_name.is_empty() && !v.contains("::") {
+                                    Some(format!("{}{}", fn_prefix, v))
+                                } else {
+                                    None
+                                }
+                            });
+                        let is_local_or_param = scoped_var_by_fn.contains_key(&(fn_id, v));
+                        if let Some(ref sk) = scoped_v {
+                            for alias in andersen.aliases_of(sk) {
+                                if let Some(short) = alias.strip_prefix(&fn_prefix) {
+                                    out_map.entry(short).or_insert(orig_nid);
+                                }
+                            }
+                        } else if !is_local_or_param {
+                            for alias in andersen.aliases_of(v) {
+                                if !alias.contains("::") {
+                                    out_map.entry(alias).or_insert(orig_nid);
+                                }
                             }
                         }
                     }

@@ -225,6 +225,7 @@ pub fn solve_andersen_points_to(shards: &[TuShard]) -> AndersenResult {
     let mut loads_raw: Vec<(u32, u32)> = Vec::new();
     let mut stores_raw: Vec<(u32, u32)> = Vec::new();
     let mut fields_raw: Vec<(u32, u32, u32)> = Vec::new(); // (lhs, rhs, field_id)
+    let mut field_stores_raw: Vec<(u32, u32, u32)> = Vec::new(); // (lhs_base, rhs_val, field_id)
     let mut total_constraints = 0usize;
     let mut heap_alloc_sites = 0usize;
 
@@ -326,6 +327,16 @@ pub fn solve_andersen_points_to(shards: &[TuShard]) -> AndersenResult {
                         copy_edges_raw.push((rid, lid));
                     }
                 }
+                6 => {
+                    // FieldStore: `lhs.field = rhs`
+                    let fld = s.symbol_str(pc.field_sym);
+                    if !fld.is_empty() {
+                        let fid = intern(fld);
+                        field_stores_raw.push((lid, rid, fid));
+                    } else {
+                        stores_raw.push((lid, rid));
+                    }
+                }
                 _ => {}
             }
         }
@@ -350,6 +361,7 @@ pub fn solve_andersen_points_to(shards: &[TuShard]) -> AndersenResult {
     let mut loads_by_rhs: Vec<Vec<u32>> = vec![Vec::new(); num_vars];
     let mut stores_by_lhs: Vec<Vec<u32>> = vec![Vec::new(); num_vars];
     let mut fields_by_rhs: Vec<Vec<(u32, u32)>> = vec![Vec::new(); num_vars];
+    let mut field_stores_by_lhs: Vec<Vec<(u32, u32)>> = vec![Vec::new(); num_vars];
     // Track actual field-derivation depth (independent of scope `::` qualifiers).
     let mut field_depth: Vec<u8> = vec![0u8; num_vars];
     let mut last_field_id: Vec<Option<u32>> = vec![None; num_vars];
@@ -369,6 +381,9 @@ pub fn solve_andersen_points_to(shards: &[TuShard]) -> AndersenResult {
     }
     for (lhs, rhs, fid) in fields_raw {
         fields_by_rhs[rep_of[rhs as usize] as usize].push((rep_of[lhs as usize], fid));
+    }
+    for (lhs_base, rhs_val, fid) in field_stores_raw {
+        field_stores_by_lhs[rep_of[lhs_base as usize] as usize].push((rep_of[rhs_val as usize], fid));
     }
 
     let mut worklist: VecDeque<u32> = VecDeque::new();
@@ -504,6 +519,7 @@ pub fn solve_andersen_points_to(shards: &[TuShard]) -> AndersenResult {
                         loads_by_rhs.push(Vec::new());
                         stores_by_lhs.push(Vec::new());
                         fields_by_rhs.push(Vec::new());
+                        field_stores_by_lhs.push(Vec::new());
                         in_wl.push(false);
                         rep_of.push(id);
                         field_depth.push(depth + 1);
@@ -517,6 +533,67 @@ pub fn solve_andersen_points_to(shards: &[TuShard]) -> AndersenResult {
                         if !in_wl[lhs as usize] {
                             in_wl[lhs as usize] = true;
                             worklist.push_back(lhs);
+                        }
+                    }
+                }
+            }
+        }
+
+        // FieldStore: `v.field = rhs` => for each `o` in delta(v), add copy edge `rhs -> (o::field)`
+        let n_fstores = field_stores_by_lhs[v as usize].len();
+        if n_fstores > 0 {
+            for o in delta.iter_bits() {
+                for fsi in 0..n_fstores {
+                    let (rhs, fid) = field_stores_by_lhs[v as usize][fsi];
+                    let depth = field_depth[o as usize];
+                    let k_limited = depth >= MAX_FIELD_DEPTH
+                        || last_field_id[o as usize] == Some(fid)
+                        || id_to_str.len() >= max_total_vars;
+                    let fld_obj = if k_limited {
+                        o
+                    } else if let Some(&existing) = field_cache.get(&(o, fid)) {
+                        existing
+                    } else {
+                        let key = format!("{}::{}", id_to_str[o as usize], id_to_str[fid as usize]);
+                        let id = id_to_str.len() as u32;
+                        id_to_str.push(key);
+                        field_cache.insert((o, fid), id);
+                        pts.push(SparseBitSet::default());
+                        delta_pts.push(SparseBitSet::default());
+                        copy_adj.push(Vec::new());
+                        copy_adj_set.push(FxHashSet::default());
+                        loads_by_rhs.push(Vec::new());
+                        stores_by_lhs.push(Vec::new());
+                        fields_by_rhs.push(Vec::new());
+                        field_stores_by_lhs.push(Vec::new());
+                        in_wl.push(false);
+                        rep_of.push(id);
+                        field_depth.push(depth + 1);
+                        last_field_id.push(Some(fid));
+                        id
+                    };
+                    if rhs != fld_obj && copy_adj_set[rhs as usize].insert(fld_obj) {
+                        copy_adj[rhs as usize].push(fld_obj);
+                        if !pts[rhs as usize].is_empty() {
+                            if union_pts_pair(
+                                &mut pts,
+                                rhs as usize,
+                                fld_obj as usize,
+                                MAX_PTS_PER_VAR,
+                                &mut new_bits_buf,
+                            ) {
+                                truncated = true;
+                            }
+                            if !new_bits_buf.is_empty() {
+                                for &b in &new_bits_buf {
+                                    delta_pts[fld_obj as usize].insert(b);
+                                }
+                                new_bits_buf.clear();
+                                if !in_wl[fld_obj as usize] {
+                                    in_wl[fld_obj as usize] = true;
+                                    worklist.push_back(fld_obj);
+                                }
+                            }
                         }
                     }
                 }
@@ -705,5 +782,25 @@ mod tests {
         assert!(res.points_to("tu0::func::pa").is_some_and(|s| s.contains("tu0::func::obj::a")));
         assert!(res.points_to("tu0::func::pb").is_some_and(|s| s.contains("tu0::func::obj::b")));
         assert!(!res.may_alias("tu0::func::pa", "tu0::func::pb"));
+    }
+
+    #[test]
+    fn andersen_field_store_propagates_to_field_object() {
+        let mut b = TuShardBuilder::with_capacity("fstore.c", 6, 6);
+        let s = b.intern("s").0;
+        let x = b.intern("x").0;
+        let obj_s = b.intern("heap@s").0;
+        let obj_x = b.intern("heap@x").0;
+        let fld = b.intern("buf").0;
+
+        b.add_ptr_constraint(PtrConstraint { node_id: 0, enclosing_fn: 0, lhs_sym: s, rhs_sym: obj_s, field_sym: u32::MAX, kind: 4, _pad: [0; 3] });
+        b.add_ptr_constraint(PtrConstraint { node_id: 1, enclosing_fn: 0, lhs_sym: x, rhs_sym: obj_x, field_sym: u32::MAX, kind: 4, _pad: [0; 3] });
+        // FieldStore: `s->buf = x` (kind = 6)
+        b.add_ptr_constraint(PtrConstraint { node_id: 2, enclosing_fn: 0, lhs_sym: s, rhs_sym: x, field_sym: fld, kind: 6, _pad: [0; 3] });
+        let shard = b.finish();
+        let res = solve_andersen_points_to(&[shard]);
+        assert!(res.points_to("s").is_some_and(|st| st.contains("heap@s")));
+        assert!(res.points_to("x").is_some_and(|st| st.contains("heap@x")));
+        assert_eq!(res.total_constraints, 3);
     }
 }

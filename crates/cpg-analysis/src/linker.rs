@@ -224,6 +224,22 @@ pub fn link_whole_program(shards: &[TuShard], cfg: &AnalysisConfig, andersen: &A
     // Key -> set of resolved target function global NodeIds
     let mut ptr_key_to_fns: FxHashMap<String, FxHashSet<u32>> = FxHashMap::default();
     let mut all_table_bindings: BTreeMap<String, Vec<(usize, u32, InitBinding)>> = BTreeMap::new();
+    let mut extern_fn_nodes: FxHashMap<String, u32> = FxHashMap::default();
+    let mut get_or_alloc_extern_fn = |name: &str, alloc_node: &mut dyn FnMut(SyntheticNode) -> u32| -> u32 {
+        if let Some(&gid) = extern_fn_nodes.get(name) {
+            gid
+        } else {
+            let gid = alloc_node(SyntheticNode {
+                kind: NodeKind::FunctionDecl,
+                flags: NodeFlags::NONE,
+                sym: name.to_string(),
+                ty: "extern_fn".to_string(),
+                span: Span::default(),
+            });
+            extern_fn_nodes.insert(name.to_string(), gid);
+            gid
+        }
+    };
 
     for (t, s) in shards.iter().enumerate() {
         let base = node_bases[t];
@@ -240,7 +256,18 @@ pub fn link_whole_program(shards: &[TuShard], cfg: &AnalysisConfig, andersen: &A
             }
 
             if b.is_func_ptr == 1 && !val_name.is_empty() {
-                if let Some(target_fn) = resolve_fn(t, &val_name, None) {
+                let resolved = resolve_fn(t, &val_name, None).or_else(|| {
+                    if matches!(
+                        val_name.as_str(),
+                        "malloc" | "calloc" | "realloc" | "free" | "memcpy" | "memmove" | "memset"
+                            | "strcmp" | "strncmp" | "strlen" | "qsort" | "bsearch"
+                    ) {
+                        Some(get_or_alloc_extern_fn(&val_name, &mut alloc_node))
+                    } else {
+                        None
+                    }
+                });
+                if let Some(target_fn) = resolved {
                     summary.fn_ptr_table_entries += 1;
                     let tbl_node = base + b.node_id;
                     points_to_edges.push((tbl_node, target_fn));
@@ -266,7 +293,18 @@ pub fn link_whole_program(shards: &[TuShard], cfg: &AnalysisConfig, andersen: &A
             if g.rhs_fn_sym != u32::MAX {
                 let lhs = s.symbol_str(g.var_sym).to_string();
                 let rhs_fn = s.symbol_str(g.rhs_fn_sym);
-                if let Some(target_fn) = resolve_fn(t, rhs_fn, None) {
+                let resolved = resolve_fn(t, rhs_fn, None).or_else(|| {
+                    if matches!(
+                        rhs_fn,
+                        "malloc" | "calloc" | "realloc" | "free" | "memcpy" | "memmove" | "memset"
+                            | "strcmp" | "strncmp" | "strlen"
+                    ) {
+                        Some(get_or_alloc_extern_fn(rhs_fn, &mut alloc_node))
+                    } else {
+                        None
+                    }
+                });
+                if let Some(target_fn) = resolved {
                     points_to_edges.push((base + g.access_node, target_fn));
                     if !lhs.is_empty() {
                         ptr_key_to_fns.entry(lhs.clone()).or_default().insert(target_fn);

@@ -79,6 +79,70 @@ fn collect_sources_recursive(
     Ok(())
 }
 
+fn collect_def_headers_recursive(
+    root: &Path,
+    dir: &Path,
+    excludes: &[String],
+    visited_dirs: &mut HashSet<PathBuf>,
+    out: &mut Vec<PathBuf>,
+) -> Result<()> {
+    let canon_dir = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    if !visited_dirs.insert(canon_dir) {
+        return Ok(());
+    }
+    for entry in fs::read_dir(dir)? {
+        let p = entry?.path();
+        if is_excluded(root, &p, excludes) {
+            continue;
+        }
+        if p.is_dir() {
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if matches!(
+                name,
+                ".git" | "build" | "test" | "tests" | "doc" | "docs" | "examples" | "bench" | "win" | "target"
+            ) {
+                continue;
+            }
+            collect_def_headers_recursive(root, &p, excludes, visited_dirs, out)?;
+        } else if p.is_file() {
+            if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
+                if matches!(ext, "hpp" | "hh" | "hxx") {
+                    out.push(p);
+                } else if ext == "h" {
+                    if let Ok(meta) = fs::metadata(&p) {
+                        if meta.len() <= 512 * 1024 {
+                            if let Ok(text) = fs::read_to_string(&p) {
+                                if header_has_cpp_or_class_defs(&text) {
+                                    out.push(p);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn header_has_cpp_or_class_defs(text: &str) -> bool {
+    for line in text.lines().take(500) {
+        let t = line.trim();
+        if t.starts_with("class ")
+            || t.starts_with("namespace ")
+            || t.starts_with("template<")
+            || t.starts_with("template <")
+            || t.contains("virtual ")
+            || t == "public:"
+            || t == "private:"
+            || t == "protected:"
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn main() -> Result<()> {
     let args: Vec<String> = env::args().collect();
     ensure!(
@@ -349,7 +413,38 @@ fn main() -> Result<()> {
         Some(bin) => ClangNativeExtractor::new(bin),
         None => ClangNativeExtractor::default(),
     };
+    let mut tu_file_names = tu_file_names;
     let (mut shards, hits, misses, extract_dt) = if fuzzy_mode || !extractor.extractor_bin.exists() {
+        // Include C++ / definition headers (.hpp/.hh/.hxx and class-defining .h) as TUs in fuzzy mode
+        let mut def_headers = Vec::new();
+        let mut h_visited = HashSet::new();
+        let _ = collect_def_headers_recursive(&project_dir, &project_dir, &excludes, &mut h_visited, &mut def_headers);
+        def_headers.sort();
+        let existing: HashSet<PathBuf> = commands.iter().map(|c| c.file.clone()).collect();
+        for h in def_headers {
+            if !existing.contains(&h) {
+                let mut h_args = vec![
+                    "clang".to_string(),
+                    format!("-I{}", project_dir.display()),
+                ];
+                let inc_dir = project_dir.join("include");
+                if inc_dir.is_dir() {
+                    h_args.push(format!("-I{}", inc_dir.display()));
+                }
+                h_args.extend(extra_flags.iter().cloned());
+                h_args.extend(dialect_flags.iter().cloned());
+                let fname = h
+                    .file_name()
+                    .map(|f| f.to_string_lossy().to_string())
+                    .unwrap_or_else(|| h.display().to_string());
+                tu_file_names.push(fname);
+                commands.push(CompileCommand {
+                    directory: project_dir.clone(),
+                    file: h,
+                    arguments: h_args,
+                });
+            }
+        }
         let mode_lbl = if fuzzy_mode { "Fuzzy (Embedded Tree-sitter + Preproc)" } else { "Auto-Fallback Fuzzy (Clang not found)" };
         println!("[Frontend] {}", mode_lbl);
         let fuzzy = FuzzyExtractor::new(&project_dir, &commands);

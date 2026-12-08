@@ -20,6 +20,10 @@ pub struct FunctionSummaries {
     pub out_param_heap: FxHashMap<String, FxHashSet<usize>>,
     /// Function name -> ordered list of lock names acquired inside it.
     pub acquired_locks: FxHashMap<String, Vec<String>>,
+    /// Functions whose return values are guaranteed non-null (e.g. `xmalloc`-style check-or-abort or `&local`).
+    pub nonnull_returns: FxHashSet<String>,
+    /// Function name -> parameter indices unconditionally dereferenced inside the function.
+    pub deref_params: FxHashMap<String, FxHashSet<usize>>,
 }
 
 pub fn compute_function_summaries(shards: &[TuShard]) -> FunctionSummaries {
@@ -52,6 +56,8 @@ pub fn compute_function_summaries_with_db(
         freed_vars: FxHashSet<String>,
         returned_vars: FxHashSet<String>,
         heap_vars: FxHashSet<String>,
+        deref_vars: FxHashSet<String>,
+        guarded_vars: FxHashSet<String>,
         locks: Vec<String>,
     }
 
@@ -92,6 +98,8 @@ pub fn compute_function_summaries_with_db(
                     freed_vars: FxHashSet::default(),
                     returned_vars: FxHashSet::default(),
                     heap_vars: FxHashSet::default(),
+                    deref_vars: FxHashSet::default(),
+                    guarded_vars: FxHashSet::default(),
                     locks: Vec::new(),
                 });
             }
@@ -127,12 +135,26 @@ pub fn compute_function_summaries_with_db(
         }
 
         for &gm in &s.guard_metas {
-            if gm.kind == 4 {
-                if let Some(&fidx) = fn_idx_map.get(&gm.enclosing_fn) {
-                    let v = s.symbol_str(gm.var_sym).to_string();
-                    if !v.is_empty() {
+            if let Some(&fidx) = fn_idx_map.get(&gm.enclosing_fn) {
+                let v = s.symbol_str(gm.var_sym).to_string();
+                if v.is_empty() {
+                    continue;
+                }
+                match gm.kind {
+                    4 => {
                         all_fns[fidx].freed_vars.insert(v);
                     }
+                    2 => {
+                        if gm.is_guarded == 0 {
+                            all_fns[fidx].deref_vars.insert(v);
+                        } else {
+                            all_fns[fidx].guarded_vars.insert(v);
+                        }
+                    }
+                    0 => {
+                        all_fns[fidx].guarded_vars.insert(v);
+                    }
+                    _ => {}
                 }
             }
         }
@@ -196,6 +218,23 @@ pub fn compute_function_summaries_with_db(
                     .or_default()
                     .insert(p_idx);
             }
+            if f.deref_vars.contains(pname) && !f.guarded_vars.contains(pname) {
+                sum.deref_params
+                    .entry(f.name.clone())
+                    .or_default()
+                    .insert(p_idx);
+            }
+        }
+        // Check-or-abort allocator wrappers (e.g. xmalloc): allocates heap, guards it, and calls abort/exit
+        let calls_abort = f
+            .calls
+            .iter()
+            .any(|(c, _)| matches!(c.as_str(), "abort" | "exit" | "_exit" | "uv_fatal_error"));
+        if calls_abort
+            && !f.returned_vars.is_empty()
+            && f.returned_vars.iter().all(|rv| f.guarded_vars.contains(rv))
+        {
+            sum.nonnull_returns.insert(f.name.clone());
         }
         if f.returned_vars
             .iter()

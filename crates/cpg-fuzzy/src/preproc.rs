@@ -448,23 +448,18 @@ fn scan_text(text: &str) -> ProjectKnowledge {
                 has_dtor = true;
             }
             if let Some(before_semi) = clean.strip_suffix(';') {
-                if let Some(fp_start) = before_semi.find("(*") {
-                    if let Some(fp_end) = before_semi[fp_start + 2..].find(')') {
-                        let fname = before_semi[fp_start + 2..fp_start + 2 + fp_end].trim();
-                        if is_ident(fname) {
-                            let align = 8u32;
-                            let off = if is_union { 0 } else { (cur_offset + 7) & !7 };
-                            if !is_union { cur_offset = off + 8; }
-                            max_align = max_align.max(align);
-                            cur_fields.push(fname.to_string());
-                            cur_field_infos.push(FieldInfo {
-                                name: fname.to_string(),
-                                ty: "fn_ptr".to_string(),
-                                offset_bytes: off,
-                                size_bytes: 8,
-                            });
-                        }
-                    }
+                if let Some(fname) = extract_fn_ptr_field_name(before_semi) {
+                    let align = 8u32;
+                    let off = if is_union { 0 } else { (cur_offset + 7) & !7 };
+                    if !is_union { cur_offset = off + 8; }
+                    max_align = max_align.max(align);
+                    cur_fields.push(fname.to_string());
+                    cur_field_infos.push(FieldInfo {
+                        name: fname.to_string(),
+                        ty: "fn_ptr".to_string(),
+                        offset_bytes: off,
+                        size_bytes: 8,
+                    });
                 } else if let Some(last) = before_semi.split_whitespace().last() {
                     let fname = last.trim_start_matches('*').split('[').next().unwrap_or("");
                     if is_ident(fname) {
@@ -564,6 +559,34 @@ fn is_ident(s: &str) -> bool {
         }
         _ => false,
     }
+}
+
+/// Extracts function-pointer field name from declarations like:
+/// `void (*cb)(int)`, `void *(CJSON_CDECL *allocate)(size_t sz)`, `int (__stdcall *fn)(void)`.
+fn extract_fn_ptr_field_name(before_semi: &str) -> Option<&str> {
+    let bytes = before_semi.as_bytes();
+    let mut pos = 0usize;
+    while let Some(rel_lp) = before_semi[pos..].find('(') {
+        let lp = pos + rel_lp;
+        let rest = &before_semi[lp + 1..];
+        if let Some(rel_rp) = rest.find(')') {
+            let inside = rest[..rel_rp].trim();
+            let after_rp = rest[rel_rp + 1..].trim_start();
+            if after_rp.starts_with('(') {
+                if let Some(star) = inside.rfind('*') {
+                    let candidate = inside[star + 1..].trim().split('[').next().unwrap_or("").trim();
+                    if is_ident(candidate) {
+                        return Some(candidate);
+                    }
+                }
+            }
+        }
+        pos = lp + 1;
+        if pos >= bytes.len() {
+            break;
+        }
+    }
+    None
 }
 
 fn estimate_c_type_size_align(ty: &str) -> (u32, u32) {
@@ -956,7 +979,22 @@ pub fn preprocess_source_for_tu(
     is_cpp: bool,
     abi: crate::type_resolver::TargetAbi,
 ) -> PreprocessedTu {
+    preprocess_source_for_tu_with_includes(source, knowledge, extra_defines, is_cpp, abi, None, &[])
+}
+
+/// Full TU preprocessor with `#include "local.h"` in-order macro loading (supporting X-Macros)
+/// and multi-line function-like macro call expansion while preserving 1-to-1 line count.
+pub fn preprocess_source_for_tu_with_includes(
+    source: &str,
+    knowledge: &ProjectKnowledge,
+    extra_defines: &[(String, String)],
+    is_cpp: bool,
+    abi: crate::type_resolver::TargetAbi,
+    current_file: Option<&Path>,
+    include_dirs: &[PathBuf],
+) -> PreprocessedTu {
     let mut env = MacroEnv::new(Some(knowledge), extra_defines, is_cpp, abi);
+    let mut included_headers: rustc_hash::FxHashSet<PathBuf> = rustc_hash::FxHashSet::default();
 
     let raw_lines: Vec<&str> = source.split('\n').collect();
     let mut out_lines: Vec<String> = Vec::with_capacity(raw_lines.len());
@@ -1039,6 +1077,46 @@ pub fn preprocess_source_for_tu(
                     env.undef(sym);
                     emit_blank_lines(&mut out_lines, 1 + extra_lines);
                 }
+                "include" if cur_active => {
+                    let mut xmacro_inline: Option<String> = None;
+                    if let Some(inc_name) = parse_local_include_name(rest) {
+                        if let Some(inc_path) = resolve_include_path(inc_name, current_file, include_dirs) {
+                            if let Ok(inc_text) = fs::read_to_string(&inc_path) {
+                                let already_seen = !included_headers.insert(inc_path.clone());
+                                let is_xmacro = inc_text.len() <= 32_768
+                                    && (already_seen || looks_like_xmacro_header(&inc_text, &env));
+                                if is_xmacro {
+                                    let (expanded_x, n_x) = expand_xmacro_include(&inc_text, &mut env);
+                                    if n_x > 0 && !expanded_x.trim().is_empty() {
+                                        macros_expanded += n_x;
+                                        xmacro_inline = Some(expanded_x);
+                                    }
+                                } else {
+                                    load_header_macros_in_order(
+                                        &inc_text,
+                                        &inc_path,
+                                        include_dirs,
+                                        &mut env,
+                                        &mut included_headers,
+                                        1,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    if let Some(inline_code) = xmacro_inline {
+                        out_lines.push(inline_code);
+                        if extra_lines > 0 {
+                            emit_blank_lines(&mut out_lines, extra_lines);
+                        }
+                        active_lines += 1 + extra_lines;
+                    } else {
+                        for k in 0..=extra_lines {
+                            out_lines.push(raw_lines[i + k].to_string());
+                        }
+                        active_lines += 1 + extra_lines;
+                    }
+                }
                 _ => {
                     if cur_active {
                         for k in 0..=extra_lines {
@@ -1059,6 +1137,24 @@ pub fn preprocess_source_for_tu(
             out_lines.push(String::new());
             pruned_lines += 1;
             i += 1;
+            continue;
+        }
+
+        if !in_block_comment && has_unclosed_func_macro_call(line, &env) {
+            let mut joined = line.to_string();
+            let mut extra = 0usize;
+            while extra < 16 && i + 1 + extra < raw_lines.len() && has_unclosed_func_macro_call(&joined, &env) {
+                extra += 1;
+                joined.push(' ');
+                joined.push_str(raw_lines[i + extra].trim());
+            }
+            active_lines += 1 + extra;
+            let (expanded, n_exp, next_comment) = expand_code_line(&joined, in_block_comment, &env);
+            in_block_comment = next_comment;
+            macros_expanded += n_exp;
+            out_lines.push(expanded);
+            emit_blank_lines(&mut out_lines, extra);
+            i += 1 + extra;
             continue;
         }
 
@@ -1346,7 +1442,10 @@ fn find_top_level_op_pp<'a>(s: &str, ops: &[&'a str]) -> Option<(usize, &'a str)
 
 fn should_expand_obj_macro(ident: &str, body: &str, env: &MacroEnv<'_>) -> bool {
     let t = body.trim();
-    if t.is_empty() {
+    if t.is_empty()
+        || t.starts_with("__attribute__")
+        || t.starts_with("__declspec")
+    {
         return true;
     }
     if matches!(
@@ -1376,9 +1475,24 @@ fn should_expand_obj_macro(ident: &str, body: &str, env: &MacroEnv<'_>) -> bool 
     false
 }
 
-fn should_expand_func_macro(fm: &FuncMacro) -> bool {
+fn should_expand_func_macro(ident: &str, fm: &FuncMacro, env: &MacroEnv<'_>) -> bool {
     let t = fm.body.trim();
-    if t.len() > 160 || t.contains(';') || t.contains('{') || t.contains('}') {
+    if t.len() > 240 {
+        return false;
+    }
+    // Expand TU-local function-like macros (e.g., X-Macros `X(a, b)` or local wrappers)
+    // unless they are assert-like macros we want to inspect structurally.
+    let upper = ident.to_ascii_uppercase();
+    if upper.contains("ASSERT") {
+        return false;
+    }
+    if env.local_func.contains_key(ident) && !t.contains('{') && !t.contains('}') {
+        return true;
+    }
+    if t.starts_with("for (") || t.starts_with("for(") || t.starts_with("while (") || t.starts_with("while(") {
+        return !t.contains('{') && !t.contains('}');
+    }
+    if t.contains(';') || t.contains('{') || t.contains('}') {
         return false;
     }
     t.is_empty()
@@ -1443,7 +1557,7 @@ fn expand_code_line(
             let ident = &line[start..i];
 
             if let Some(fm) = env.get_func(ident) {
-                if should_expand_func_macro(fm) {
+                if should_expand_func_macro(ident, fm, env) {
                     let mut j = i;
                     while j < bytes.len() && bytes[j].is_ascii_whitespace() {
                         j += 1;
@@ -1462,7 +1576,11 @@ fn expand_code_line(
 
             if let Some(body) = env.get_obj(ident) {
                 if should_expand_obj_macro(ident, body, env) {
-                    if !body.is_empty() {
+                    let bt = body.trim();
+                    if !bt.is_empty()
+                        && !bt.starts_with("__attribute__")
+                        && !bt.starts_with("__declspec")
+                    {
                         out.push_str(body);
                     }
                     expanded_count += 1;
@@ -1565,6 +1683,230 @@ fn expand_func_macro_body(fm: &FuncMacro, args: &[String]) -> String {
     }
 }
 
+
+fn parse_local_include_name(rest: &str) -> Option<&str> {
+    let t = rest.trim();
+    if let Some(after) = t.strip_prefix('"') {
+        let end = after.find('"')?;
+        let name = after[..end].trim();
+        if !name.is_empty() {
+            return Some(name);
+        }
+    }
+    None
+}
+
+fn resolve_include_path(inc_name: &str, current_file: Option<&Path>, include_dirs: &[PathBuf]) -> Option<PathBuf> {
+    if let Some(cur) = current_file {
+        if let Some(parent) = cur.parent() {
+            let cand = parent.join(inc_name);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    for dir in include_dirs {
+        let cand = dir.join(inc_name);
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+fn looks_like_xmacro_header(text: &str, env: &MacroEnv<'_>) -> bool {
+    if env.local_func.is_empty() {
+        return false;
+    }
+    // If header has a classic `#ifndef FOO_H` guard, it's a normal header unless re-included
+    let first_nonempty: Vec<&str> = text
+        .lines()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty() && !l.starts_with("//") && !l.starts_with("/*") && !l.starts_with('*'))
+        .take(3)
+        .collect();
+    if first_nonempty.first().is_some_and(|l| l.starts_with("#ifndef") || l.starts_with("#pragma once")) {
+        return false;
+    }
+    for line in text.lines() {
+        let t = line.trim();
+        if let Some(lp) = t.find('(') {
+            let ident = t[..lp].trim();
+            if is_ident(ident) && env.local_func.contains_key(ident) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn expand_xmacro_include(text: &str, env: &mut MacroEnv<'_>) -> (String, usize) {
+    let mut parts: Vec<String> = Vec::new();
+    let mut total_exp = 0usize;
+    let mut in_comment = false;
+    for line in text.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        let (exp, n, next_c) = expand_code_line(t, in_comment, env);
+        in_comment = next_c;
+        total_exp += n;
+        if !exp.trim().is_empty() {
+            parts.push(exp);
+        }
+    }
+    (parts.join(" "), total_exp)
+}
+
+fn load_header_macros_in_order(
+    text: &str,
+    header_path: &Path,
+    include_dirs: &[PathBuf],
+    env: &mut MacroEnv<'_>,
+    included_headers: &mut rustc_hash::FxHashSet<PathBuf>,
+    depth: usize,
+) {
+    if depth > 6 {
+        return;
+    }
+    let raw_lines: Vec<&str> = text.split('\n').collect();
+    let mut cond_stack: Vec<CondFrame> = Vec::new();
+    let mut i = 0usize;
+    while i < raw_lines.len() {
+        let cur_active = cond_stack.last().map_or(true, |f| f.branch_active);
+        let trimmed = raw_lines[i].trim_start();
+        if trimmed.starts_with('#') {
+            let mut joined = trimmed[1..].to_string();
+            let mut extra = 0usize;
+            while joined.trim_end().ends_with('\\') && i + 1 + extra < raw_lines.len() {
+                let end_len = joined.trim_end().len() - 1;
+                joined.truncate(end_len);
+                extra += 1;
+                joined.push(' ');
+                joined.push_str(raw_lines[i + extra].trim_start());
+            }
+            let dir = strip_line_comments(&joined);
+            let (kw, rest) = split_first_ident(dir.trim());
+            match kw {
+                "ifdef" => {
+                    let sym = rest.split_whitespace().next().unwrap_or("");
+                    let take = cur_active && env.is_defined(sym);
+                    cond_stack.push(CondFrame { parent_active: cur_active, branch_active: take, any_taken: take });
+                }
+                "ifndef" => {
+                    let sym = rest.split_whitespace().next().unwrap_or("");
+                    let take = cur_active && !env.is_defined(sym);
+                    cond_stack.push(CondFrame { parent_active: cur_active, branch_active: take, any_taken: take });
+                }
+                "if" => {
+                    let take = cur_active && eval_pp_if_expr(rest, env);
+                    cond_stack.push(CondFrame { parent_active: cur_active, branch_active: take, any_taken: take });
+                }
+                "elif" => {
+                    if let Some(top) = cond_stack.last_mut() {
+                        if top.parent_active && !top.any_taken {
+                            let cond = eval_pp_if_expr(rest, env);
+                            top.branch_active = cond;
+                            if cond { top.any_taken = true; }
+                        } else {
+                            top.branch_active = false;
+                        }
+                    }
+                }
+                "else" => {
+                    if let Some(top) = cond_stack.last_mut() {
+                        top.branch_active = top.parent_active && !top.any_taken;
+                        if top.branch_active { top.any_taken = true; }
+                    }
+                }
+                "endif" => {
+                    cond_stack.pop();
+                }
+                "define" if cur_active => {
+                    parse_local_define(rest, env);
+                }
+                "undef" if cur_active => {
+                    let sym = rest.split_whitespace().next().unwrap_or("");
+                    env.undef(sym);
+                }
+                "include" if cur_active => {
+                    if let Some(inc_name) = parse_local_include_name(rest) {
+                        if let Some(inc_path) = resolve_include_path(inc_name, Some(header_path), include_dirs) {
+                            if included_headers.insert(inc_path.clone()) {
+                                if let Ok(inc_text) = fs::read_to_string(&inc_path) {
+                                    load_header_macros_in_order(
+                                        &inc_text,
+                                        &inc_path,
+                                        include_dirs,
+                                        env,
+                                        included_headers,
+                                        depth + 1,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            i += 1 + extra;
+            continue;
+        }
+        i += 1;
+    }
+}
+
+/// Returns true if `line` contains a call to an expandable function-like macro whose `(` is not yet closed on this line.
+fn has_unclosed_func_macro_call(line: &str, env: &MacroEnv<'_>) -> bool {
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            break;
+        }
+        if bytes[i] == b'"' || bytes[i] == b'\'' {
+            let q = bytes[i];
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == q {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let ident = &line[start..i];
+            if let Some(fm) = env.get_func(ident) {
+                if should_expand_func_macro(ident, fm, env) {
+                    let mut j = i;
+                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if j < bytes.len() && bytes[j] == b'(' {
+                        if parse_macro_call_args(line, j).is_none() {
+                            return true;
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1610,5 +1952,51 @@ public:
         assert!(!pp.source.contains("win_only_dead_func"));
         assert!(pp.source.contains("int live_func (int x, int y)"));
         assert!(pp.source.contains("class  Widget") || pp.source.contains("class Widget"));
+    }
+
+    #[test]
+    fn extracts_fn_ptr_field_with_calling_convention_multiline_and_xmacro() {
+        let dir = std::env::temp_dir().join("cpg_preproc_p3_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let xh = dir.join("items.def");
+        std::fs::write(&xh, "X(alpha, 1)\nX(beta, 2)\n").unwrap();
+        let main_c = dir.join("main.c");
+
+        let src = r#"
+typedef struct internal_hooks {
+    void *(CJSON_CDECL *allocate)(size_t sz);
+    void (CJSON_CDECL *deallocate)(void *ptr);
+} internal_hooks;
+#define MY_EXPORT __attribute__((visibility("default")))
+#define MAKE_FN(ret, name) ret name(void)
+#define X(n, v) int n = v;
+#include "items.def"
+class MY_EXPORT Widget { int a; };
+MAKE_FN(
+    int,
+    multi_line_fn
+) { return 0; }
+"#;
+        let pk = scan_text(src);
+        assert_eq!(
+            pk.struct_fields.get("internal_hooks").map(|v| v.as_slice()),
+            Some(&["allocate".to_string(), "deallocate".to_string()][..])
+        );
+
+        let pp = preprocess_source_for_tu_with_includes(
+            src,
+            &pk,
+            &[],
+            true,
+            crate::type_resolver::TargetAbi::Lp64,
+            Some(&main_c),
+            &[dir.clone()],
+        );
+        assert_eq!(pp.source.lines().count(), src.lines().count());
+        assert!(pp.source.contains("int alpha = 1;") && pp.source.contains("int beta = 2;"));
+        assert!(pp.source.contains("int multi_line_fn(void)"));
+        assert!(pp.source.contains("class  Widget") || pp.source.contains("class Widget"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

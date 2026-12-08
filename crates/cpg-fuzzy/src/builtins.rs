@@ -123,6 +123,9 @@ pub fn seed_builtins(pk: &mut ProjectKnowledge) {
             .or_insert_with(|| rty.to_string());
         pk.known_funcs.insert(fname.to_string());
     }
+    for void_fn in ["free", "qsort", "bsearch", "exit", "abort", "perror"] {
+        pk.known_funcs.insert(void_fn.to_string());
+    }
 
     // 3. Common standard / STL opaque & RAII records
     let records = [

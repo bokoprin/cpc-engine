@@ -5,7 +5,7 @@
 pub mod builtins;
 pub mod preproc;
 pub mod type_resolver;
-pub use preproc::{preprocess_source_for_tu, PreprocessedTu, ProjectKnowledge};
+pub use preproc::{preprocess_source_for_tu, preprocess_source_for_tu_with_includes, PreprocessedTu, ProjectKnowledge};
 pub use type_resolver::{CType, TargetAbi};
 use type_resolver::{
     canonical_callee_name, classify_raii_kind, clean_type_name, estimate_type_size,
@@ -65,7 +65,7 @@ impl FuzzyExtractor {
             .enumerate()
             .map(|(idx, cmd)| -> Result<(TuShard, bool)> {
                 let mut fcmd = cmd.clone();
-                fcmd.arguments.push("__cpg_fuzzy_v2__".to_string());
+                fcmd.arguments.push("__cpg_fuzzy_v3__".to_string());
                 let digest = TuCache::hash_tu(&fcmd)?;
                 if let Some(cached) = cache.load(&digest)? {
                     return Ok((cached, true));
@@ -95,15 +95,37 @@ impl TuExtractor for FuzzyExtractor {
     fn extract(&self, cmd: &CompileCommand, tu_index: usize) -> Result<TuShard> {
         let raw_bytes = fs::read(&cmd.file)
             .with_context(|| format!("failed to read {}", cmd.file.display()))?;
-        let is_cpp = cmd
+        let raw_text = String::from_utf8_lossy(&raw_bytes);
+        let ext_is_cpp = cmd
             .file
             .extension()
             .and_then(|e| e.to_str())
             .is_some_and(|e| matches!(e, "cc" | "cpp" | "cxx" | "C" | "hpp" | "hh" | "hxx"));
+        let ext_is_h = cmd
+            .file
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e == "h");
+        let is_cpp = ext_is_cpp
+            || cmd.arguments.iter().any(|a| a == "c++" || a == "-xc++")
+            || (ext_is_h && looks_like_cpp_header(&raw_text));
 
         let mut extra_defines: Vec<(String, String)> = Vec::new();
+        let mut include_dirs: Vec<std::path::PathBuf> = Vec::new();
+        include_dirs.push(cmd.directory.clone());
         let mut iter_args = cmd.arguments.iter();
         while let Some(arg) = iter_args.next() {
+            if arg == "-I" {
+                if let Some(dir) = iter_args.next() {
+                    include_dirs.push(std::path::PathBuf::from(dir));
+                }
+                continue;
+            } else if let Some(dir) = arg.strip_prefix("-I") {
+                if !dir.is_empty() {
+                    include_dirs.push(std::path::PathBuf::from(dir));
+                }
+                continue;
+            }
             let def_str = if arg == "-D" {
                 iter_args.next().map(|s| s.as_str())
             } else {
@@ -120,13 +142,14 @@ impl TuExtractor for FuzzyExtractor {
             }
         }
 
-        let raw_text = String::from_utf8_lossy(&raw_bytes);
-        let pp = preprocess_source_for_tu(
+        let pp = preprocess_source_for_tu_with_includes(
             &raw_text,
             &self.knowledge,
             &extra_defines,
             is_cpp,
             TargetAbi::default(),
+            Some(&cmd.file),
+            &include_dirs,
         );
         let src_bytes = pp.source.into_bytes();
 
@@ -164,6 +187,8 @@ impl TuExtractor for FuzzyExtractor {
             active_bounds_guards: FxHashSet::default(),
             pending_calls: Vec::new(),
             raii_scopes: Vec::new(),
+            current_record: None,
+            current_record_bases: Vec::new(),
         };
 
         // Emit project-wide record/field layout metadata once per TU for downstream type-aware passes
@@ -256,6 +281,8 @@ struct FuzzyLowerCtx<'a> {
     active_bounds_guards: FxHashSet<String>,
     pending_calls: Vec<(NodeId, String)>,
     raii_scopes: Vec<Vec<(u32, u32, u8)>>,
+    current_record: Option<String>,
+    current_record_bases: Vec<String>,
 }
 
 impl<'a> FuzzyLowerCtx<'a> {
@@ -299,7 +326,8 @@ impl<'a> FuzzyLowerCtx<'a> {
                 }
             }
             "namespace_definition" | "linkage_specification" | "declaration_list"
-            | "preproc_ifdef" | "preproc_if" | "preproc_else" | "preproc_elif" => {
+            | "template_declaration" | "preproc_ifdef" | "preproc_if" | "preproc_else"
+            | "preproc_elif" => {
                 let mut c = n.walk();
                 for ch in n.named_children(&mut c) {
                     self.visit_top_level(ch, parent);
@@ -312,8 +340,12 @@ impl<'a> FuzzyLowerCtx<'a> {
     fn visit_record(&mut self, n: Node<'_>, parent: NodeId) {
         let name = n
             .child_by_field_name("name")
-            .map(|x| self.text(x))
+            .map(|x| self.text(x).trim())
             .unwrap_or("");
+        let body = match n.child_by_field_name("body") {
+            Some(b) => b,
+            None => return, // Skip forward declarations like `class XMLDocument;`
+        };
         let sym = if name.is_empty() {
             SymbolId::NONE
         } else {
@@ -328,33 +360,164 @@ impl<'a> FuzzyLowerCtx<'a> {
         );
         self.b.add_edge(EdgeLayer::Ast, parent, nid);
 
-        if let Some(body) = n.child_by_field_name("body") {
-            let mut c = body.walk();
-            for ch in body.named_children(&mut c) {
-                if ch.kind() == "field_declaration" {
-                    let fname = extract_declarator_name(ch, self.src);
-                    let fty = ch
-                        .child_by_field_name("type")
-                        .map(|t| self.text(t))
-                        .unwrap_or("");
-                    if !fname.is_empty() {
-                        let fsym = self.b.intern(&fname);
-                        let ftysym = if fty.is_empty() {
+        // Extract C++ base classes from `base_class_clause`
+        let mut bases: Vec<String> = Vec::new();
+        {
+            let mut bc = n.walk();
+            for ch in n.named_children(&mut bc) {
+                if ch.kind() == "base_class_clause" {
+                    let btxt = self.text(ch);
+                    for part in btxt.trim_start_matches(':').split(',') {
+                        let cleaned = part
+                            .replace("public", "")
+                            .replace("protected", "")
+                            .replace("private", "")
+                            .replace("virtual", "")
+                            .trim()
+                            .to_string();
+                        if !cleaned.is_empty() {
+                            let short = cleaned.rsplit("::").next().unwrap_or(&cleaned).to_string();
+                            bases.push(short);
+                        }
+                    }
+                }
+            }
+        }
+        if bases.is_empty() && !name.is_empty() {
+            if let Some(info) = self.knowledge.record_layouts.get(name) {
+                bases.extend(info.base_classes.iter().cloned());
+            }
+        }
+
+        let saved_rec = self.current_record.replace(name.to_string());
+        let saved_bases = std::mem::replace(&mut self.current_record_bases, bases);
+
+        let mut c = body.walk();
+        for ch in body.named_children(&mut c) {
+            self.visit_record_member(ch, nid, name);
+        }
+
+        self.current_record = saved_rec;
+        self.current_record_bases = saved_bases;
+    }
+
+    fn visit_record_member(&mut self, ch: Node<'_>, rec_nid: NodeId, rec_name: &str) {
+        match ch.kind() {
+            "function_definition" => {
+                self.visit_function_def(ch, rec_nid);
+            }
+            "template_declaration" => {
+                let mut tc = ch.walk();
+                for sub in ch.named_children(&mut tc) {
+                    self.visit_record_member(sub, rec_nid, rec_name);
+                }
+            }
+            "field_declaration" | "declaration" => {
+                let raw = self.text(ch);
+                let is_method_decl = find_child_kind(ch, "function_declarator").is_some();
+                if is_method_decl && !rec_name.is_empty() {
+                    let mname = extract_declarator_name(ch, self.src);
+                    if !mname.is_empty() && !mname.starts_with('~') {
+                        let qual = format!("{}::{}", rec_name, mname);
+                        let is_virtual = raw.contains("virtual ") || raw.contains("override");
+                        let msym = self.b.intern(&qual);
+                        let fty = ch
+                            .child_by_field_name("type")
+                            .map(|t| self.text(t))
+                            .unwrap_or("");
+                        let mtysym = if fty.is_empty() {
                             SymbolId::NONE
                         } else {
                             self.b.intern(fty)
                         };
-                        let fnid = self.b.add_node(
-                            NodeKind::FieldDecl,
+                        let mnid = self.b.add_node(
+                            NodeKind::MethodDecl,
                             NodeFlags::NONE,
-                            fsym,
-                            ftysym,
+                            msym,
+                            mtysym,
                             self.span(ch),
                         );
-                        self.b.add_edge(EdgeLayer::Ast, nid, fnid);
+                        self.b.add_edge(EdgeLayer::Ast, rec_nid, mnid);
+                        self.func_nodes.entry(qual.clone()).or_insert(mnid);
+                        if is_virtual {
+                            self.emit_vtable_bindings(rec_name, &mname, &qual, mnid.0);
+                        }
                     }
-                } else if ch.kind() == "function_definition" {
-                    self.visit_function_def(ch, nid);
+                    return;
+                }
+                let fname = extract_declarator_name(ch, self.src);
+                let fty = ch
+                    .child_by_field_name("type")
+                    .map(|t| self.text(t))
+                    .unwrap_or("");
+                if !fname.is_empty() {
+                    let fsym = self.b.intern(&fname);
+                    let ftysym = if fty.is_empty() {
+                        SymbolId::NONE
+                    } else {
+                        self.b.intern(fty)
+                    };
+                    let fnid = self.b.add_node(
+                        NodeKind::FieldDecl,
+                        NodeFlags::NONE,
+                        fsym,
+                        ftysym,
+                        self.span(ch),
+                    );
+                    self.b.add_edge(EdgeLayer::Ast, rec_nid, fnid);
+                }
+            }
+            "struct_specifier" | "class_specifier" | "union_specifier" => {
+                self.visit_record(ch, rec_nid);
+            }
+            _ => {}
+        }
+    }
+
+    fn emit_vtable_bindings(&mut self, rec_name: &str, short_method: &str, qual_method: &str, node_id: u32) {
+        let fsym = self.b.intern(short_method).0;
+        let vsym = self.b.intern(qual_method).0;
+        let tsym = self.b.intern(qual_method).0;
+        self.b.add_init_binding(InitBinding {
+            row_idx: 0,
+            col_idx: -1,
+            val_int: NO_INT_VAL,
+            table_sym: tsym,
+            field_sym: fsym,
+            val_sym: vsym,
+            node_id,
+            is_func_ptr: 1,
+            _pad: [0; 7],
+        });
+        // Walk base classes (direct + transitive via ProjectKnowledge)
+        let mut bases_to_visit: Vec<String> = self.current_record_bases.clone();
+        if bases_to_visit.is_empty() {
+            if let Some(info) = self.knowledge.record_layouts.get(rec_name) {
+                bases_to_visit.extend(info.base_classes.iter().cloned());
+            }
+        }
+        let mut seen = FxHashSet::default();
+        while let Some(base) = bases_to_visit.pop() {
+            if base.is_empty() || base == rec_name || !seen.insert(base.clone()) {
+                continue;
+            }
+            let base_key = self.b.intern(&format!("{}::{}", base, short_method)).0;
+            self.b.add_init_binding(InitBinding {
+                row_idx: 0,
+                col_idx: -1,
+                val_int: NO_INT_VAL,
+                table_sym: base_key,
+                field_sym: fsym,
+                val_sym: vsym,
+                node_id,
+                is_func_ptr: 1,
+                _pad: [0; 7],
+            });
+            if let Some(binfo) = self.knowledge.record_layouts.get(&base) {
+                for gb in &binfo.base_classes {
+                    if !seen.contains(gb) {
+                        bases_to_visit.push(gb.clone());
+                    }
                 }
             }
         }
@@ -365,7 +528,13 @@ impl<'a> FuzzyLowerCtx<'a> {
             Some(d) => d,
             None => return,
         };
-        let fn_name = extract_declarator_name(decl, self.src);
+        let raw_fn_name = extract_declarator_name(decl, self.src);
+        let is_in_record = self.current_record.as_deref().is_some_and(|r| !r.is_empty());
+        let fn_name = if is_in_record && !raw_fn_name.is_empty() && !raw_fn_name.contains("::") {
+            format!("{}::{}", self.current_record.as_deref().unwrap(), raw_fn_name)
+        } else {
+            raw_fn_name.clone()
+        };
         let ret_ty = n
             .child_by_field_name("type")
             .map(|t| self.text(t))
@@ -416,6 +585,15 @@ impl<'a> FuzzyLowerCtx<'a> {
                 is_static: if is_static_fn { 1 } else { 0 },
                 _pad: [0; 3],
             });
+            // Emit vtable bindings for virtual/override methods or out-of-line derived methods
+            if let Some((cls, mth)) = fn_name.rsplit_once("::") {
+                let is_virt_or_override = raw_text.contains("virtual ") || raw_text.contains("override");
+                let has_base = !self.current_record_bases.is_empty()
+                    || self.knowledge.record_layouts.get(cls).is_some_and(|r| !r.base_classes.is_empty());
+                if !mth.starts_with('~') && mth != cls && (is_virt_or_override || has_base) {
+                    self.emit_vtable_bindings(cls, mth, &fn_name, fn_nid.0);
+                }
+            }
         }
 
         let saved_fn = self.current_fn;
@@ -424,6 +602,13 @@ impl<'a> FuzzyLowerCtx<'a> {
         let saved_null = std::mem::take(&mut self.active_null_guards);
         let saved_bounds = std::mem::take(&mut self.active_bounds_guards);
         self.current_fn = fn_nid.0;
+        if let Some((cls, _)) = fn_name.rsplit_once("::") {
+            self.var_types.insert("this".to_string(), cls.to_string());
+        } else if let Some(ref cls) = self.current_record {
+            if !cls.is_empty() {
+                self.var_types.insert("this".to_string(), cls.clone());
+            }
+        }
 
         // Extract parameters
         if let Some(params) = find_child_kind(decl, "parameter_list") {
@@ -451,6 +636,15 @@ impl<'a> FuzzyLowerCtx<'a> {
                         );
                         self.b.add_edge(EdgeLayer::Ast, fn_nid, pnid);
                         self.local_decls.insert(pname.clone(), pnid);
+                        let scoped_param = format!("{}::{}", self.current_fn_name, pname);
+                        let sp_sym = self.b.intern(&scoped_param).0;
+                        self.b.add_symbol_usr(SymbolUsrMeta {
+                            node_id: pnid.0,
+                            usr_sym: sp_sym,
+                            scoped_sym: sp_sym,
+                            is_static: 0,
+                            _pad: [0; 3],
+                        });
                         if !pty.is_empty() {
                             self.var_types.insert(pname.clone(), clean_type_name(pty));
                             self.raw_var_types.insert(pname, pty.to_string());
@@ -669,12 +863,22 @@ impl<'a> FuzzyLowerCtx<'a> {
                 let v = ch.child_by_field_name("value").unwrap_or(ch);
                 (desig, v)
             } else {
+                let resolved_ty = self.knowledge.resolve_typedef(struct_ty);
                 let pos_field = self
                     .knowledge
                     .struct_fields
                     .get(struct_ty)
+                    .or_else(|| self.knowledge.struct_fields.get(&resolved_ty))
                     .and_then(|fs| fs.get(i))
                     .cloned()
+                    .or_else(|| {
+                        self.knowledge
+                            .record_layouts
+                            .get(struct_ty)
+                            .or_else(|| self.knowledge.record_layouts.get(&resolved_ty))
+                            .and_then(|r| r.fields.get(i))
+                            .map(|f| f.name.clone())
+                    })
                     .unwrap_or_default();
                 (pos_field, ch)
             };
@@ -1365,6 +1569,22 @@ impl<'a> FuzzyLowerCtx<'a> {
 
                 if !is_indirect {
                     self.pending_calls.push((nid, callee_clean.clone()));
+                    let upper_callee = callee_clean.to_ascii_uppercase();
+                    if matches!(
+                        upper_callee.as_str(),
+                        "ASSERT" | "MG_ASSERT" | "TIXMLASSERT" | "XMLASSERT" | "CHECK" | "DCHECK" | "G_ASSERT"
+                    ) {
+                        if let Some(args) = e.child_by_field_name("arguments") {
+                            if let Some(first_arg) = args.named_child(0) {
+                                let mut then_g = Vec::new();
+                                let mut else_g = Vec::new();
+                                self.extract_fuzzy_guards(first_arg, nid.0, &mut then_g, &mut else_g);
+                                for g in then_g {
+                                    self.active_null_guards.insert(g);
+                                }
+                            }
+                        }
+                    }
                     if matches!(callee_clean.as_str(), "free" | "cJSON_free") {
                         self.b.add_guard_meta(GuardMeta {
                             const_val: 0,
@@ -1448,18 +1668,35 @@ impl<'a> FuzzyLowerCtx<'a> {
                 }
 
                 if !lhs_txt.starts_with('*') && !lhs_txt.is_empty() {
+                    let rhs_raw_str = self.text(rhs).trim();
+                    let assign_state: i64 = if matches!(rhs_raw_str, "NULL" | "0" | "nullptr") {
+                        0 // assigned NULL
+                    } else if rhs_raw_str.starts_with('&') || rhs_raw_str.starts_with('"') {
+                        1 // proven non-null
+                    } else if rhs_raw_str.contains("malloc(")
+                        || rhs_raw_str.contains("calloc(")
+                        || rhs_raw_str.contains("realloc(")
+                    {
+                        2 // freshly heap-allocated (nullable)
+                    } else {
+                        3 // general reassignment (revives freed pointer)
+                    };
                     let lsym = self.b.intern(lhs_txt).0;
                     self.b.add_guard_meta(GuardMeta {
-                        const_val: 0,
+                        const_val: assign_state,
                         node_id: nid.0,
                         enclosing_fn: self.current_fn,
                         var_sym: lsym,
                         aux_sym: u32::MAX,
                         kind: 7,
-                        is_guarded: 0,
+                        is_guarded: if assign_state == 1 { 1 } else { 0 },
                         _pad: [0; 6],
                     });
-                    self.active_null_guards.remove(lhs_txt);
+                    if assign_state == 1 {
+                        self.active_null_guards.insert(lhs_txt.to_string());
+                    } else {
+                        self.active_null_guards.remove(lhs_txt);
+                    }
                 }
 
                 self.emit_ptr_assign_constraints(nid.0, lhs_txt, rhs_txt);
@@ -1732,6 +1969,28 @@ impl<'a> FuzzyLowerCtx<'a> {
             return;
         }
 
+        // `s->field = rhs` or `s.field = rhs` -> FieldStore (`kind = 6`)
+        if let Some((base, fld)) = lhs.rsplit_once("->").or_else(|| lhs.rsplit_once('.')) {
+            let b = base.trim();
+            let f = fld.trim();
+            let r = clean_rhs;
+            if is_simple_ident(b) && is_simple_ident(f) && is_simple_ident(r) {
+                let bsym = self.b.intern(b).0;
+                let fsym = self.b.intern(f).0;
+                let rsym = self.b.intern(r).0;
+                self.b.add_ptr_constraint(PtrConstraint {
+                    node_id: site_nid,
+                    enclosing_fn: self.current_fn,
+                    lhs_sym: bsym,
+                    rhs_sym: rsym,
+                    field_sym: fsym,
+                    kind: 6,
+                    _pad: [0; 3],
+                });
+            }
+            return;
+        }
+
         if !is_simple_ident(lhs) {
             return;
         }
@@ -1942,4 +2201,22 @@ fn quick_scan_fn_names(src: &str) -> FxHashSet<String> {
         }
     }
     out
+}
+
+fn looks_like_cpp_header(src: &str) -> bool {
+    for line in src.lines().take(400) {
+        let t = line.trim();
+        if t.starts_with("class ")
+            || t.starts_with("namespace ")
+            || t.starts_with("template<")
+            || t.starts_with("template <")
+            || t.contains("virtual ")
+            || t == "public:"
+            || t == "private:"
+            || t == "protected:"
+        {
+            return true;
+        }
+    }
+    false
 }

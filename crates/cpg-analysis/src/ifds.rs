@@ -381,14 +381,22 @@ pub struct IfdsTaintReport {
     pub truncated: bool,
 }
 
-/// Context-sensitive IFDS taint reachability over SVFG + Call-Return pairs.
-/// Properly matches call/return sites so `caller_A -> helper -> caller_B` is never leaked!
+/// Variable / Positional-Arg / Access-Path-Level Context-Sensitive IFDS Taint Solver (`D = u32`).
+/// - `FACT_ANY (0)`: expression / return-value taint
+/// - `FACT_PARAM_BASE + idx (1..1023)`: positional callee parameter `idx`
+/// - `FACT_SYM_BASE + sym_id (>= 1024)`: interned variable / access-path symbol (`buf`, `req->body`, etc.)
+/// Properly binds `call_args_map` <-> `fn_params` in `call_flow` and `return_flow` so
+/// `foo(tainted, clean)` never pollutes `param#1` inside `foo`, and `caller_A -> helper -> caller_B` never leaks.
 pub fn run_ifds_taint(
     shards: &[TuShard],
     svfg: &Svfg,
     cfg: &AnalysisConfig,
     lib_db: &LibraryModelDb,
 ) -> IfdsTaintReport {
+    const FACT_ANY: u32 = 0;
+    const FACT_PARAM_BASE: u32 = 1;
+    const FACT_SYM_BASE: u32 = 1024;
+
     let mut node_bases = Vec::with_capacity(shards.len());
     let mut total_nodes = 0usize;
     for s in shards {
@@ -399,15 +407,33 @@ pub fn run_ifds_taint(
     let source_set: FxHashSet<&str> = cfg.taint_sources.iter().map(|s| s.as_str()).collect();
     let sink_set: FxHashSet<&str> = cfg.taint_sinks.iter().map(|(k, _)| k.as_str()).collect();
 
+    let mut sym_intern: FxHashMap<String, u32> = FxHashMap::default();
+    let mut next_sym_fact: u32 = FACT_SYM_BASE;
+    let mut intern_fact = |name: &str| -> u32 {
+        if name.is_empty() {
+            return FACT_ANY;
+        }
+        if let Some(&id) = sym_intern.get(name) {
+            id
+        } else {
+            let id = next_sym_fact;
+            next_sym_fact = next_sym_fact.saturating_add(1);
+            sym_intern.insert(name.to_string(), id);
+            id
+        }
+    };
+
     let mut fn_defs: FxHashMap<String, u32> = FxHashMap::default();
     let mut static_fn_defs: FxHashMap<(usize, String), u32> = FxHashMap::default();
     let mut owner_fn: Vec<u32> = vec![u32::MAX; total_nodes];
+    let mut node_sym_fact: Vec<u32> = vec![FACT_ANY; total_nodes];
+    let mut param_index_of_node: FxHashMap<u32, u16> = FxHashMap::default();
     let mut fn_params: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
     let mut fn_returns: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
     let mut call_targets: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
-    let mut call_args_map: FxHashMap<u32, Vec<(u16, u32)>> = FxHashMap::default();
+    let mut call_args_map: FxHashMap<u32, Vec<(u16, u32, u32)>> = FxHashMap::default();
     let mut sanitizer_nodes: FxHashSet<u32> = FxHashSet::default();
-    let mut seeds: Vec<(u32, u8)> = Vec::new();
+    let mut seeds: Vec<(u32, u32)> = Vec::new();
     let mut sinks: Vec<(u32, String)> = Vec::new();
 
     for (t, s) in shards.iter().enumerate() {
@@ -421,7 +447,11 @@ pub fn run_ifds_taint(
                 if (uk == NodeKind::FunctionDecl.as_u8() || uk == NodeKind::MethodDecl.as_u8())
                     && vk == NodeKind::ParamDecl.as_u8()
                 {
-                    fn_params.entry(base + u).or_default().push(base + v);
+                    let params = fn_params.entry(base + u).or_default();
+                    let pidx = params.len() as u16;
+                    let pgid = base + v;
+                    params.push(pgid);
+                    param_index_of_node.insert(pgid, pidx);
                 }
                 if vk == NodeKind::ReturnStmt.as_u8()
                     && (uk == NodeKind::FunctionDecl.as_u8() || uk == NodeKind::MethodDecl.as_u8())
@@ -432,22 +462,33 @@ pub fn run_ifds_taint(
         }
         for nid in 0..s.num_nodes() {
             let k = s.node_kind[nid];
+            let gid = base + nid as u32;
+            let sym_name = s.symbol_str(s.node_sym[nid].0);
+            if matches!(
+                k,
+                x if x == NodeKind::VarDecl.as_u8()
+                    || x == NodeKind::ParamDecl.as_u8()
+                    || x == NodeKind::Identifier.as_u8()
+                    || x == NodeKind::MemberExpr.as_u8()
+            ) && !sym_name.is_empty()
+            {
+                node_sym_fact[gid as usize] = intern_fact(sym_name);
+            }
+
             if k == NodeKind::FunctionDecl.as_u8() || k == NodeKind::MethodDecl.as_u8() {
-                let fn_gid = base + nid as u32;
-                let name = s.symbol_str(s.node_sym[nid].0).to_string();
-                if !name.is_empty() {
+                if !sym_name.is_empty() {
                     let is_static = (s.node_flags[nid] & cpg_core::NodeFlags::IS_STATIC) != 0;
                     if is_static {
-                        static_fn_defs.insert((t, name), fn_gid);
+                        static_fn_defs.insert((t, sym_name.to_string()), gid);
                     } else {
-                        fn_defs.entry(name).or_insert(fn_gid);
+                        fn_defs.entry(sym_name.to_string()).or_insert(gid);
                     }
                 }
                 let mut stack = vec![nid as u32];
                 while let Some(u) = stack.pop() {
                     let gu = (base + u) as usize;
                     if owner_fn[gu] == u32::MAX {
-                        owner_fn[gu] = fn_gid;
+                        owner_fn[gu] = gid;
                         if let Some(ch) = ast_adj.get(&u) {
                             for &c in ch {
                                 let ck = s.node_kind[c as usize];
@@ -459,15 +500,13 @@ pub fn run_ifds_taint(
                     }
                 }
             } else if k == NodeKind::CallExpr.as_u8() {
-                let cname = s.symbol_str(s.node_sym[nid].0);
-                let gid = base + nid as u32;
-                if source_set.contains(cname) {
-                    seeds.push((gid, 1));
+                if source_set.contains(sym_name) {
+                    seeds.push((gid, FACT_ANY));
                 }
-                if sink_set.contains(cname) {
-                    sinks.push((gid, cname.to_string()));
+                if sink_set.contains(sym_name) {
+                    sinks.push((gid, sym_name.to_string()));
                 }
-                if lib_db.sanitizers.contains(cname) {
+                if lib_db.sanitizers.contains(sym_name) {
                     sanitizer_nodes.insert(gid);
                 }
             }
@@ -477,7 +516,12 @@ pub fn run_ifds_taint(
     for (t, s) in shards.iter().enumerate() {
         let base = node_bases[t];
         for ca in &s.call_args {
-            call_args_map.entry(base + ca.call_node).or_default().push((ca.arg_index, base + ca.arg_node));
+            let arg_sym = s.symbol_str(ca.arg_sym);
+            let afact = intern_fact(arg_sym);
+            call_args_map
+                .entry(base + ca.call_node)
+                .or_default()
+                .push((ca.arg_index, base + ca.arg_node, afact));
         }
         for &cs in &s.call_sites {
             let cname = s.symbol_str(cs.callee_sym);
@@ -493,17 +537,19 @@ pub fn run_ifds_taint(
 
     struct TaintIfds<'a> {
         svfg: &'a Svfg,
-        seeds: &'a [(u32, u8)],
+        seeds: &'a [(u32, u32)],
         owner_fn: &'a [u32],
+        node_sym_fact: &'a [u32],
+        param_index_of_node: &'a FxHashMap<u32, u16>,
         call_targets: &'a FxHashMap<u32, Vec<u32>>,
-        call_args_map: &'a FxHashMap<u32, Vec<(u16, u32)>>,
+        call_args_map: &'a FxHashMap<u32, Vec<(u16, u32, u32)>>,
         fn_params: &'a FxHashMap<u32, Vec<u32>>,
         fn_returns: &'a FxHashMap<u32, Vec<u32>>,
         sanitizer_nodes: &'a FxHashSet<u32>,
     }
 
-    impl<'a> IfdsProblem<u8> for TaintIfds<'a> {
-        fn seeds(&self) -> Vec<(u32, u8)> {
+    impl<'a> IfdsProblem<u32> for TaintIfds<'a> {
+        fn seeds(&self) -> Vec<(u32, u32)> {
             self.seeds.to_vec()
         }
         fn is_call_site(&self, node: u32) -> bool {
@@ -516,11 +562,21 @@ pub fn run_ifds_taint(
             Some(call_node)
         }
         fn normal_succs(&self, node: u32) -> Vec<u32> {
-            self.svfg
+            let mut out: Vec<u32> = self
+                .svfg
                 .adj
                 .get(&node)
                 .map(|es| es.iter().map(|e| e.dst).collect())
-                .unwrap_or_default()
+                .unwrap_or_default();
+            // Function entry node connects to its ParamDecl nodes so positional param facts reach them
+            if let Some(params) = self.fn_params.get(&node) {
+                for &p in params {
+                    if !out.contains(&p) {
+                        out.push(p);
+                    }
+                }
+            }
+            out
         }
         fn is_exit_node(&self, node: u32) -> bool {
             if let Some(&efn) = self.owner_fn.get(node as usize) {
@@ -538,39 +594,92 @@ pub fn run_ifds_taint(
                 .copied()
                 .filter(|&f| f != u32::MAX)
         }
-        fn normal_flow(&self, _src: u32, dst: u32, d: IfdsFact<u8>) -> Vec<IfdsFact<u8>> {
+        fn normal_flow(&self, _src: u32, dst: u32, d: IfdsFact<u32>) -> Vec<IfdsFact<u32>> {
             if self.sanitizer_nodes.contains(&dst) {
                 return Vec::new();
             }
-            vec![d]
-        }
-        fn call_flow(&self, call: u32, callee: u32, d: IfdsFact<u8>) -> Vec<IfdsFact<u8>> {
-            if self.sanitizer_nodes.contains(&call) {
-                return Vec::new();
-            }
-            if let IfdsFact::Fact(1) = d {
-                // Only propagate taint into callee if callee takes parameters or has no explicit param metadata.
-                let has_params = self.fn_params.get(&callee).is_none_or(|p| !p.is_empty());
-                let has_args = self.call_args_map.get(&call).is_none_or(|a| !a.is_empty());
-                if has_params && has_args {
-                    return vec![d];
+            let IfdsFact::Fact(f) = d else {
+                return vec![d];
+            };
+            // Positional parameter binding at callee entry: `FACT_PARAM_BASE + idx` only matches ParamDecl `idx`
+            if (FACT_PARAM_BASE..FACT_SYM_BASE).contains(&f) {
+                let target_idx = (f - FACT_PARAM_BASE) as u16;
+                if let Some(&pidx) = self.param_index_of_node.get(&dst) {
+                    if pidx == target_idx {
+                        let dst_sym = self.node_sym_fact.get(dst as usize).copied().unwrap_or(FACT_ANY);
+                        return vec![IfdsFact::Fact(dst_sym)];
+                    }
+                    return Vec::new();
                 }
                 return Vec::new();
             }
-            vec![d]
+            // Normal intra-procedural dataflow: adopt destination variable/access-path symbol if present
+            let dst_sym = self.node_sym_fact.get(dst as usize).copied().unwrap_or(FACT_ANY);
+            if dst_sym != FACT_ANY {
+                vec![IfdsFact::Fact(dst_sym)]
+            } else {
+                vec![IfdsFact::Fact(f)]
+            }
         }
-        fn return_flow(&self, call: u32, _callee_exit: u32, _ret_site: u32, d: IfdsFact<u8>) -> Vec<IfdsFact<u8>> {
+        fn call_flow(&self, call: u32, callee: u32, d: IfdsFact<u32>) -> Vec<IfdsFact<u32>> {
             if self.sanitizer_nodes.contains(&call) {
                 return Vec::new();
             }
-            vec![d]
+            let IfdsFact::Fact(f) = d else {
+                return vec![d];
+            };
+            let params = match self.fn_params.get(&callee) {
+                Some(p) if !p.is_empty() => p,
+                _ => return Vec::new(),
+            };
+            let Some(args) = self.call_args_map.get(&call) else {
+                return if f == FACT_ANY {
+                    vec![IfdsFact::Fact(FACT_PARAM_BASE)]
+                } else {
+                    Vec::new()
+                };
+            };
+            if args.is_empty() {
+                return Vec::new();
+            }
+            let mut out = Vec::new();
+            if f >= FACT_SYM_BASE {
+                // Match ONLY the exact argument position(s) carrying this variable/access-path symbol!
+                for &(arg_idx, _arg_node, arg_fact) in args {
+                    if arg_fact == f && (arg_idx as usize) < params.len() && (arg_idx as u32) < 1022 {
+                        let pf = IfdsFact::Fact(FACT_PARAM_BASE + arg_idx as u32);
+                        if !out.contains(&pf) {
+                            out.push(pf);
+                        }
+                    }
+                }
+            }
+            if out.is_empty() && f == FACT_ANY {
+                // Expression-level taint flowing into call_node: bind to available param indices (capped at 4)
+                for &(arg_idx, _, _) in args.iter().take(4) {
+                    if (arg_idx as usize) < params.len() && (arg_idx as u32) < 1022 {
+                        let pf = IfdsFact::Fact(FACT_PARAM_BASE + arg_idx as u32);
+                        if !out.contains(&pf) {
+                            out.push(pf);
+                        }
+                    }
+                }
+            }
+            out
         }
-        fn call_to_return_flow(&self, call: u32, _ret_site: u32, d: IfdsFact<u8>) -> Vec<IfdsFact<u8>> {
+        fn return_flow(&self, call: u32, _callee_exit: u32, _ret_site: u32, d: IfdsFact<u32>) -> Vec<IfdsFact<u32>> {
             if self.sanitizer_nodes.contains(&call) {
                 return Vec::new();
             }
-            // If callee has a known body with return statements, let summary edges carry return taint;
-            // otherwise (void/extern/incomplete body) preserve local taint through call-to-return.
+            match d {
+                IfdsFact::Zero => vec![IfdsFact::Zero],
+                IfdsFact::Fact(_) => vec![IfdsFact::Fact(FACT_ANY)],
+            }
+        }
+        fn call_to_return_flow(&self, call: u32, _ret_site: u32, d: IfdsFact<u32>) -> Vec<IfdsFact<u32>> {
+            if self.sanitizer_nodes.contains(&call) {
+                return Vec::new();
+            }
             let has_internal_return = self
                 .call_targets
                 .get(&call)
@@ -587,6 +696,8 @@ pub fn run_ifds_taint(
         svfg,
         seeds: &seeds,
         owner_fn: &owner_fn,
+        node_sym_fact: &node_sym_fact,
+        param_index_of_node: &param_index_of_node,
         call_targets: &call_targets,
         call_args_map: &call_args_map,
         fn_params: &fn_params,
@@ -597,13 +708,15 @@ pub fn run_ifds_taint(
     let sol = solve_ifds(&prob, 200_000);
     let mut traces = Vec::new();
     for (sink_nid, sink_name) in sinks {
-        if sol.reachable_facts.get(&sink_nid).is_some_and(|fs| fs.contains(&1)) {
-            let witness_nodes = sol.reconstruct_witness(sink_nid, 1, 24);
-            traces.push(TaintFindingTrace {
-                sink_node: sink_nid,
-                sink_name,
-                witness_nodes,
-            });
+        if let Some(fs) = sol.reachable_facts.get(&sink_nid) {
+            if let Some(&first_fact) = fs.iter().next() {
+                let witness_nodes = sol.reconstruct_witness(sink_nid, first_fact, 24);
+                traces.push(TaintFindingTrace {
+                    sink_node: sink_nid,
+                    sink_name,
+                    witness_nodes,
+                });
+            }
         }
     }
 

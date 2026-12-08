@@ -1,6 +1,6 @@
 use crate::summary::FunctionSummaries;
 use cpg_builder::TuShard;
-use cpg_core::{EdgeLayer, MmapGraph, NodeId, NodeKind};
+use cpg_core::{EdgeLayer, MmapGraph, NodeFlags, NodeId, NodeKind};
 use cpg_io::{Confidence, Finding, TraceStep};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::VecDeque;
@@ -34,8 +34,18 @@ pub fn run_concurrency_analysis(
     let mut concurrent_tasks: Vec<(String, String)> = Vec::new();
     let mut named_root_seen: FxHashSet<String> = FxHashSet::default();
     let mut spawn_counts: FxHashMap<String, usize> = FxHashMap::default();
+    let mut main_tu_count: usize = 0;
+    let mut task_tus: FxHashMap<String, FxHashSet<usize>> = FxHashMap::default();
     // Flow-sensitive lockset at each global_access node: (tu_idx, access_node) -> held locks
     let mut access_held_locks: FxHashMap<(usize, u32), FxHashSet<String>> = FxHashMap::default();
+    // TU-scoped static globals (`static int x;` cannot race across distinct TUs)
+    let mut static_globals: FxHashSet<(usize, String)> = FxHashSet::default();
+    // Atomic variables (C11 `_Atomic`, C++ `std::atomic`, `__sync_*` / `__atomic_*` / `atomic_*`)
+    let mut atomic_vars: FxHashSet<(usize, String)> = FxHashSet::default();
+    // Earliest thread-spawn byte offset inside each `(tu_idx, enclosing_fn)` to exclude pre-spawn init
+    let mut first_spawn_byte: FxHashMap<(usize, u32), u32> = FxHashMap::default();
+    // Interprocedural caller-held locks at call sites: `callee_name -> Vec<held_locks_at_call>`
+    let mut callee_caller_locks: FxHashMap<String, Vec<FxHashSet<String>>> = FxHashMap::default();
 
     let mut node_bases = Vec::with_capacity(shards.len());
     let mut base_acc = 0u32;
@@ -98,14 +108,22 @@ pub fn run_concurrency_analysis(
         };
 
         let mut local_fn_names: FxHashMap<u32, String> = FxHashMap::default();
+        let g_tys = graph.node_types();
+        let g_flags = graph.node_flags();
         for nid in 0..n_nodes {
             let gnid = (base as usize) + nid;
             if gnid < g_kinds.len() {
                 let k = g_kinds[gnid];
                 if k == NodeKind::FunctionDecl.as_u8() || k == NodeKind::MethodDecl.as_u8() {
-                    let name = graph.symbol_str(g_syms[gnid]).to_string();
-                    if !name.is_empty() {
-                        let lower = name.to_ascii_lowercase();
+                    let raw_name = graph.symbol_str(g_syms[gnid]).to_string();
+                    if !raw_name.is_empty() {
+                        let lower = raw_name.to_ascii_lowercase();
+                        // Scope `main` per TU so multi-example repos don't merge independent `main()` functions
+                        let name = if lower == "main" {
+                            format!("main@tu{}", tu_idx)
+                        } else {
+                            raw_name
+                        };
                         if (lower == "main"
                             || lower.contains("_isr")
                             || lower.contains("isr_")
@@ -113,9 +131,29 @@ pub fn run_concurrency_analysis(
                             || lower.contains("worker_thread"))
                             && named_root_seen.insert(name.clone())
                         {
+                            if lower == "main" {
+                                main_tu_count += 1;
+                            } else {
+                                task_tus.entry(name.clone()).or_default().insert(tu_idx);
+                            }
                             concurrent_tasks.push((name.clone(), name.clone()));
                         }
                         local_fn_names.insert(nid as u32, name);
+                    }
+                } else if k == NodeKind::VarDecl.as_u8() {
+                    let vname = graph.symbol_str(g_syms[gnid]).to_string();
+                    if !vname.is_empty() {
+                        if (g_flags[gnid] & NodeFlags::IS_STATIC) != 0 {
+                            static_globals.insert((tu_idx, vname.clone()));
+                        }
+                        let ty = graph.symbol_str(g_tys[gnid]);
+                        if ty.contains("_Atomic")
+                            || ty.contains("std::atomic")
+                            || ty.contains("atomic_")
+                            || ty.contains("atomic_t")
+                        {
+                            atomic_vars.insert((tu_idx, vname));
+                        }
                     }
                 }
             }
@@ -125,6 +163,15 @@ pub fn run_concurrency_analysis(
         // Extract only the actual callback argument position per API.
         for &cs in &s.call_sites {
             let cname = s.symbol_str(cs.callee_sym);
+            if cname.starts_with("__sync_")
+                || cname.starts_with("__atomic_")
+                || cname.starts_with("atomic_")
+            {
+                let a0 = s.symbol_str(cs.arg0_sym).trim_start_matches('&').trim();
+                if !a0.is_empty() {
+                    atomic_vars.insert((tu_idx, a0.to_string()));
+                }
+            }
             let cb_raw = match cname {
                 "pthread_create" | "uv_queue_work" | "uv_async_init" => Some(cs.arg2_sym),
                 "uv_thread_create" => Some(cs.arg1_sym),
@@ -132,6 +179,13 @@ pub fn run_concurrency_analysis(
                 _ => None,
             };
             if let Some(raw) = cb_raw {
+                if cs.enclosing_fn != u32::MAX && (cs.call_node as usize) < n_nodes {
+                    let sp_byte = s.node_span[cs.call_node as usize].start_byte;
+                    first_spawn_byte
+                        .entry((tu_idx, cs.enclosing_fn))
+                        .and_modify(|e| *e = (*e).min(sp_byte))
+                        .or_insert(sp_byte);
+                }
                 let cb = s.symbol_str(raw);
                 if !cb.is_empty() {
                     let cnt = spawn_counts.entry(cb.to_string()).or_insert(0);
@@ -141,6 +195,7 @@ pub fn run_concurrency_analysis(
                     } else {
                         format!("{}#{}", cb, *cnt)
                     };
+                    task_tus.entry(label.clone()).or_default().insert(tu_idx);
                     if *cnt > 1 || named_root_seen.insert(cb.to_string()) {
                         concurrent_tasks.push((label, cb.to_string()));
                     }
@@ -306,18 +361,24 @@ pub fn run_concurrency_analysis(
                 }
             }
 
-            // Cross-function lock-order edges using the flow-sensitive lockset held at each call site
+            // Cross-function lock-order edges + interprocedural held-lock propagation at each call site
             if let Some(callees) = calls_by_fn.get(&fn_id) {
                 for &(call_nid, callee) in callees {
+                    let held_at_call: FxHashSet<String> = if has_cfg {
+                        cfg_held
+                            .get(&lift_to_cfg(call_nid))
+                            .cloned()
+                            .unwrap_or_default()
+                    } else {
+                        fn_held_locks.get(&fn_name).cloned().unwrap_or_default()
+                    };
+                    if !held_at_call.is_empty() {
+                        callee_caller_locks
+                            .entry(callee.to_string())
+                            .or_default()
+                            .push(held_at_call.clone());
+                    }
                     if let Some(clocks) = summaries.acquired_locks.get(callee) {
-                        let held_at_call: FxHashSet<String> = if has_cfg {
-                            cfg_held
-                                .get(&lift_to_cfg(call_nid))
-                                .cloned()
-                                .unwrap_or_default()
-                        } else {
-                            fn_held_locks.get(&fn_name).cloned().unwrap_or_default()
-                        };
                         for a in &held_at_call {
                             for b in clocks {
                                 if a != b
@@ -430,12 +491,26 @@ pub fn run_concurrency_analysis(
     let n = graph.num_nodes();
 
     let mut owner_fn = vec![u32::MAX; n];
-    let mut fn_name_to_ids: FxHashMap<&str, Vec<u32>> = FxHashMap::default();
-    for i in 0..n {
-        if kinds[i] == NodeKind::FunctionDecl.as_u8() || kinds[i] == NodeKind::MethodDecl.as_u8() {
-            let name = graph.symbol_str(syms[i]);
-            if !name.is_empty() {
-                fn_name_to_ids.entry(name).or_default().push(i as u32);
+    let mut fn_name_by_gid: FxHashMap<u32, String> = FxHashMap::default();
+    let mut fn_name_to_ids: FxHashMap<String, Vec<u32>> = FxHashMap::default();
+    for (tu_idx, s) in shards.iter().enumerate() {
+        let base = node_bases[tu_idx];
+        for nid in 0..s.node_span.len() {
+            let gnid = (base as usize) + nid;
+            if gnid < n
+                && (kinds[gnid] == NodeKind::FunctionDecl.as_u8()
+                    || kinds[gnid] == NodeKind::MethodDecl.as_u8())
+            {
+                let raw = graph.symbol_str(syms[gnid]);
+                if !raw.is_empty() {
+                    let name = if raw.eq_ignore_ascii_case("main") {
+                        format!("main@tu{}", tu_idx)
+                    } else {
+                        raw.to_string()
+                    };
+                    fn_name_by_gid.insert(gnid as u32, name.clone());
+                    fn_name_to_ids.entry(name).or_default().push(gnid as u32);
+                }
             }
         }
     }
@@ -460,7 +535,7 @@ pub fn run_concurrency_analysis(
         }
     }
 
-    let mut fn_call_adj: FxHashMap<&str, FxHashSet<&str>> = FxHashMap::default();
+    let mut fn_call_adj: FxHashMap<String, FxHashSet<String>> = FxHashMap::default();
     for layer in [EdgeLayer::Call, EdgeLayer::IndirectCall, EdgeLayer::MsgFlow] {
         if let Some(csr) = graph.edge_layer(layer) {
             for u in 0..n {
@@ -468,19 +543,63 @@ pub fn run_concurrency_analysis(
                 if cf == u32::MAX {
                     continue;
                 }
-                let caller_name = graph.symbol_str(syms[cf as usize]);
+                let Some(caller_name) = fn_name_by_gid.get(&cf) else {
+                    continue;
+                };
                 for &v in csr.neighbors(NodeId(u as u32)) {
                     let target_fn = if owner_fn[v.0 as usize] != u32::MAX {
                         owner_fn[v.0 as usize]
                     } else {
                         v.0
                     };
-                    let callee_name = graph.symbol_str(syms[target_fn as usize]);
-                    if !caller_name.is_empty() && !callee_name.is_empty() {
-                        fn_call_adj.entry(caller_name).or_default().insert(callee_name);
+                    let callee_name = fn_name_by_gid
+                        .get(&target_fn)
+                        .cloned()
+                        .unwrap_or_else(|| graph.symbol_str(syms[target_fn as usize]).to_string());
+                    if !callee_name.is_empty() {
+                        fn_call_adj
+                            .entry(caller_name.clone())
+                            .or_default()
+                            .insert(callee_name);
                     }
                 }
             }
+        }
+    }
+
+    // Interprocedural held-lock propagation (must-lock intersection across callers)
+    let mut interproc_fn_locks: FxHashMap<String, FxHashSet<String>> = FxHashMap::default();
+    for (callee, lock_sets) in &callee_caller_locks {
+        if let Some(first) = lock_sets.first() {
+            let mut common = first.clone();
+            for ls in lock_sets.iter().skip(1) {
+                common.retain(|l| ls.contains(l));
+            }
+            if !common.is_empty() {
+                interproc_fn_locks.insert(callee.clone(), common);
+            }
+        }
+    }
+    // Propagate interprocedural locks 4 hops down the call graph
+    for _ in 0..4 {
+        let snapshot = interproc_fn_locks.clone();
+        let mut changed = false;
+        for (caller, held) in &snapshot {
+            if let Some(callees) = fn_call_adj.get(caller) {
+                for callee in callees {
+                    let entry = interproc_fn_locks.entry(callee.clone()).or_default();
+                    let prev = entry.len();
+                    for l in held {
+                        entry.insert(l.clone());
+                    }
+                    if entry.len() > prev {
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
         }
     }
 
@@ -490,18 +609,18 @@ pub fn run_concurrency_analysis(
         if !fn_name_to_ids.contains_key(entry_fn.as_str()) {
             continue;
         }
-        let mut visited: FxHashSet<&str> = FxHashSet::default();
-        let mut stack = vec![entry_fn.as_str()];
+        let mut visited: FxHashSet<String> = FxHashSet::default();
+        let mut stack = vec![entry_fn.clone()];
         while let Some(cur) = stack.pop() {
-            if visited.insert(cur) {
+            if visited.insert(cur.clone()) {
                 fn_tasks
-                    .entry(cur.to_string())
+                    .entry(cur.clone())
                     .or_default()
                     .insert(task_label.clone());
-                if let Some(nbrs) = fn_call_adj.get(cur) {
-                    for &next in nbrs {
+                if let Some(nbrs) = fn_call_adj.get(&cur) {
+                    for next in nbrs {
                         if !visited.contains(next) {
-                            stack.push(next);
+                            stack.push(next.clone());
                         }
                     }
                 }
@@ -529,7 +648,13 @@ pub fn run_concurrency_analysis(
             if gnid < g_kinds.len() {
                 let k = g_kinds[gnid];
                 if k == NodeKind::FunctionDecl.as_u8() || k == NodeKind::MethodDecl.as_u8() {
-                    local_fn_names.insert(nid as u32, graph.symbol_str(g_syms[gnid]).to_string());
+                    let raw = graph.symbol_str(g_syms[gnid]);
+                    let name = if raw.eq_ignore_ascii_case("main") {
+                        format!("main@tu{}", tu_idx)
+                    } else {
+                        raw.to_string()
+                    };
+                    local_fn_names.insert(nid as u32, name);
                 }
             }
         }
@@ -540,18 +665,35 @@ pub fn run_concurrency_analysis(
                     .get(&g.enclosing_fn)
                     .cloned()
                     .unwrap_or_default();
-                if !v.is_empty() && !fn_name.is_empty() {
-                    let sp = s.node_span[g.access_node as usize];
-                    var_accesses.entry(v).or_default().push((
-                        fn_name,
-                        g.is_write == 1,
-                        file_uri.clone(),
-                        sp.start_byte,
-                        sp.len,
-                        tu_idx,
-                        g.access_node,
-                    ));
+                if v.is_empty() || fn_name.is_empty() {
+                    continue;
                 }
+                // Skip C11/C++11 atomic variables
+                if atomic_vars.contains(&(tu_idx, v.clone())) {
+                    continue;
+                }
+                let sp = s.node_span[g.access_node as usize];
+                // Skip pre-spawn initialization accesses in thread-spawning functions (e.g. main() before pthread_create)
+                if let Some(&spawn_byte) = first_spawn_byte.get(&(tu_idx, g.enclosing_fn)) {
+                    if sp.start_byte < spawn_byte {
+                        continue;
+                    }
+                }
+                // File-static globals (`static int x`) are TU-local; key by TU so separate files never collide
+                let var_key = if static_globals.contains(&(tu_idx, v.clone())) {
+                    format!("{}::{}", file_uri, v)
+                } else {
+                    v
+                };
+                var_accesses.entry(var_key).or_default().push((
+                    fn_name,
+                    g.is_write == 1,
+                    file_uri.clone(),
+                    sp.start_byte,
+                    sp.len,
+                    tu_idx,
+                    g.access_node,
+                ));
             }
         }
     }
@@ -562,11 +704,38 @@ pub fn run_concurrency_analysis(
             continue;
         }
         let mut accessing_tasks: FxHashSet<&str> = FxHashSet::default();
+        let mut main_tus_seen: FxHashSet<usize> = FxHashSet::default();
+        let mut non_main_tasks: FxHashSet<&str> = FxHashSet::default();
         for (fn_name, _, _, _, _, _, _) in accs {
             if let Some(tasks) = fn_tasks.get(fn_name) {
                 for t in tasks {
-                    accessing_tasks.insert(t.as_str());
+                    if let Some(rest) = t.strip_prefix("main@tu") {
+                        if let Ok(tidx) = rest.parse::<usize>() {
+                            main_tus_seen.insert(tidx);
+                        }
+                    } else {
+                        non_main_tasks.insert(t.as_str());
+                        accessing_tasks.insert(t.as_str());
+                    }
                 }
+            }
+        }
+        // Multiple `main()` functions in different TUs are separate programs and NEVER run concurrently.
+        if non_main_tasks.is_empty() {
+            continue;
+        }
+        if !main_tus_seen.is_empty() {
+            // In single-main repos, `main` is concurrent with all threads/ISRs.
+            // In multi-main repos (e.g. repos with dozens of examples/tutorials), only pair `main@tuX`
+            // with threads/ISRs spawned or defined in `tuX`!
+            let main_shares_tu = main_tu_count <= 1
+                || non_main_tasks.iter().any(|nt| {
+                    task_tus
+                        .get(*nt)
+                        .is_some_and(|tus| tus.iter().any(|tu| main_tus_seen.contains(tu)))
+                });
+            if main_shares_tu {
+                accessing_tasks.insert("main");
             }
         }
         if accessing_tasks.len() < 2 {
@@ -575,11 +744,14 @@ pub fn run_concurrency_analysis(
 
         let mut common_locks: Option<FxHashSet<String>> = None;
         for (fn_name, _, _, _, _, tu_idx, acc_nid) in accs {
-            let ls = access_held_locks
+            let mut ls = access_held_locks
                 .get(&(*tu_idx, *acc_nid))
                 .cloned()
                 .or_else(|| fn_held_locks.get(fn_name).cloned())
                 .unwrap_or_default();
+            if let Some(ip_locks) = interproc_fn_locks.get(fn_name) {
+                ls.extend(ip_locks.iter().cloned());
+            }
             common_locks = match common_locks {
                 None => Some(ls),
                 Some(prev) => Some(prev.intersection(&ls).cloned().collect()),
