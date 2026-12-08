@@ -84,18 +84,18 @@ pub fn run_misra_cert_rules(graph: &MmapGraph, tu_files: &[String]) -> MisraRepo
                 .get(sp.file_id as usize)
                 .cloned()
                 .unwrap_or_else(|| format!("tu_{}.c", sp.file_id));
-            report.findings.push(Finding {
-                rule_id: "MISRA-C-17.2-RECURSION".to_string(),
-                message: format!(
+            report.findings.push(Finding::new(
+                "MISRA-C-17.2-RECURSION",
+                format!(
                     "Recursive call cycle ({} function(s)): [{}]",
                     comp.len(),
                     names.join(" -> ")
                 ),
                 file_uri,
-                byte_offset: sp.start_byte,
-                byte_length: sp.len,
-                node_id: NodeId(first),
-            });
+                sp.start_byte,
+                sp.len,
+                NodeId(first),
+            ));
         }
     }
 
@@ -110,24 +110,24 @@ pub fn run_misra_cert_rules(graph: &MmapGraph, tu_files: &[String]) -> MisraRepo
 
         if matches!(name, "malloc" | "calloc" | "realloc" | "free") {
             report.dynamic_alloc_violations += 1;
-            report.findings.push(Finding {
-                rule_id: "MISRA-C-21.3".to_string(),
-                message: format!("Dynamic heap memory function `{}` shall not be used in safety-critical code", name),
+            report.findings.push(Finding::new(
+                "MISRA-C-21.3",
+                format!("Dynamic heap memory function `{}` shall not be used in safety-critical code", name),
                 file_uri,
-                byte_offset: sp.start_byte,
-                byte_length: sp.len,
-                node_id: nid,
-            });
+                sp.start_byte,
+                sp.len,
+                nid,
+            ));
         } else if matches!(name, "strcpy" | "strcat" | "sprintf" | "vsprintf" | "gets") {
             report.unsafe_string_violations += 1;
-            report.findings.push(Finding {
-                rule_id: "CERT-STR31-C".to_string(),
-                message: format!("Unbounded string function `{}` risks buffer overflow", name),
+            report.findings.push(Finding::new(
+                "CERT-STR31-C",
+                format!("Unbounded string function `{}` risks buffer overflow", name),
                 file_uri,
-                byte_offset: sp.start_byte,
-                byte_length: sp.len,
-                node_id: nid,
-            });
+                sp.start_byte,
+                sp.len,
+                nid,
+            ));
         }
     }
 

@@ -13,7 +13,7 @@ pub use flatgraph::{
 };
 pub use ndjson::export_nodes_ndjson_parallel;
 pub use neo4j::{export_neo4j_csv_parallel, Neo4jExportStats};
-pub use sarif::{export_findings_sarif_parallel, Finding};
+pub use sarif::{export_findings_sarif_parallel, Confidence, Finding, TraceStep};
 pub use viz::{export_dot, export_mermaid};
 pub use fuzzer::generate_libfuzzer_harness;
 pub use webui::export_interactive_webui;

@@ -1,9 +1,21 @@
+//! Parallel CFG-Flow-Sensitive, Alias-Aware & Relational Path-Sensitive Bug Detector.
+//! Combines:
+//! - Rayon per-TU parallelism
+//! - Stage-1 Zone Abstract Interpretation (`ZoneDomain` over `PathCondMeta`)
+//! - Stage-2 Multi-variable SMT/DBM feasibility verification (`check_path_feasible`)
+//! - Andersen alias-propagated UAF (`CWE-416`) & Double-Free (`CWE-415`)
+//! - RAII scope-exit tracking (`RaiiDtorMeta`) & `LibraryModelDb`
+//! - SARIF 2.1.0 `Confidence` (`Must` / `May`) + `codeFlows` witness traces
+
+use crate::abstract_interp::run_zone_abstract_interp;
+use crate::lib_models::LibraryModelDb;
 use crate::points_to::AndersenResult;
-use crate::smt_z3::{z3_check_feasible, LinearConstraint};
+use crate::smt_z3::{check_path_feasible, FeasibilityResult, RelConstraint};
 use crate::summary::FunctionSummaries;
-use cpg_builder::{TuShard, NO_INT_VAL};
+use cpg_builder::{PathCondMeta, TuShard, NO_INT_VAL};
 use cpg_core::{EdgeLayer, NodeId};
-use cpg_io::Finding;
+use cpg_io::{Confidence, Finding, TraceStep};
+use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::VecDeque;
 
@@ -16,333 +28,564 @@ pub struct PathCheckReport {
     pub null_deref_findings: usize,
     pub guarded_false_positives_suppressed: usize,
     pub z3_smt_verified: usize,
+    pub abstract_interp_suppressed: usize,
 }
 
-/// High-precision CFG-flow-sensitive & dominating-guard path analyzer:
-/// 1. True intra-procedural CFG forward worklist for UAF (`CWE-416`) & Double-Free (`CWE-415`):
-///    - Respects `return` branch termination (`if (err) { free(p); return; } ... free(p);` = 0 FP!)
-///    - Respects strong-kill reassignments (`free(p); p = malloc(...);` = 0 FP!)
-/// 2. True CFG-dominated guard path sensitivity (`gm.is_guarded == 1`) for NULL-deref (`CWE-476`)
-///    and Div-by-Zero (`CWE-369`), suppressing guarded paths (`if (p != NULL)` / `if (!p) return;`)
-/// 3. Constant-size Buffer OOB (`CWE-120`) for `memcpy`/`memmove`/`memset` into fixed arrays.
 pub fn run_path_sensitive_checks(
     shards: &[TuShard],
     andersen: &AndersenResult,
     summaries: &FunctionSummaries,
     tu_files: &[String],
 ) -> PathCheckReport {
+    run_path_sensitive_checks_with_db(shards, andersen, summaries, &LibraryModelDb::builtin(), tu_files)
+}
+
+pub fn run_path_sensitive_checks_with_db(
+    shards: &[TuShard],
+    andersen: &AndersenResult,
+    summaries: &FunctionSummaries,
+    lib_db: &LibraryModelDb,
+    tu_files: &[String],
+) -> PathCheckReport {
+    let mut node_bases = Vec::with_capacity(shards.len());
+    let mut acc = 0u32;
+    for s in shards {
+        node_bases.push(acc);
+        acc += s.num_nodes() as u32;
+    }
+
+    let per_tu: Vec<PathCheckReport> = shards
+        .par_iter()
+        .enumerate()
+        .map(|(tu_idx, s)| {
+            analyze_tu_path_sensitive(s, node_bases[tu_idx], tu_idx, andersen, summaries, lib_db, tu_files)
+        })
+        .collect();
+
+    let mut total = PathCheckReport::default();
+    for r in per_tu {
+        total.findings.extend(r.findings);
+        total.oob_findings += r.oob_findings;
+        total.uaf_double_free_findings += r.uaf_double_free_findings;
+        total.div_zero_findings += r.div_zero_findings;
+        total.null_deref_findings += r.null_deref_findings;
+        total.guarded_false_positives_suppressed += r.guarded_false_positives_suppressed;
+        total.z3_smt_verified += r.z3_smt_verified;
+        total.abstract_interp_suppressed += r.abstract_interp_suppressed;
+    }
+    total
+}
+
+fn analyze_tu_path_sensitive(
+    s: &TuShard,
+    node_base: u32,
+    tu_idx: usize,
+    andersen: &AndersenResult,
+    summaries: &FunctionSummaries,
+    lib_db: &LibraryModelDb,
+    tu_files: &[String],
+) -> PathCheckReport {
     let mut report = PathCheckReport::default();
-    let mut node_base = 0u32;
+    let file_uri = tu_files
+        .get(tu_idx)
+        .cloned()
+        .unwrap_or_else(|| s.tu_name.clone());
+    let n = s.num_nodes();
 
-    for (tu_idx, s) in shards.iter().enumerate() {
-        let file_uri = tu_files
-            .get(tu_idx)
-            .cloned()
-            .unwrap_or_else(|| s.tu_name.clone());
-        let n = s.num_nodes();
-
-        // Build AST parent map & CFG adjacency for this TU
-        let mut ast_parent = vec![u32::MAX; n];
-        if let Ok(pos) = s.edges.binary_search_by_key(&EdgeLayer::Ast.as_u32(), |(l, _)| *l) {
-            for &(src, dst) in &s.edges[pos].1 {
-                if (dst as usize) < n {
-                    ast_parent[dst as usize] = src;
-                }
+    let mut ast_parent = vec![u32::MAX; n];
+    if let Ok(pos) = s.edges.binary_search_by_key(&EdgeLayer::Ast.as_u32(), |(l, _)| *l) {
+        for &(src, dst) in &s.edges[pos].1 {
+            if (dst as usize) < n {
+                ast_parent[dst as usize] = src;
             }
         }
+    }
 
-        let mut cfg_adj: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
-        let mut is_cfg_node: FxHashSet<u32> = FxHashSet::default();
-        if let Ok(pos) = s.edges.binary_search_by_key(&EdgeLayer::Cfg.as_u32(), |(l, _)| *l) {
-            for &(src, dst) in &s.edges[pos].1 {
-                cfg_adj.entry(src).or_default().push(dst);
-                is_cfg_node.insert(src);
-                is_cfg_node.insert(dst);
+    let mut cfg_adj: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
+    let mut is_cfg_node: FxHashSet<u32> = FxHashSet::default();
+    if let Ok(pos) = s.edges.binary_search_by_key(&EdgeLayer::Cfg.as_u32(), |(l, _)| *l) {
+        for &(src, dst) in &s.edges[pos].1 {
+            cfg_adj.entry(src).or_default().push(dst);
+            is_cfg_node.insert(src);
+            is_cfg_node.insert(dst);
+        }
+    }
+
+    let lift_to_cfg = |mut nid: u32| -> u32 {
+        let mut steps = 0;
+        while !is_cfg_node.contains(&nid) && (nid as usize) < n && steps < 16 {
+            let p = ast_parent[nid as usize];
+            if p == u32::MAX {
+                break;
+            }
+            nid = p;
+            steps += 1;
+        }
+        nid
+    };
+
+    let mut by_fn: FxHashMap<u32, Vec<usize>> = FxHashMap::default();
+    for (i, gm) in s.guard_metas.iter().enumerate() {
+        if gm.enclosing_fn != u32::MAX {
+            by_fn.entry(gm.enclosing_fn).or_default().push(i);
+        }
+    }
+    for &cs in &s.call_sites {
+        if cs.enclosing_fn != u32::MAX {
+            let cname = s.symbol_str(cs.callee_sym);
+            if summaries.frees_param.contains_key(cname)
+                || summaries.returns_heap.contains(cname)
+                || lib_db.buffer_writes.contains_key(cname)
+                || lib_db.deref_args.contains_key(cname)
+            {
+                by_fn.entry(cs.enclosing_fn).or_default();
             }
         }
+    }
 
-        // Helper: lift any expression node up to its enclosing CFG statement node
-        let lift_to_cfg = |mut nid: u32| -> u32 {
-            let mut steps = 0;
-            while !is_cfg_node.contains(&nid) && (nid as usize) < n && steps < 16 {
-                let p = ast_parent[nid as usize];
-                if p == u32::MAX {
-                    break;
-                }
-                nid = p;
-                steps += 1;
+    let mut calls_by_fn: FxHashMap<u32, Vec<usize>> = FxHashMap::default();
+    for (ci, cs) in s.call_sites.iter().enumerate() {
+        if cs.enclosing_fn != u32::MAX {
+            calls_by_fn.entry(cs.enclosing_fn).or_default().push(ci);
+        }
+    }
+
+    let mut conds_by_fn: FxHashMap<u32, Vec<&PathCondMeta>> = FxHashMap::default();
+    for pc in &s.path_conds {
+        if pc.enclosing_fn != u32::MAX {
+            conds_by_fn.entry(pc.enclosing_fn).or_default().push(pc);
+        }
+    }
+
+    let mut raii_by_fn: FxHashMap<u32, Vec<(u32, &str, u8)>> = FxHashMap::default();
+    for rm in &s.raii_dtors {
+        if rm.enclosing_fn != u32::MAX {
+            let v = s.symbol_str(rm.var_sym);
+            if !v.is_empty() {
+                raii_by_fn
+                    .entry(rm.enclosing_fn)
+                    .or_default()
+                    .push((rm.node_id, v, rm.dtor_kind));
             }
-            nid
+        }
+    }
+
+    let mut call_args_by_call: FxHashMap<u32, Vec<(u16, &str, i64)>> = FxHashMap::default();
+    for ca in &s.call_args {
+        call_args_by_call.entry(ca.call_node).or_default().push((
+            ca.arg_index,
+            s.symbol_str(ca.arg_sym),
+            ca.arg_int,
+        ));
+    }
+
+    for (fn_id, indices) in by_fn {
+        let fn_conds = conds_by_fn.get(&fn_id).map(|v| v.as_slice()).unwrap_or(&[]);
+        let zone_states = if !fn_conds.is_empty() {
+            run_zone_abstract_interp(fn_id, &cfg_adj, fn_conds, s)
+        } else {
+            FxHashMap::default()
         };
 
-        // Group GuardMeta by enclosing function
-        let mut by_fn: FxHashMap<u32, Vec<usize>> = FxHashMap::default();
-        for (i, gm) in s.guard_metas.iter().enumerate() {
-            if gm.enclosing_fn != u32::MAX {
-                by_fn.entry(gm.enclosing_fn).or_default().push(i);
-            }
-        }
+        let mut array_sizes: FxHashMap<&str, i64> = FxHashMap::default();
+        let mut cfg_frees: FxHashMap<u32, Vec<(&str, u32)>> = FxHashMap::default();
+        let mut cfg_reassigns: FxHashMap<u32, Vec<&str>> = FxHashMap::default();
+        let mut cfg_derefs: FxHashMap<u32, Vec<(&str, u32, u8)>> = FxHashMap::default();
+        let mut local_heap_vars: FxHashSet<&str> = FxHashSet::default();
+        let mut raii_managed_vars: FxHashSet<&str> = FxHashSet::default();
 
-        // Also collect functions that have interprocedural wrapper_free calls even if no direct GuardMeta
-        for &cs in &s.call_sites {
-            if cs.enclosing_fn != u32::MAX {
-                let cname = s.symbol_str(cs.callee_sym);
-                if summaries.frees_param.contains_key(cname) || summaries.returns_heap.contains(cname) {
-                    by_fn.entry(cs.enclosing_fn).or_default();
+        if let Some(dtors) = raii_by_fn.get(&fn_id) {
+            for &(_, v, dk) in dtors {
+                if dk == 1 {
+                    raii_managed_vars.insert(v);
                 }
             }
         }
 
-        // Index call_sites by enclosing_fn for O(1) interprocedural summary lookup
-        let mut calls_by_fn: FxHashMap<u32, Vec<usize>> = FxHashMap::default();
-        for (ci, cs) in s.call_sites.iter().enumerate() {
-            if cs.enclosing_fn != u32::MAX {
-                calls_by_fn.entry(cs.enclosing_fn).or_default().push(ci);
-            }
-        }
-
-        for (fn_id, indices) in by_fn {
-            let mut array_sizes: FxHashMap<&str, i64> = FxHashMap::default();
-            let mut cfg_frees: FxHashMap<u32, Vec<(&str, u32)>> = FxHashMap::default();
-            let mut cfg_reassigns: FxHashMap<u32, Vec<&str>> = FxHashMap::default();
-            let mut cfg_derefs: FxHashMap<u32, Vec<(&str, u32, u8)>> = FxHashMap::default();
-            let mut local_heap_vars: FxHashSet<&str> = FxHashSet::default();
-
-            // Interprocedural summary injection: wrapper_free(p) -> cfg_frees, p = wrapper_alloc() -> local_heap_vars
-            if let Some(cidxs) = calls_by_fn.get(&fn_id) {
-                for &ci in cidxs {
-                    let cs = &s.call_sites[ci];
-                    let cname = s.symbol_str(cs.callee_sym);
-                    if let Some(pidxs) = summaries.frees_param.get(cname) {
-                        for &pidx in pidxs {
-                            let arg_raw = match pidx {
-                                0 => cs.arg0_sym,
-                                1 => cs.arg1_sym,
-                                2 => cs.arg2_sym,
-                                _ => u32::MAX,
-                            };
-                            let arg_v = s.symbol_str(arg_raw);
-                            if !arg_v.is_empty() {
-                                cfg_frees.entry(lift_to_cfg(cs.call_node)).or_default().push((arg_v, cs.call_node));
-                            }
-                        }
-                    }
-                    if summaries.returns_heap.contains(cname) {
-                        // Find VarDecl/LHS receiving this call via AST parent
-                        let parent = ast_parent[cs.call_node as usize];
-                        if parent != u32::MAX {
-                            let psym = s.symbol_str(s.node_sym[parent as usize].0);
-                            if !psym.is_empty() && !matches!(psym, "=" | "==") {
-                                local_heap_vars.insert(psym);
-                            }
-                        }
-                    }
-                }
-            }
-
-            for &idx in &indices {
-                let gm = &s.guard_metas[idx];
+        // First collect FixedArrayDecl sizes so library buffer_write checks can use them
+        for &idx in &indices {
+            let gm = &s.guard_metas[idx];
+            if gm.kind == 5 {
                 let v = s.symbol_str(gm.var_sym);
-                let sp = s.node_span[gm.node_id as usize];
-                let gnid = NodeId(node_base + gm.node_id);
+                if !v.is_empty() {
+                    array_sizes.insert(v, gm.const_val);
+                }
+            }
+        }
 
-                match gm.kind {
-                    5 => {
-                        if !v.is_empty() {
-                            array_sizes.insert(v, gm.const_val);
+        // Interprocedural summary + LibraryModelDb injection
+        if let Some(cidxs) = calls_by_fn.get(&fn_id) {
+            for &ci in cidxs {
+                let cs = &s.call_sites[ci];
+                let cname = s.symbol_str(cs.callee_sym);
+                let cargs = call_args_by_call.get(&cs.call_node);
+                let get_arg_sym_at = |idx: usize| -> &str {
+                    if let Some(list) = cargs {
+                        if let Some(found) = list.iter().find(|a| a.0 as usize == idx) {
+                            return found.1;
                         }
                     }
-                    6 => {
-                        // MemCopySize OOB check
-                        if gm.const_val != NO_INT_VAL && gm.const_val > 0 {
-                            if let Some(&arr_sz) = array_sizes.get(v) {
-                                if gm.const_val > arr_sz && z3_check_feasible(&[LinearConstraint::Eq(gm.const_val), LinearConstraint::Gt(arr_sz)]) {
-                                    report.z3_smt_verified += 1;
-                                    report.oob_findings += 1;
-                                    report.findings.push(Finding {
-                                        rule_id: "CWE-120-OOB".to_string(),
-                                        message: format!(
+                    match idx {
+                        0 => s.symbol_str(cs.arg0_sym),
+                        1 => s.symbol_str(cs.arg1_sym),
+                        2 => s.symbol_str(cs.arg2_sym),
+                        _ => "",
+                    }
+                };
+                let get_arg_int_at = |idx: usize| -> i64 {
+                    if let Some(list) = cargs {
+                        if let Some(found) = list.iter().find(|a| a.0 as usize == idx) {
+                            return found.2;
+                        }
+                    }
+                    match idx {
+                        0 => cs.arg0_int,
+                        1 => cs.arg1_int,
+                        2 => cs.arg2_int,
+                        _ => NO_INT_VAL,
+                    }
+                };
+
+                if let Some(pidxs) = summaries.frees_param.get(cname) {
+                    for &pidx in pidxs {
+                        let arg_v = get_arg_sym_at(pidx);
+                        if !arg_v.is_empty() {
+                            cfg_frees
+                                .entry(lift_to_cfg(cs.call_node))
+                                .or_default()
+                                .push((arg_v, cs.call_node));
+                        }
+                    }
+                }
+                if summaries.returns_heap.contains(cname) {
+                    let parent = ast_parent[cs.call_node as usize];
+                    if parent != u32::MAX {
+                        let psym = s.symbol_str(s.node_sym[parent as usize].0);
+                        if !psym.is_empty() && !matches!(psym, "=" | "==") {
+                            local_heap_vars.insert(psym);
+                        }
+                    }
+                }
+
+                // Variable-length buffer write check using ZoneDomain + SMT Stage-2
+                if let Some(bw) = lib_db.buffer_writes.get(cname) {
+                    if let Some(sz_idx) = bw.size_arg {
+                        let dst_v = get_arg_sym_at(bw.dst_arg);
+                        let sz_v = get_arg_sym_at(sz_idx);
+                        let sz_const = get_arg_int_at(sz_idx);
+                        if let Some(&arr_sz) = array_sizes.get(dst_v) {
+                            if sz_const == NO_INT_VAL && !sz_v.is_empty() {
+                                let cfg_n = lift_to_cfg(cs.call_node);
+                                if let Some(z) = zone_states.get(&cfg_n) {
+                                    match z.check_lt_const(sz_v, arr_sz + 1) {
+                                        Some(true) => {
+                                            report.abstract_interp_suppressed += 1;
+                                        }
+                                        _ => {
+                                            let iv = z.interval_of(sz_v);
+                                            let mut rels = vec![RelConstraint::VarGtConst(sz_v.to_string(), arr_sz)];
+                                            if iv.lo > i64::MIN / 4 {
+                                                rels.push(RelConstraint::VarGeConst(sz_v.to_string(), iv.lo));
+                                            }
+                                            if iv.hi < i64::MAX / 4 {
+                                                rels.push(RelConstraint::VarLeConst(sz_v.to_string(), iv.hi));
+                                            }
+                                            if check_path_feasible(&rels) != FeasibilityResult::Unsat {
+                                                let sp = s.node_span[cs.call_node as usize];
+                                                let conf = if iv.lo > arr_sz { Confidence::Must } else { Confidence::May };
+                                                report.z3_smt_verified += 1;
+                                                report.oob_findings += 1;
+                                                report.findings.push(
+                                                    Finding::new(
+                                                        "CWE-120-OOB",
+                                                        format!(
+                                                            "Potential buffer overflow in `{}`: size `{}` (range [{}, {}]) may exceed fixed buffer `{}` ({} bytes)",
+                                                            cname, sz_v, iv.lo, iv.hi, dst_v, arr_sz
+                                                        ),
+                                                        file_uri.clone(),
+                                                        sp.start_byte,
+                                                        sp.len,
+                                                        NodeId(node_base + cs.call_node),
+                                                    )
+                                                    .with_confidence(conf),
+                                                );
+                                            } else {
+                                                report.abstract_interp_suppressed += 1;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        for &idx in &indices {
+            let gm = &s.guard_metas[idx];
+            let v = s.symbol_str(gm.var_sym);
+            let sp = s.node_span[gm.node_id as usize];
+            let gnid = NodeId(node_base + gm.node_id);
+
+            match gm.kind {
+                6 => {
+                    // Constant MemCopySize OOB check with Stage-2 feasibility check
+                    if gm.const_val != NO_INT_VAL && gm.const_val > 0 {
+                        if let Some(&arr_sz) = array_sizes.get(v) {
+                            let rels = [
+                                RelConstraint::VarEqConst("copy_sz".to_string(), gm.const_val),
+                                RelConstraint::VarGtConst("copy_sz".to_string(), arr_sz),
+                            ];
+                            if gm.const_val > arr_sz && check_path_feasible(&rels) != FeasibilityResult::Unsat {
+                                report.z3_smt_verified += 1;
+                                report.oob_findings += 1;
+                                report.findings.push(
+                                    Finding::new(
+                                        "CWE-120-OOB",
+                                        format!(
                                             "Buffer overflow: write of {} bytes into fixed buffer `{}` of {} bytes",
                                             gm.const_val, v, arr_sz
                                         ),
-                                        file_uri: file_uri.clone(),
-                                        byte_offset: sp.start_byte,
-                                        byte_length: sp.len,
-                                        node_id: gnid,
-                                    });
-                                }
+                                        file_uri.clone(),
+                                        sp.start_byte,
+                                        sp.len,
+                                        gnid,
+                                    )
+                                    .with_confidence(Confidence::Must),
+                                );
                             }
                         }
                     }
-                    4 => {
-                        if !v.is_empty() {
-                            cfg_frees.entry(lift_to_cfg(gm.node_id)).or_default().push((v, gm.node_id));
-                        }
+                }
+                4 => {
+                    if !v.is_empty() {
+                        cfg_frees.entry(lift_to_cfg(gm.node_id)).or_default().push((v, gm.node_id));
                     }
-                    7 => {
-                        if !v.is_empty() {
-                            cfg_reassigns.entry(lift_to_cfg(gm.node_id)).or_default().push(v);
-                        }
+                }
+                7 => {
+                    if !v.is_empty() {
+                        cfg_reassigns.entry(lift_to_cfg(gm.node_id)).or_default().push(v);
                     }
-                    2 => {
-                        if !v.is_empty() {
-                            cfg_derefs
-                                .entry(lift_to_cfg(gm.node_id))
-                                .or_default()
-                                .push((v, gm.node_id, gm.is_guarded));
-                            // Path-sensitive NULL-deref check on heap-allocated pointers
-                            let is_heap_ptr = local_heap_vars.contains(v)
-                                || andersen
-                                    .pts
-                                    .get(v)
-                                    .is_some_and(|set| set.iter().any(|t| t.starts_with("heap@")));
-                            if is_heap_ptr {
-                                if gm.is_guarded == 1 {
-                                    report.guarded_false_positives_suppressed += 1;
-                                } else {
-                                    report.null_deref_findings += 1;
-                                    report.findings.push(Finding {
-                                        rule_id: "CWE-476-NULL-DEREF".to_string(),
-                                        message: format!(
-                                            "Unguarded dereference of heap-allocated pointer `{}` without dominating NULL check",
-                                            v
-                                        ),
-                                        file_uri: file_uri.clone(),
-                                        byte_offset: sp.start_byte,
-                                        byte_length: sp.len,
-                                        node_id: gnid,
-                                    });
-                                }
-                            }
-                        }
-                    }
-                    3 => {
-                        // Path-sensitive Div-by-Zero check
-                        if gm.const_val == 0 {
-                            report.div_zero_findings += 1;
-                            report.findings.push(Finding {
-                                rule_id: "CWE-369-DIV-ZERO".to_string(),
-                                message: "Division by constant zero".to_string(),
-                                file_uri: file_uri.clone(),
-                                byte_offset: sp.start_byte,
-                                byte_length: sp.len,
-                                node_id: gnid,
-                            });
-                        } else if gm.const_val == NO_INT_VAL && !v.is_empty() {
+                }
+                2 => {
+                    if !v.is_empty() {
+                        cfg_derefs
+                            .entry(lift_to_cfg(gm.node_id))
+                            .or_default()
+                            .push((v, gm.node_id, gm.is_guarded));
+                        let is_heap_ptr = (local_heap_vars.contains(v)
+                            || andersen
+                                .pts
+                                .get(v)
+                                .is_some_and(|set| set.iter().any(|t| t.starts_with("heap@"))))
+                            && !raii_managed_vars.contains(v);
+                        if is_heap_ptr {
                             if gm.is_guarded == 1 {
                                 report.guarded_false_positives_suppressed += 1;
                             } else {
-                                report.div_zero_findings += 1;
-                                report.findings.push(Finding {
-                                    rule_id: "CWE-369-DIV-ZERO".to_string(),
-                                    message: format!(
+                                report.null_deref_findings += 1;
+                                report.findings.push(
+                                    Finding::new(
+                                        "CWE-476-NULL-DEREF",
+                                        format!(
+                                            "Unguarded dereference of heap-allocated pointer `{}` without dominating NULL check",
+                                            v
+                                        ),
+                                        file_uri.clone(),
+                                        sp.start_byte,
+                                        sp.len,
+                                        gnid,
+                                    )
+                                    .with_confidence(Confidence::May),
+                                );
+                            }
+                        }
+                    }
+                }
+                3 => {
+                    if gm.const_val == 0 {
+                        report.div_zero_findings += 1;
+                        report.findings.push(
+                            Finding::new(
+                                "CWE-369-DIV-ZERO",
+                                "Division by constant zero",
+                                file_uri.clone(),
+                                sp.start_byte,
+                                sp.len,
+                                gnid,
+                            )
+                            .with_confidence(Confidence::Must),
+                        );
+                    } else if gm.const_val == NO_INT_VAL && !v.is_empty() {
+                        let zone_safe = zone_states.get(&lift_to_cfg(gm.node_id)).is_some_and(|z| {
+                            let iv = z.interval_of(v);
+                            !iv.contains(0)
+                        });
+                        if gm.is_guarded == 1 || zone_safe {
+                            report.guarded_false_positives_suppressed += 1;
+                            if zone_safe {
+                                report.abstract_interp_suppressed += 1;
+                            }
+                        } else {
+                            report.div_zero_findings += 1;
+                            report.findings.push(
+                                Finding::new(
+                                    "CWE-369-DIV-ZERO",
+                                    format!(
                                         "Unguarded division/modulo by `{}` without dominating zero/bounds check",
                                         v
                                     ),
-                                    file_uri: file_uri.clone(),
-                                    byte_offset: sp.start_byte,
-                                    byte_length: sp.len,
-                                    node_id: gnid,
-                                });
+                                    file_uri.clone(),
+                                    sp.start_byte,
+                                    sp.len,
+                                    gnid,
+                                )
+                                .with_confidence(Confidence::May),
+                            );
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Alias-aware forward CFG worklist for UAF & Double-Free
+        if !cfg_frees.is_empty() {
+            // Map cfg_node -> map of freed variable -> free origin node_id
+            let mut in_freed: FxHashMap<u32, FxHashMap<&str, u32>> = FxHashMap::default();
+            let mut visited_once: FxHashSet<u32> = FxHashSet::default();
+            let mut wl: VecDeque<u32> = VecDeque::new();
+            wl.push_back(fn_id);
+            in_freed.entry(fn_id).or_default();
+
+            let mut steps = 0usize;
+            while let Some(u) = wl.pop_front() {
+                visited_once.insert(u);
+                steps += 1;
+                if steps > 50_000 {
+                    break;
+                }
+                let mut out_map = in_freed.get(&u).cloned().unwrap_or_default();
+
+                // Strong kill: reassignment revives pointer (and clears direct var)
+                if let Some(reassigned) = cfg_reassigns.get(&u) {
+                    for &v in reassigned {
+                        out_map.remove(v);
+                    }
+                }
+                // Gen: free(v) marks v AND its Andersen aliases as Freed
+                if let Some(frees) = cfg_frees.get(&u) {
+                    for &(v, orig_nid) in frees {
+                        out_map.insert(v, orig_nid);
+                        for alias in andersen.aliases_of(v) {
+                            // Do not cross function-scoped variables from other functions
+                            if !alias.contains("::") {
+                                out_map.entry(alias).or_insert(orig_nid);
                             }
                         }
                     }
-                    _ => {}
+                }
+
+                if let Some(succs) = cfg_adj.get(&u) {
+                    for &w in succs {
+                        let entry = in_freed.entry(w).or_default();
+                        let prev_len = entry.len();
+                        for (&v, &orig) in &out_map {
+                            entry.entry(v).or_insert(orig);
+                        }
+                        if entry.len() > prev_len || !visited_once.contains(&w) {
+                            wl.push_back(w);
+                        }
+                    }
                 }
             }
 
-            // True forward CFG worklist for UAF & Double-Free (only if this function has >= 1 free())
-            if !cfg_frees.is_empty() {
-                let mut in_freed: FxHashMap<u32, FxHashSet<&str>> = FxHashMap::default();
-                let mut visited_once: FxHashSet<u32> = FxHashSet::default();
-                let mut wl: VecDeque<u32> = VecDeque::new();
-                wl.push_back(fn_id);
-                in_freed.entry(fn_id).or_default();
-
-                let mut steps = 0usize;
-                while let Some(u) = wl.pop_front() {
-                    visited_once.insert(u);
-                    steps += 1;
-                    if steps > 50_000 {
-                        break;
-                    }
-                    let mut out_set = in_freed.get(&u).cloned().unwrap_or_default();
-
-                    // Strong kill: reassignment revives pointer
-                    if let Some(reassigned) = cfg_reassigns.get(&u) {
-                        for &v in reassigned {
-                            out_set.remove(v);
-                        }
-                    }
-                    // Gen: free(v) marks v as Freed on outgoing CFG paths
-                    if let Some(frees) = cfg_frees.get(&u) {
-                        for &(v, _) in frees {
-                            out_set.insert(v);
-                        }
-                    }
-
-                    if let Some(succs) = cfg_adj.get(&u) {
-                        for &w in succs {
-                            let entry = in_freed.entry(w).or_default();
-                            let prev_len = entry.len();
-                            for &v in &out_set {
-                                entry.insert(v);
-                            }
-                            if entry.len() > prev_len || !visited_once.contains(&w) {
-                                wl.push_back(w);
+            let mut reported_uaf: FxHashSet<(u32, &str)> = FxHashSet::default();
+            for (&cfg_u, frees) in &cfg_frees {
+                if let Some(incoming) = in_freed.get(&cfg_u) {
+                    for &(v, orig_nid) in frees {
+                        if let Some(&first_free_nid) = incoming.get(v) {
+                            if reported_uaf.insert((orig_nid, v)) {
+                                let sp = s.node_span[orig_nid as usize];
+                                let fsp = s.node_span[first_free_nid as usize];
+                                report.uaf_double_free_findings += 1;
+                                report.findings.push(
+                                    Finding::new(
+                                        "CWE-415-DOUBLE-FREE",
+                                        format!("CFG-reachable double-free of pointer `{}`", v),
+                                        file_uri.clone(),
+                                        sp.start_byte,
+                                        sp.len,
+                                        NodeId(node_base + orig_nid),
+                                    )
+                                    .with_confidence(Confidence::Must)
+                                    .with_code_flow(vec![
+                                        TraceStep {
+                                            file_uri: file_uri.clone(),
+                                            byte_offset: fsp.start_byte,
+                                            byte_length: fsp.len,
+                                            message: format!("First deallocation of `{}`", v),
+                                            node_id: NodeId(node_base + first_free_nid),
+                                        },
+                                        TraceStep {
+                                            file_uri: file_uri.clone(),
+                                            byte_offset: sp.start_byte,
+                                            byte_length: sp.len,
+                                            message: format!("Second deallocation of `{}`", v),
+                                            node_id: NodeId(node_base + orig_nid),
+                                        },
+                                    ]),
+                                );
                             }
                         }
                     }
                 }
-
-                // Check every FreeCall and Deref against its CFG incoming `in_freed[u]`
-                let mut reported_uaf: FxHashSet<(u32, &str)> = FxHashSet::default();
-                for (&cfg_u, frees) in &cfg_frees {
-                    if let Some(incoming) = in_freed.get(&cfg_u) {
-                        for &(v, orig_nid) in frees {
-                            if incoming.contains(v) && reported_uaf.insert((orig_nid, v)) {
+            }
+            for (&cfg_u, derefs) in &cfg_derefs {
+                if let Some(incoming) = in_freed.get(&cfg_u) {
+                    for &(v, orig_nid, _) in derefs {
+                        if let Some(&free_nid) = incoming.get(v) {
+                            if reported_uaf.insert((orig_nid, v)) {
                                 let sp = s.node_span[orig_nid as usize];
+                                let fsp = s.node_span[free_nid as usize];
                                 report.uaf_double_free_findings += 1;
-                                report.findings.push(Finding {
-                                    rule_id: "CWE-415-DOUBLE-FREE".to_string(),
-                                    message: format!(
-                                        "CFG-reachable double-free of pointer `{}`",
-                                        v
-                                    ),
-                                    file_uri: file_uri.clone(),
-                                    byte_offset: sp.start_byte,
-                                    byte_length: sp.len,
-                                    node_id: NodeId(node_base + orig_nid),
-                                });
-                            }
-                        }
-                    }
-                }
-                for (&cfg_u, derefs) in &cfg_derefs {
-                    if let Some(incoming) = in_freed.get(&cfg_u) {
-                        for &(v, orig_nid, _) in derefs {
-                            if incoming.contains(v) && reported_uaf.insert((orig_nid, v)) {
-                                let sp = s.node_span[orig_nid as usize];
-                                report.uaf_double_free_findings += 1;
-                                report.findings.push(Finding {
-                                    rule_id: "CWE-416-UAF".to_string(),
-                                    message: format!(
-                                        "CFG-reachable use-after-free: dereference of `{}` after free()",
-                                        v
-                                    ),
-                                    file_uri: file_uri.clone(),
-                                    byte_offset: sp.start_byte,
-                                    byte_length: sp.len,
-                                    node_id: NodeId(node_base + orig_nid),
-                                });
+                                report.findings.push(
+                                    Finding::new(
+                                        "CWE-416-UAF",
+                                        format!(
+                                            "CFG-reachable use-after-free: dereference of `{}` after free()",
+                                            v
+                                        ),
+                                        file_uri.clone(),
+                                        sp.start_byte,
+                                        sp.len,
+                                        NodeId(node_base + orig_nid),
+                                    )
+                                    .with_confidence(Confidence::Must)
+                                    .with_code_flow(vec![
+                                        TraceStep {
+                                            file_uri: file_uri.clone(),
+                                            byte_offset: fsp.start_byte,
+                                            byte_length: fsp.len,
+                                            message: format!("Pointer `{}` freed here", v),
+                                            node_id: NodeId(node_base + free_nid),
+                                        },
+                                        TraceStep {
+                                            file_uri: file_uri.clone(),
+                                            byte_offset: sp.start_byte,
+                                            byte_length: sp.len,
+                                            message: format!("Dangling dereference of `{}`", v),
+                                            node_id: NodeId(node_base + orig_nid),
+                                        },
+                                    ]),
+                                );
                             }
                         }
                     }
                 }
             }
         }
-
-        node_base += n as u32;
     }
 
     report

@@ -15,7 +15,7 @@
 //! ```
 
 use anyhow::{bail, Result};
-use cpg_core::{EdgeLayer, MmapGraph, NodeId};
+use cpg_core::{EdgeLayer, MmapGraph, NodeId, NodeKind};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 #[derive(Debug, Clone)]
@@ -149,34 +149,74 @@ pub fn execute_datalog(graph: &MmapGraph, program: &str) -> Result<DatalogResult
     needed_edbs.insert(query_pred.clone());
 
     let mut rels: FxHashMap<String, FxHashSet<(u32, u32)>> = FxHashMap::default();
-    for name in needed_edbs {
-        if let Some(edb) = load_edb(graph, &name) {
-            rels.insert(name, edb);
+    let mut delta_rels: FxHashMap<String, Vec<(u32, u32)>> = FxHashMap::default();
+    for name in &needed_edbs {
+        if let Some(edb) = load_edb(graph, name) {
+            delta_rels.insert(name.clone(), edb.iter().copied().collect());
+            rels.insert(name.clone(), edb);
         }
     }
 
-    // Fixed-point evaluation with indexed join (`by_first`) for O(|R|) joins
+    let kinds = graph.node_kinds();
+    let syms = graph.node_syms();
+    let check_attr = |attr_atoms: &[&Atom], env: &FxHashMap<&str, u32>| -> bool {
+        for aa in attr_atoms {
+            let Some(&uid) = env.get(aa.a.as_str()) else {
+                return false;
+            };
+            let idx = uid as usize;
+            if idx >= graph.num_nodes() {
+                return false;
+            }
+            let target = aa.b.trim_matches('"').trim_matches('\'');
+            let matched = match aa.pred.as_str() {
+                "kind" => NodeKind::name(kinds[idx]).eq_ignore_ascii_case(target),
+                "sym" => graph.symbol_str(syms[idx]) == target,
+                _ => true,
+            };
+            if aa.negated == matched {
+                return false;
+            }
+        }
+        true
+    };
+
+    // True Semi-Naive Fixed-Point Evaluation: join only `delta_rels` against full `rels`
     let mut iterations = 0usize;
     const MAX_ITERS: usize = 64;
     const MAX_TUPLES: usize = 200_000;
 
     loop {
         iterations += 1;
+        let mut next_deltas: FxHashMap<String, Vec<(u32, u32)>> = FxHashMap::default();
         let mut changed = false;
 
         for rule in &rules {
             let mut new_tuples: Vec<(u32, u32)> = Vec::new();
-            let pos_atoms: Vec<&Atom> = rule.body.iter().filter(|a| !a.negated).collect();
-            let neg_atoms: Vec<&Atom> = rule.body.iter().filter(|a| a.negated).collect();
+            let pos_atoms: Vec<&Atom> = rule
+                .body
+                .iter()
+                .filter(|a| !a.negated && !matches!(a.pred.as_str(), "kind" | "sym"))
+                .collect();
+            let neg_atoms: Vec<&Atom> = rule
+                .body
+                .iter()
+                .filter(|a| a.negated && !matches!(a.pred.as_str(), "kind" | "sym"))
+                .collect();
+            let attr_atoms: Vec<&Atom> = rule
+                .body
+                .iter()
+                .filter(|a| matches!(a.pred.as_str(), "kind" | "sym"))
+                .collect();
 
             if pos_atoms.len() == 1 {
                 let a0 = pos_atoms[0];
-                if let Some(r0) = rels.get(&a0.pred) {
-                    for &(v0, v1) in r0 {
+                if let Some(d0) = delta_rels.get(&a0.pred) {
+                    for &(v0, v1) in d0 {
                         let mut env = FxHashMap::default();
                         env.insert(a0.a.as_str(), v0);
                         env.insert(a0.b.as_str(), v1);
-                        if neg_ok(&neg_atoms, &env, &rels) {
+                        if neg_ok(&neg_atoms, &env, &rels) && check_attr(&attr_atoms, &env) {
                             if let (Some(&ha), Some(&hb)) =
                                 (env.get(rule.head.a.as_str()), env.get(rule.head.b.as_str()))
                             {
@@ -187,35 +227,70 @@ pub fn execute_datalog(graph: &MmapGraph, program: &str) -> Result<DatalogResult
                 }
             } else if pos_atoms.len() == 2 {
                 let (a0, a1) = (pos_atoms[0], pos_atoms[1]);
-                if let (Some(r0), Some(r1)) = (rels.get(&a0.pred), rels.get(&a1.pred)) {
-                    // Build hash index on a1's first variable if joining on a0.b == a1.a
-                    if a0.b == a1.a {
-                        let mut idx: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
-                        for &(k, v) in r1 {
-                            idx.entry(k).or_default().push(v);
-                        }
-                        for &(x, y) in r0 {
-                            if let Some(zs) = idx.get(&y) {
-                                for &z in zs {
-                                    let mut env = FxHashMap::default();
-                                    env.insert(a0.a.as_str(), x);
-                                    env.insert(a0.b.as_str(), y);
-                                    env.insert(a1.b.as_str(), z);
-                                    if neg_ok(&neg_atoms, &env, &rels) {
-                                        if let (Some(&ha), Some(&hb)) = (
-                                            env.get(rule.head.a.as_str()),
-                                            env.get(rule.head.b.as_str()),
-                                        ) {
-                                            new_tuples.push((ha, hb));
-                                            if new_tuples.len() >= MAX_TUPLES {
-                                                break;
+                if a0.b == a1.a {
+                    // Join 1: delta(a0) x full(a1)
+                    if let (Some(d0), Some(r1)) = (delta_rels.get(&a0.pred), rels.get(&a1.pred)) {
+                        if !d0.is_empty() && !r1.is_empty() {
+                            let mut idx: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
+                            for &(k, v) in r1 {
+                                idx.entry(k).or_default().push(v);
+                            }
+                            for &(x, y) in d0 {
+                                if let Some(zs) = idx.get(&y) {
+                                    for &z in zs {
+                                        let mut env = FxHashMap::default();
+                                        env.insert(a0.a.as_str(), x);
+                                        env.insert(a0.b.as_str(), y);
+                                        env.insert(a1.b.as_str(), z);
+                                        if neg_ok(&neg_atoms, &env, &rels) && check_attr(&attr_atoms, &env) {
+                                            if let (Some(&ha), Some(&hb)) = (
+                                                env.get(rule.head.a.as_str()),
+                                                env.get(rule.head.b.as_str()),
+                                            ) {
+                                                new_tuples.push((ha, hb));
+                                                if new_tuples.len() >= MAX_TUPLES {
+                                                    break;
+                                                }
                                             }
                                         }
                                     }
                                 }
+                                if new_tuples.len() >= MAX_TUPLES {
+                                    break;
+                                }
                             }
-                            if new_tuples.len() >= MAX_TUPLES {
-                                break;
+                        }
+                    }
+                    // Join 2: full(a0) x delta(a1)
+                    if let (Some(r0), Some(d1)) = (rels.get(&a0.pred), delta_rels.get(&a1.pred)) {
+                        if !r0.is_empty() && !d1.is_empty() && new_tuples.len() < MAX_TUPLES {
+                            let mut idx: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
+                            for &(k, v) in d1 {
+                                idx.entry(k).or_default().push(v);
+                            }
+                            for &(x, y) in r0 {
+                                if let Some(zs) = idx.get(&y) {
+                                    for &z in zs {
+                                        let mut env = FxHashMap::default();
+                                        env.insert(a0.a.as_str(), x);
+                                        env.insert(a0.b.as_str(), y);
+                                        env.insert(a1.b.as_str(), z);
+                                        if neg_ok(&neg_atoms, &env, &rels) && check_attr(&attr_atoms, &env) {
+                                            if let (Some(&ha), Some(&hb)) = (
+                                                env.get(rule.head.a.as_str()),
+                                                env.get(rule.head.b.as_str()),
+                                            ) {
+                                                new_tuples.push((ha, hb));
+                                                if new_tuples.len() >= MAX_TUPLES {
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if new_tuples.len() >= MAX_TUPLES {
+                                    break;
+                                }
                             }
                         }
                     }
@@ -223,16 +298,19 @@ pub fn execute_datalog(graph: &MmapGraph, program: &str) -> Result<DatalogResult
             }
 
             let target = rels.entry(rule.head.pred.clone()).or_default();
+            let d_entry = next_deltas.entry(rule.head.pred.clone()).or_default();
             for tup in new_tuples {
                 if target.len() >= MAX_TUPLES {
                     break;
                 }
                 if target.insert(tup) {
+                    d_entry.push(tup);
                     changed = true;
                 }
             }
         }
 
+        delta_rels = next_deltas;
         if !changed || iterations >= MAX_ITERS {
             break;
         }

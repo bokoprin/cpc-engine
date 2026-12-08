@@ -1,8 +1,9 @@
 use crate::summary::FunctionSummaries;
 use cpg_builder::TuShard;
 use cpg_core::{EdgeLayer, MmapGraph, NodeId, NodeKind};
-use cpg_io::Finding;
+use cpg_io::{Confidence, Finding, TraceStep};
 use rustc_hash::{FxHashMap, FxHashSet};
+use std::collections::VecDeque;
 
 #[derive(Debug, Clone, Default)]
 pub struct ConcurrencyReport {
@@ -23,14 +24,52 @@ pub fn run_concurrency_analysis(
 ) -> ConcurrencyReport {
     let mut report = ConcurrencyReport::default();
 
-    // 1. Build Lock-Order Graph (`lock_A -> lock_B`) & collect concurrent task/ISR roots
+    // 1. Build Lock-Order Graph (`lock_A -> lock_B`) with source locations & collect concurrent task/ISR roots
     let mut lock_order: FxHashMap<String, FxHashSet<String>> = FxHashMap::default();
+    let mut lock_edge_loc: FxHashMap<(String, String), (String, u32, u32, u32)> = FxHashMap::default();
     let mut fn_held_locks: FxHashMap<String, FxHashSet<String>> = FxHashMap::default();
     let mut concurrent_roots: FxHashSet<String> = FxHashSet::default();
+    // Flow-sensitive lockset at each global_access node: (tu_idx, access_node) -> held locks
+    let mut access_held_locks: FxHashMap<(usize, u32), FxHashSet<String>> = FxHashMap::default();
 
-    for s in shards {
+    for (tu_idx, s) in shards.iter().enumerate() {
+        let file_uri = tu_files
+            .get(tu_idx)
+            .cloned()
+            .unwrap_or_else(|| s.tu_name.clone());
+        let n_nodes = s.num_nodes();
+        let mut ast_parent = vec![u32::MAX; n_nodes];
+        if let Ok(pos) = s.edges.binary_search_by_key(&EdgeLayer::Ast.as_u32(), |(l, _)| *l) {
+            for &(u, v) in &s.edges[pos].1 {
+                if (v as usize) < n_nodes {
+                    ast_parent[v as usize] = u;
+                }
+            }
+        }
+        let mut cfg_adj: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
+        let mut is_cfg_node: FxHashSet<u32> = FxHashSet::default();
+        if let Ok(pos) = s.edges.binary_search_by_key(&EdgeLayer::Cfg.as_u32(), |(l, _)| *l) {
+            for &(u, v) in &s.edges[pos].1 {
+                cfg_adj.entry(u).or_default().push(v);
+                is_cfg_node.insert(u);
+                is_cfg_node.insert(v);
+            }
+        }
+        let lift_to_cfg = |mut nid: u32| -> u32 {
+            let mut steps = 0;
+            while !is_cfg_node.contains(&nid) && (nid as usize) < n_nodes && steps < 16 {
+                let p = ast_parent[nid as usize];
+                if p == u32::MAX {
+                    break;
+                }
+                nid = p;
+                steps += 1;
+            }
+            nid
+        };
+
         let mut local_fn_names: FxHashMap<u32, String> = FxHashMap::default();
-        for nid in 0..s.num_nodes() {
+        for nid in 0..n_nodes {
             let k = s.node_kind[nid];
             if k == NodeKind::FunctionDecl.as_u8() || k == NodeKind::MethodDecl.as_u8() {
                 let name = s.symbol_str(s.node_sym[nid].0).to_string();
@@ -69,10 +108,22 @@ pub fn run_concurrency_analysis(
             }
         }
 
-        // Group LockEventMeta by enclosing_fn and replay lock stack in `seq_order`
+        // Group LockEventMeta + RAII lock_guard dtors by enclosing_fn
         let mut by_fn: FxHashMap<u32, Vec<_>> = FxHashMap::default();
         for &ev in &s.lock_events {
             by_fn.entry(ev.enclosing_fn).or_default().push(ev);
+        }
+        let mut raii_locks_by_fn: FxHashMap<u32, Vec<(u32, String)>> = FxHashMap::default();
+        for rm in &s.raii_dtors {
+            if rm.dtor_kind == 2 && rm.enclosing_fn != u32::MAX {
+                let ln = s.symbol_str(rm.var_sym).to_string();
+                if !ln.is_empty() {
+                    raii_locks_by_fn
+                        .entry(rm.enclosing_fn)
+                        .or_default()
+                        .push((rm.node_id, ln));
+                }
+            }
         }
 
         // Cross-function lock-order edges: if fn holds lock A and calls helper acquiring lock B -> A -> B
@@ -93,13 +144,14 @@ pub fn run_concurrency_analysis(
                 .unwrap_or_else(|| format!("fn_{}", fn_id));
             let mut held: Vec<String> = Vec::new();
 
-            // Record interprocedural lock edges for any callee acquiring locks while this fn holds a lock
             if let Some(callees) = calls_by_fn.get(&fn_id) {
                 let mut my_locks: Vec<String> = Vec::new();
                 for ev in &evs {
                     if ev.is_unlock == 0 {
                         let ln = s.symbol_str(ev.lock_sym).to_string();
-                        if !ln.is_empty() && !my_locks.contains(&ln) { my_locks.push(ln); }
+                        if !ln.is_empty() && !my_locks.contains(&ln) {
+                            my_locks.push(ln);
+                        }
                     }
                 }
                 for &callee in callees {
@@ -108,17 +160,32 @@ pub fn run_concurrency_analysis(
                             for b in clocks {
                                 if a != b && lock_order.entry(a.clone()).or_default().insert(b.clone()) {
                                     report.lock_edges += 1;
+                                    if let Some(first_ev) = evs.first() {
+                                        let sp = s.node_span[first_ev.node_id as usize];
+                                        lock_edge_loc.insert(
+                                            (a.clone(), b.clone()),
+                                            (file_uri.clone(), sp.start_byte, sp.len, first_ev.node_id),
+                                        );
+                                    }
                                 }
                             }
                         }
                     }
                 }
             }
-            for ev in evs {
+
+            // Flow-sensitive CFG lockset propagation inside `fn_id`
+            let mut lock_ops_at: FxHashMap<u32, Vec<(String, bool)>> = FxHashMap::default();
+            for ev in &evs {
                 let lock_name = s.symbol_str(ev.lock_sym).to_string();
                 if lock_name.is_empty() {
                     continue;
                 }
+                let cfg_n = lift_to_cfg(ev.node_id);
+                lock_ops_at
+                    .entry(cfg_n)
+                    .or_default()
+                    .push((lock_name.clone(), ev.is_unlock != 0));
                 if ev.is_unlock == 0 {
                     for prev_lock in &held {
                         if prev_lock != &lock_name
@@ -128,6 +195,11 @@ pub fn run_concurrency_analysis(
                                 .insert(lock_name.clone())
                         {
                             report.lock_edges += 1;
+                            let sp = s.node_span[ev.node_id as usize];
+                            lock_edge_loc.insert(
+                                (prev_lock.clone(), lock_name.clone()),
+                                (file_uri.clone(), sp.start_byte, sp.len, ev.node_id),
+                            );
                         }
                     }
                     held.push(lock_name.clone());
@@ -137,6 +209,64 @@ pub fn run_concurrency_analysis(
                         .insert(lock_name);
                 } else if let Some(pos) = held.iter().rposition(|x| x == &lock_name) {
                     held.remove(pos);
+                }
+            }
+            if let Some(raii_unlocks) = raii_locks_by_fn.get(&fn_id) {
+                for (nid, ln) in raii_unlocks {
+                    lock_ops_at
+                        .entry(lift_to_cfg(*nid))
+                        .or_default()
+                        .push((ln.clone(), true));
+                }
+            }
+
+            let mut cfg_held: FxHashMap<u32, FxHashSet<String>> = FxHashMap::default();
+            let mut visited_cfg: FxHashSet<u32> = FxHashSet::default();
+            let mut wl: VecDeque<u32> = VecDeque::new();
+            cfg_held.entry(fn_id).or_default();
+            wl.push_back(fn_id);
+            let mut steps = 0usize;
+            while let Some(u) = wl.pop_front() {
+                visited_cfg.insert(u);
+                steps += 1;
+                if steps > 10_000 {
+                    break;
+                }
+                let mut cur_ls = cfg_held.get(&u).cloned().unwrap_or_default();
+                if let Some(ops) = lock_ops_at.get(&u) {
+                    for (ln, is_unl) in ops {
+                        if *is_unl {
+                            cur_ls.remove(ln);
+                        } else {
+                            cur_ls.insert(ln.clone());
+                        }
+                    }
+                }
+                if let Some(succs) = cfg_adj.get(&u) {
+                    for &w in succs {
+                        let prev_len = cfg_held.get(&w).map_or(usize::MAX, |s| s.len());
+                        let entry = cfg_held.entry(w).or_default();
+                        if !visited_cfg.contains(&w) {
+                            *entry = cur_ls.clone();
+                            wl.push_back(w);
+                        } else {
+                            let intersected: FxHashSet<String> =
+                                entry.intersection(&cur_ls).cloned().collect();
+                            if intersected.len() < prev_len {
+                                *entry = intersected;
+                                wl.push_back(w);
+                            }
+                        }
+                    }
+                }
+            }
+
+            for &g in &s.global_accesses {
+                if g.enclosing_fn == fn_id {
+                    let cfg_n = lift_to_cfg(g.access_node);
+                    if let Some(ls) = cfg_held.get(&cfg_n) {
+                        access_held_locks.insert((tu_idx, g.access_node), ls.clone());
+                    }
                 }
             }
         }
@@ -172,17 +302,45 @@ pub fn run_concurrency_analysis(
                 };
                 if reported_cycles.insert(key) {
                     report.deadlocks_detected += 1;
-                    report.findings.push(Finding {
-                        rule_id: "CWE-833-DEADLOCK".to_string(),
-                        message: format!(
-                            "Lock-order inversion (potential AB-BA deadlock) between `{}` and `{}`",
-                            a, b
-                        ),
-                        file_uri: "lock_order_graph".to_string(),
-                        byte_offset: 0,
-                        byte_length: 0,
-                        node_id: NodeId(0),
-                    });
+                    let (furi, boff, blen, nid) = lock_edge_loc
+                        .get(&(a.clone(), b.clone()))
+                        .or_else(|| lock_edge_loc.get(&(b.clone(), a.clone())))
+                        .cloned()
+                        .unwrap_or_else(|| ("lock_order_graph".to_string(), 0, 0, 0));
+                    let mut trace = Vec::new();
+                    if let Some(l1) = lock_edge_loc.get(&(a.clone(), b.clone())) {
+                        trace.push(TraceStep {
+                            file_uri: l1.0.clone(),
+                            byte_offset: l1.1,
+                            byte_length: l1.2,
+                            message: format!("Acquires `{}` while holding `{}`", b, a),
+                            node_id: NodeId(l1.3),
+                        });
+                    }
+                    if let Some(l2) = lock_edge_loc.get(&(b.clone(), a.clone())) {
+                        trace.push(TraceStep {
+                            file_uri: l2.0.clone(),
+                            byte_offset: l2.1,
+                            byte_length: l2.2,
+                            message: format!("Acquires `{}` while holding `{}`", a, b),
+                            node_id: NodeId(l2.3),
+                        });
+                    }
+                    report.findings.push(
+                        Finding::new(
+                            "CWE-833-DEADLOCK",
+                            format!(
+                                "Lock-order inversion (potential AB-BA deadlock) between `{}` and `{}`",
+                                a, b
+                            ),
+                            furi,
+                            boff,
+                            blen,
+                            NodeId(nid),
+                        )
+                        .with_confidence(Confidence::May)
+                        .with_code_flow(trace),
+                    );
                 }
             }
         }
@@ -278,7 +436,7 @@ pub fn run_concurrency_analysis(
         return report;
     }
 
-    let mut var_accesses: FxHashMap<String, Vec<(String, bool, String, u32, u32)>> =
+    let mut var_accesses: FxHashMap<String, Vec<(String, bool, String, u32, u32, usize, u32)>> =
         FxHashMap::default();
     for (tu_idx, s) in shards.iter().enumerate() {
         let file_uri = tu_files
@@ -307,6 +465,8 @@ pub fn run_concurrency_analysis(
                         file_uri.clone(),
                         sp.start_byte,
                         sp.len,
+                        tu_idx,
+                        g.access_node,
                     ));
                 }
             }
@@ -320,7 +480,7 @@ pub fn run_concurrency_analysis(
         }
         let mut accessing_tasks: FxHashSet<&str> = FxHashSet::default();
         let mut distinct_fns: FxHashSet<&str> = FxHashSet::default();
-        for (fn_name, _, _, _, _) in accs {
+        for (fn_name, _, _, _, _, _, _) in accs {
             distinct_fns.insert(fn_name.as_str());
             if let Some(tasks) = fn_tasks.get(fn_name) {
                 for t in tasks {
@@ -333,8 +493,12 @@ pub fn run_concurrency_analysis(
         }
 
         let mut common_locks: Option<FxHashSet<String>> = None;
-        for &fn_name in &distinct_fns {
-            let ls = fn_held_locks.get(fn_name).cloned().unwrap_or_default();
+        for (fn_name, _, _, _, _, tu_idx, acc_nid) in accs {
+            let ls = access_held_locks
+                .get(&(*tu_idx, *acc_nid))
+                .cloned()
+                .or_else(|| fn_held_locks.get(fn_name).cloned())
+                .unwrap_or_default();
             common_locks = match common_locks {
                 None => Some(ls),
                 Some(prev) => Some(prev.intersection(&ls).cloned().collect()),
@@ -342,20 +506,40 @@ pub fn run_concurrency_analysis(
         }
         if common_locks.map_or(true, |c| c.is_empty()) {
             let first = &accs[0];
+            let trace: Vec<TraceStep> = accs
+                .iter()
+                .take(4)
+                .map(|a| TraceStep {
+                    file_uri: a.2.clone(),
+                    byte_offset: a.3,
+                    byte_length: a.4,
+                    message: format!(
+                        "{} of `{}` in `{}`",
+                        if a.1 { "Write" } else { "Read" },
+                        var,
+                        a.0
+                    ),
+                    node_id: NodeId(a.6),
+                })
+                .collect();
             report.mhp_races_detected += 1;
-            report.findings.push(Finding {
-                rule_id: "CWE-362-DATA-RACE".to_string(),
-                message: format!(
-                    "MHP data race on shared mutable global `{}` across {} concurrent task(s) [{}] with disjoint locksets",
-                    var,
-                    accessing_tasks.len(),
-                    accessing_tasks.into_iter().take(4).collect::<Vec<_>>().join(", ")
-                ),
-                file_uri: first.2.clone(),
-                byte_offset: first.3,
-                byte_length: first.4,
-                node_id: NodeId(0),
-            });
+            report.findings.push(
+                Finding::new(
+                    "CWE-362-DATA-RACE",
+                    format!(
+                        "MHP data race on shared mutable global `{}` across {} concurrent task(s) [{}] with disjoint locksets",
+                        var,
+                        accessing_tasks.len(),
+                        accessing_tasks.into_iter().take(4).collect::<Vec<_>>().join(", ")
+                    ),
+                    first.2.clone(),
+                    first.3,
+                    first.4,
+                    NodeId(first.6),
+                )
+                .with_confidence(Confidence::May)
+                .with_code_flow(trace),
+            );
         }
     }
 

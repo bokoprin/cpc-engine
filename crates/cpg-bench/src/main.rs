@@ -315,17 +315,17 @@ fn main() -> Result<()> {
         .iter()
         .map(|&nid| {
             let sp = spans[nid.0 as usize];
-            Finding {
-                rule_id: "CPP-TAINT-001".to_string(),
-                message: format!(
+            Finding::new(
+                "CPP-TAINT-001",
+                format!(
                     "Unchecked call to {}",
                     graph.symbol_str(graph.node_syms()[nid.0 as usize])
                 ),
-                file_uri: format!("src/module_{:04}.cpp", sp.file_id),
-                byte_offset: sp.start_byte,
-                byte_length: sp.len,
-                node_id: nid,
-            }
+                format!("src/module_{:04}.cpp", sp.file_id),
+                sp.start_byte,
+                sp.len,
+                nid,
+            )
         })
         .collect();
     let sarif_path = cfg.out_dir.join("findings.sarif");

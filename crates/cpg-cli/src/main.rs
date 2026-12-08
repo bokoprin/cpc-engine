@@ -2,9 +2,10 @@ mod lsp;
 
 use anyhow::{ensure, Result};
 use cpg_analysis::{
-    analyze_llvm_ssa,
-    compute_function_summaries, compute_impact, diff_against_baseline, link_whole_program, run_audit, run_concurrency_analysis,
-    run_misra_cert_rules, run_path_sensitive_checks, solve_andersen_points_to, AnalysisConfig,
+    analyze_llvm_ssa, compute_function_summaries_with_db, compute_impact, diff_against_baseline,
+    link_whole_program, run_audit_with_ifds, run_concurrency_analysis, run_ifds_taint,
+    run_misra_cert_rules, run_path_sensitive_checks_with_db, solve_andersen_points_to,
+    AnalysisConfig, Svfg,
 };
 use cpg_builder::{
     merge_and_write_slab_with_extras, parse_compile_commands, CompileCommand, IncrementalRunner,
@@ -335,12 +336,16 @@ fn main() -> Result<()> {
         }
     };
 
-    // 2. Whole-Program Cross-TU Linker + Andersen Points-To + Path-Sensitive + Concurrency
+    // 2. Whole-Program Cross-TU Linker + LibraryModelDb + Andersen + SVFG + IFDS + Parallel PathCheck
     let t_deep = Instant::now();
-    let summaries = compute_function_summaries(&shards);
+    let lib_db = analysis_cfg.build_library_db();
+    let summaries = compute_function_summaries_with_db(&shards, &lib_db);
     let andersen = solve_andersen_points_to(&shards);
+    let svfg = Svfg::build(&shards, &andersen, &lib_db);
+    let ifds_taint = run_ifds_taint(&shards, &svfg, &analysis_cfg, &lib_db);
     let linked = link_whole_program(&shards, &analysis_cfg, &andersen);
-    let path_rep = run_path_sensitive_checks(&shards, &andersen, &summaries, &tu_file_names);
+    let path_rep =
+        run_path_sensitive_checks_with_db(&shards, &andersen, &summaries, &lib_db, &tu_file_names);
     let deep_dt = t_deep.elapsed();
 
     // 3. Direct-to-MmapMut Slab Write (drops shards immediately to minimize peak RSS)
@@ -402,16 +407,27 @@ fn main() -> Result<()> {
         linked.summary.msg_flow_edges,
     );
     println!(
-        "[Deep] Andersen: constraints={}, heap_sites={}, alias_vars={}, iters={} | PathCheck: OOB={}, UAF/DF={}, DivZero={}, NullDeref={} (guarded_suppressed={}, z3_smt_verified={}) | Concurrency: lock_edges={}, deadlocks={}, mhp_races={}",
+        "[Deep] Andersen: constraints={}, heap_sites={}, alias_vars={}, scc_collapsed={}, iters={} | SVFG: edges={} (mem_ssa={}, lib={}) | IFDS: paths={}, summaries={}, traces={}",
         andersen.total_constraints,
         andersen.heap_alloc_sites,
         andersen.resolved_alias_vars,
+        andersen.scc_collapsed,
         andersen.iterations,
+        svfg.total_edges(),
+        svfg.indirect_mem_edges,
+        svfg.lib_model_edges,
+        ifds_taint.path_edges_explored,
+        ifds_taint.summary_edges_created,
+        ifds_taint.traces.len(),
+    );
+    println!(
+        "[Path/Conc] OOB={}, UAF/DF={}, DivZero={}, NullDeref={} (guarded_suppressed={}, abs_interp_suppressed={}, smt_verified={}) | Concurrency: lock_edges={}, deadlocks={}, mhp_races={}",
         path_rep.oob_findings,
         path_rep.uaf_double_free_findings,
         path_rep.div_zero_findings,
         path_rep.null_deref_findings,
         path_rep.guarded_false_positives_suppressed,
+        path_rep.abstract_interp_suppressed,
         path_rep.z3_smt_verified,
         conc_rep.lock_edges,
         conc_rep.deadlocks_detected,
@@ -433,7 +449,7 @@ fn main() -> Result<()> {
         );
     }
     let misra_rep = run_misra_cert_rules(&graph, &tu_file_names);
-    let audit = run_audit(&graph, &analysis_cfg, &linked.summary, &tu_file_names);
+    let audit = run_audit_with_ifds(&graph, &analysis_cfg, &linked.summary, Some(&ifds_taint), &tu_file_names);
     println!(
         "[MISRA/CERT] recursion_cycles(17.2)={}, heap_alloc(21.3)={}, unsafe_str(STR31-C)={} | Audit sinks={}, taint_paths={}",
         misra_rep.recursive_cycles,

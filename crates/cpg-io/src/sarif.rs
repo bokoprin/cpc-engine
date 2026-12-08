@@ -6,6 +6,36 @@ use std::fs::File;
 use std::io::Write;
 use std::path::Path;
 
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum Confidence {
+    Must,
+    May,
+}
+
+impl Default for Confidence {
+    fn default() -> Self {
+        Self::May
+    }
+}
+
+impl Confidence {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Must => "must",
+            Self::May => "may",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct TraceStep {
+    pub file_uri: String,
+    pub byte_offset: u32,
+    pub byte_length: u32,
+    pub message: String,
+    pub node_id: NodeId,
+}
+
 #[derive(Debug, Clone)]
 pub struct Finding {
     pub rule_id: String,
@@ -14,6 +44,40 @@ pub struct Finding {
     pub byte_offset: u32,
     pub byte_length: u32,
     pub node_id: NodeId,
+    pub confidence: Confidence,
+    pub code_flow: Vec<TraceStep>,
+}
+
+impl Finding {
+    pub fn new(
+        rule_id: impl Into<String>,
+        message: impl Into<String>,
+        file_uri: impl Into<String>,
+        byte_offset: u32,
+        byte_length: u32,
+        node_id: NodeId,
+    ) -> Self {
+        Self {
+            rule_id: rule_id.into(),
+            message: message.into(),
+            file_uri: file_uri.into(),
+            byte_offset,
+            byte_length,
+            node_id,
+            confidence: Confidence::May,
+            code_flow: Vec::new(),
+        }
+    }
+
+    pub fn with_confidence(mut self, confidence: Confidence) -> Self {
+        self.confidence = confidence;
+        self
+    }
+
+    pub fn with_code_flow(mut self, code_flow: Vec<TraceStep>) -> Self {
+        self.code_flow = code_flow;
+        self
+    }
 }
 
 /// High-speed parallel SARIF 2.1.0 writer using parallel formatting + parallel `pwrite`.
@@ -55,9 +119,30 @@ pub fn export_findings_sarif_parallel(
                 buf.extend_from_slice(int_buf.format(f.byte_offset).as_bytes());
                 buf.extend_from_slice(b",\"byteLength\":");
                 buf.extend_from_slice(int_buf.format(f.byte_length).as_bytes());
-                buf.extend_from_slice(b"}}}],\"properties\":{\"nodeId\":");
+                buf.extend_from_slice(b"}}}]");
+                if !f.code_flow.is_empty() {
+                    buf.extend_from_slice(b",\"codeFlows\":[{\"threadFlows\":[{\"locations\":[");
+                    for (si, step) in f.code_flow.iter().enumerate() {
+                        if si > 0 {
+                            buf.push(b',');
+                        }
+                        buf.extend_from_slice(b"{\"location\":{\"physicalLocation\":{\"artifactLocation\":{\"uri\":\"");
+                        write_json_escaped(&mut buf, &step.file_uri);
+                        buf.extend_from_slice(b"\"},\"region\":{\"byteOffset\":");
+                        buf.extend_from_slice(int_buf.format(step.byte_offset).as_bytes());
+                        buf.extend_from_slice(b",\"byteLength\":");
+                        buf.extend_from_slice(int_buf.format(step.byte_length).as_bytes());
+                        buf.extend_from_slice(b"}},\"message\":{\"text\":\"");
+                        write_json_escaped(&mut buf, &step.message);
+                        buf.extend_from_slice(b"\"}}}");
+                    }
+                    buf.extend_from_slice(b"]}]}]");
+                }
+                buf.extend_from_slice(b",\"properties\":{\"nodeId\":");
                 buf.extend_from_slice(int_buf.format(f.node_id.0).as_bytes());
-                buf.extend_from_slice(b"}}");
+                buf.extend_from_slice(b",\"confidence\":\"");
+                buf.extend_from_slice(f.confidence.as_str().as_bytes());
+                buf.extend_from_slice(b"\"}}");
             }
             buf
         })
