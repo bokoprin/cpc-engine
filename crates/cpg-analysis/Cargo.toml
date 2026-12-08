@@ -3,6 +3,10 @@ name = "cpg-analysis"
 version.workspace = true
 edition.workspace = true
 
+[features]
+default = []
+z3-ffi = []
+
 [dependencies]
 anyhow.workspace = true
 cpg-builder = { path = "../cpg-builder" }

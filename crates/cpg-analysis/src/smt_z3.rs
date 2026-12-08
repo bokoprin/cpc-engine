@@ -1,9 +1,12 @@
 //! Direct zero-overhead C FFI to system `libz3` (`/usr/lib/x86_64-linux-gnu/libz3.so`)
 //! + Interval Abstract Interpretation for mathematical path feasibility (`SAT` / `UNSAT`).
 
+#[cfg(feature = "z3-ffi")]
 use std::ffi::CString;
+#[cfg(feature = "z3-ffi")]
 use std::os::raw::{c_char, c_int, c_void};
 
+#[cfg(feature = "z3-ffi")]
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum Z3Lbool {
@@ -12,6 +15,7 @@ pub enum Z3Lbool {
     True = 1,   // SAT
 }
 
+#[cfg(feature = "z3-ffi")]
 #[link(name = "z3")]
 extern "C" {
     fn Z3_mk_config() -> *mut c_void;
@@ -84,6 +88,7 @@ pub fn z3_check_feasible(constraints: &[LinearConstraint]) -> bool {
     if constraints.is_empty() {
         return true;
     }
+    #[cfg(feature = "z3-ffi")]
     unsafe {
         let cfg = Z3_mk_config();
         let k_to = CString::new("timeout").unwrap();
@@ -118,7 +123,34 @@ pub fn z3_check_feasible(constraints: &[LinearConstraint]) -> bool {
         let res = Z3_solver_check(ctx, solver);
         Z3_solver_dec_ref(ctx, solver);
         Z3_del_context(ctx);
-        res != (Z3Lbool::False as c_int)
+        return res != (Z3Lbool::False as c_int);
+    }
+
+    #[cfg(not(feature = "z3-ffi"))]
+    {
+        let mut lo = i64::MIN / 2;
+        let mut hi = i64::MAX / 2;
+        let mut neqs: Vec<i64> = Vec::new();
+        for &c in constraints {
+            match c {
+                LinearConstraint::Lt(v) => hi = hi.min(v.saturating_sub(1)),
+                LinearConstraint::Le(v) => hi = hi.min(v),
+                LinearConstraint::Gt(v) => lo = lo.max(v.saturating_add(1)),
+                LinearConstraint::Ge(v) => lo = lo.max(v),
+                LinearConstraint::Eq(v) => {
+                    lo = lo.max(v);
+                    hi = hi.min(v);
+                }
+                LinearConstraint::Ne(v) => neqs.push(v),
+            }
+        }
+        if lo > hi {
+            return false;
+        }
+        if lo == hi && neqs.contains(&lo) {
+            return false;
+        }
+        true
     }
 }
 

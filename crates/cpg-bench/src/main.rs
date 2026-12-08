@@ -27,7 +27,7 @@ impl BenchConfig {
     fn from_args() -> Self {
         let mut num_nodes = 2_000_000usize;
         let mut num_tus = 100usize;
-        let mut out_dir = PathBuf::from("/tmp/cpg-bench-out");
+        let mut out_dir = std::env::temp_dir().join("cpg-bench-out");
 
         let args: Vec<String> = env::args().collect();
         let mut i = 1;

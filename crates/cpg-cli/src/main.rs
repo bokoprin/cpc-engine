@@ -145,7 +145,7 @@ fn main() -> Result<()> {
     let start_idx = if args[1] == "analyze" { 3 } else { 2 };
 
     let project_dir = fs::canonicalize(project_arg)?;
-    let mut out_dir = PathBuf::from("/tmp/cpg-oss-out");
+    let mut out_dir = std::env::temp_dir().join("cpg-oss-out");
     let mut cache_dir: Option<PathBuf> = None;
     let mut config_path: Option<PathBuf> = None;
     let mut baseline_path: Option<PathBuf> = None;

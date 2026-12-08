@@ -3,6 +3,7 @@
 
 use anyhow::{ensure, Context, Result};
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Command;
@@ -104,6 +105,7 @@ sys.exit(subprocess.call(args))
             log = log_file.display()
         );
         fs::write(path, script)?;
+        #[cfg(unix)]
         fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
         Ok(())
     };

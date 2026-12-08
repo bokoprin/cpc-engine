@@ -91,13 +91,27 @@ fn analyze_single_tu_llvm(cmd: &CompileCommand) -> Result<LlvmSsaSummary> {
         return Ok(LlvmSsaSummary::default());
     }
 
-    // Run `opt-14 -passes=mem2reg -S` to promote stack allocas to true SSA registers & phi nodes
-    let mut opt = Command::new("opt-14")
-        .args(["-passes=mem2reg", "-S"])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()?;
+    // Auto-detect `opt` binary across LLVM versions and platforms
+    let opt_candidates = ["opt", "opt-18", "opt-17", "opt-16", "opt-15", "opt-14"];
+    let mut opt_proc = None;
+    for bin in opt_candidates {
+        if let Ok(child) = Command::new(bin)
+            .args(["-passes=mem2reg", "-S"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        {
+            opt_proc = Some(child);
+            break;
+        }
+    }
+    let Some(mut opt) = opt_proc else {
+        return Ok(LlvmSsaSummary {
+            tus_analyzed: 1,
+            ..Default::default()
+        });
+    };
     if let Some(mut stdin) = opt.stdin.take() {
         use std::io::Write;
         let _ = stdin.write_all(&out.stdout);
