@@ -304,7 +304,7 @@ pub fn solve_andersen_points_to(shards: &[TuShard]) -> AndersenResult {
     for &(src, dst) in &copy_edges_raw {
         init_copy_adj[src as usize].push(dst);
     }
-    let (rep_of, scc_collapsed) = compute_scc_reps(num_vars, &init_copy_adj);
+    let (mut rep_of, scc_collapsed) = compute_scc_reps(num_vars, &init_copy_adj);
 
     let mut pts: Vec<SparseBitSet> = vec![SparseBitSet::default(); num_vars];
     let mut delta_pts: Vec<SparseBitSet> = vec![SparseBitSet::default(); num_vars];
@@ -419,21 +419,37 @@ pub fn solve_andersen_points_to(shards: &[TuShard]) -> AndersenResult {
             }
         }
 
-        // Field: `lhs = v.field` => propagate field-sensitive object `(o::field)` to `lhs`
+        // Field: `lhs = v.field` => propagate field-sensitive object `(o::field)` to `lhs` with k-limiting
         if !fields_by_rhs[v as usize].is_empty() {
             let field_edges = fields_by_rhs[v as usize].clone();
+            let max_total_vars = num_vars + 65_536;
             for o in delta.iter_bits() {
                 for &(lhs, fid) in &field_edges {
-                    let fld_obj = *field_cache.entry((o, fid)).or_insert_with(|| {
+                    let k_limited = {
                         let base_name = id_to_str[o as usize].as_str();
                         let fld_name = id_to_str[fid as usize].as_str();
-                        let key = format!("{}::{}", base_name, fld_name);
+                        base_name.matches("::").count() >= 2
+                            || (base_name.ends_with(fld_name)
+                                && base_name
+                                    .strip_suffix(fld_name)
+                                    .is_some_and(|p| p.ends_with("::")))
+                            || id_to_str.len() >= max_total_vars
+                    };
+                    let fld_obj = if k_limited {
+                        // k-limiting: collapse recursive/deep field paths back onto `o`
+                        o
+                    } else if let Some(&existing) = field_cache.get(&(o, fid)) {
+                        existing
+                    } else {
+                        let key = format!("{}::{}", id_to_str[o as usize], id_to_str[fid as usize]);
                         let _off = field_offsets.get(&key).copied();
                         let id = id_to_str.len() as u32;
                         id_to_str.push(key);
+                        field_cache.insert((o, fid), id);
                         id
-                    });
+                    };
                     while pts.len() <= fld_obj as usize {
+                        let next_id = pts.len() as u32;
                         pts.push(SparseBitSet::default());
                         delta_pts.push(SparseBitSet::default());
                         copy_adj.push(Vec::new());
@@ -441,6 +457,9 @@ pub fn solve_andersen_points_to(shards: &[TuShard]) -> AndersenResult {
                         stores_by_lhs.push(Vec::new());
                         fields_by_rhs.push(Vec::new());
                         in_wl.push(false);
+                        if rep_of.len() <= next_id as usize {
+                            rep_of.push(next_id);
+                        }
                     }
                     if pts[lhs as usize].insert(fld_obj) {
                         delta_pts[lhs as usize].insert(fld_obj);
@@ -594,5 +613,20 @@ mod tests {
         assert!(res.scc_collapsed >= 2);
         assert!(res.may_alias("p", "r"));
         assert!(res.points_to("f_dst").is_some_and(|s| s.contains("heap@1::buf")));
+    }
+
+    #[test]
+    fn andersen_k_limiting_terminates_on_recursive_linked_list() {
+        let mut b = TuShardBuilder::with_capacity("ll.c", 4, 4);
+        let p = b.intern("p").0;
+        let head = b.intern("heap@head").0;
+        let next = b.intern("next").0;
+        b.add_ptr_constraint(PtrConstraint { node_id: 0, enclosing_fn: 0, lhs_sym: p, rhs_sym: head, field_sym: u32::MAX, kind: 4, _pad: [0; 3] });
+        // p = p->next (recursive self-field traversal)
+        b.add_ptr_constraint(PtrConstraint { node_id: 1, enclosing_fn: 0, lhs_sym: p, rhs_sym: p, field_sym: next, kind: 5, _pad: [0; 3] });
+        let shard = b.finish();
+        let res = solve_andersen_points_to(&[shard]);
+        assert!(res.points_to("p").is_some_and(|s| s.contains("heap@head")));
+        assert!(res.iterations < 100);
     }
 }

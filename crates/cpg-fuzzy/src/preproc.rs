@@ -121,27 +121,26 @@ impl ProjectKnowledge {
     }
 
     pub fn eval_const_expr(&self, expr: &str, depth: usize) -> Option<i64> {
-        if depth > 8 {
+        if depth > 8 || expr.len() > 256 {
             return None;
         }
         let mut s = expr.trim().to_string();
         if s.is_empty() {
             return None;
         }
-        // Simple function-like macro expansion `MAX(a, b)`
+        // Simple token-safe single-pass function-like macro expansion `MAX(a, b)`
         if let Some(lp) = s.find('(') {
             if s.ends_with(')') {
                 let mname = s[..lp].trim();
                 if let Some(fm) = self.func_macros.get(mname) {
                     let arg_str = &s[lp + 1..s.len() - 1];
                     let args: Vec<&str> = arg_str.split(',').map(|a| a.trim()).collect();
-                    if args.len() == fm.params.len() {
-                        let mut expanded = fm.body.clone();
-                        for (p, a) in fm.params.iter().zip(args.iter()) {
-                            expanded = expanded.replace(p, a);
-                        }
-                        if let Some(v) = self.eval_const_expr(&expanded, depth + 1) {
-                            return Some(v);
+                    if args.len() == fm.params.len() && fm.body.len() <= 256 {
+                        let expanded = expand_macro_tokens(&fm.body, &fm.params, &args);
+                        if expanded.len() <= 512 {
+                            if let Some(v) = self.eval_const_expr(&expanded, depth + 1) {
+                                return Some(v);
+                            }
                         }
                     }
                 }
@@ -563,6 +562,35 @@ fn estimate_c_type_size_align(ty: &str) -> (u32, u32) {
         | "double" | "size_t" | "ssize_t" | "ptrdiff_t" | "intptr_t" | "uintptr_t" => (8, 8),
         _ => (8, 8),
     }
+}
+
+fn expand_macro_tokens(body: &str, params: &[String], args: &[&str]) -> String {
+    let mut out = String::with_capacity(body.len() + 32);
+    let bytes = body.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if c.is_ascii_alphabetic() || c == b'_' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let tok = &body[start..i];
+            if let Some(idx) = params.iter().position(|p| p == tok) {
+                out.push_str(args[idx]);
+            } else {
+                out.push_str(tok);
+            }
+        } else {
+            out.push(c as char);
+            i += 1;
+        }
+        if out.len() > 512 {
+            break;
+        }
+    }
+    out
 }
 
 fn known_primitive_size(ty: &str) -> Option<i64> {
