@@ -1,3 +1,4 @@
+use crate::lib_models::{LibraryModelDb, LibraryModelsToml};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -38,6 +39,8 @@ pub struct AnalysisConfig {
     pub lock_apis: Vec<String>,
     pub taint_sources: Vec<String>,
     pub taint_sinks: Vec<(String, String)>,
+    #[serde(default)]
+    pub library_models: LibraryModelsToml,
 }
 
 impl Default for AnalysisConfig {
@@ -135,6 +138,7 @@ impl Default for AnalysisConfig {
                 ("system".into(), "CPP-CMD-001".into()),
                 ("popen".into(), "CPP-CMD-002".into()),
             ],
+            library_models: LibraryModelsToml::default(),
         }
     }
 }
@@ -148,5 +152,11 @@ impl AnalysisConfig {
             }
         }
         Ok(Self::default())
+    }
+
+    pub fn build_library_db(&self) -> LibraryModelDb {
+        let mut db = LibraryModelDb::builtin();
+        db.merge_toml(self.library_models.clone());
+        db
     }
 }

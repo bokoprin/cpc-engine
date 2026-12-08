@@ -5,33 +5,44 @@
 //! - `returns_heap[fn_name]`: `fn_name` returns a freshly heap-allocated (potentially NULL) pointer
 //! - `acquired_locks[fn_name]`: ordered sequence of locks acquired inside `fn_name` (for cross-function AB-BA deadlocks!)
 
+use crate::lib_models::LibraryModelDb;
 use cpg_builder::TuShard;
 use cpg_core::{EdgeLayer, NodeKind};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 #[derive(Debug, Clone, Default)]
 pub struct FunctionSummaries {
-    /// Function name -> set of parameter indices (0..=2) freed by this function.
+    /// Function name -> set of parameter indices freed by this function (supports arbitrary arg index).
     pub frees_param: FxHashMap<String, FxHashSet<usize>>,
     /// Functions that return heap-allocated / nullable pointers (e.g. `malloc`, `calloc`, custom alloc wrappers).
     pub returns_heap: FxHashSet<String>,
+    /// Function name -> set of out-pointer parameter indices allocated by this function (`alloc(&p)`).
+    pub out_param_heap: FxHashMap<String, FxHashSet<usize>>,
     /// Function name -> ordered list of lock names acquired inside it.
     pub acquired_locks: FxHashMap<String, Vec<String>>,
 }
 
 pub fn compute_function_summaries(shards: &[TuShard]) -> FunctionSummaries {
+    compute_function_summaries_with_db(shards, &LibraryModelDb::builtin())
+}
+
+pub fn compute_function_summaries_with_db(
+    shards: &[TuShard],
+    lib_db: &LibraryModelDb,
+) -> FunctionSummaries {
     let mut sum = FunctionSummaries::default();
-    for base_alloc in ["malloc", "calloc", "realloc", "strdup", "cJSON_malloc"] {
-        sum.returns_heap.insert(base_alloc.to_string());
+    for (name, am) in &lib_db.allocs {
+        if am.out_arg.is_none() {
+            sum.returns_heap.insert(name.clone());
+        } else if let Some(oi) = am.out_arg {
+            sum.out_param_heap.entry(name.clone()).or_default().insert(oi);
+        }
     }
-    sum.frees_param
-        .entry("free".to_string())
-        .or_default()
-        .insert(0);
-    sum.frees_param
-        .entry("cJSON_free".to_string())
-        .or_default()
-        .insert(0);
+    for (name, fm) in &lib_db.frees {
+        if !fm.conditional {
+            sum.frees_param.entry(name.clone()).or_default().insert(fm.ptr_arg);
+        }
+    }
 
     // Collect per-function param names, calls, frees, locks, and return expressions
     struct FnInfo {
@@ -86,14 +97,31 @@ pub fn compute_function_summaries(shards: &[TuShard]) -> FunctionSummaries {
             }
         }
 
+        let mut call_args_by_call: FxHashMap<u32, Vec<(u16, &str)>> = FxHashMap::default();
+        for ca in &s.call_args {
+            call_args_by_call
+                .entry(ca.call_node)
+                .or_default()
+                .push((ca.arg_index, s.symbol_str(ca.arg_sym)));
+        }
+
         for &cs in &s.call_sites {
             if let Some(&fidx) = fn_idx_map.get(&cs.enclosing_fn) {
                 let callee = s.symbol_str(cs.callee_sym).to_string();
-                let args = vec![
-                    s.symbol_str(cs.arg0_sym).to_string(),
-                    s.symbol_str(cs.arg1_sym).to_string(),
-                    s.symbol_str(cs.arg2_sym).to_string(),
-                ];
+                let args = if let Some(cargs) = call_args_by_call.get(&cs.call_node) {
+                    let max_i = cargs.iter().map(|a| a.0 as usize).max().unwrap_or(0);
+                    let mut v = vec![String::new(); max_i + 1];
+                    for &(idx, sym) in cargs {
+                        v[idx as usize] = sym.to_string();
+                    }
+                    v
+                } else {
+                    vec![
+                        s.symbol_str(cs.arg0_sym).to_string(),
+                        s.symbol_str(cs.arg1_sym).to_string(),
+                        s.symbol_str(cs.arg2_sym).to_string(),
+                    ]
+                };
                 all_fns[fidx].calls.push((callee, args));
             }
         }
@@ -162,7 +190,7 @@ pub fn compute_function_summaries(shards: &[TuShard]) -> FunctionSummaries {
     // Seed direct summaries
     for f in &all_fns {
         for (p_idx, pname) in f.params.iter().enumerate() {
-            if p_idx < 3 && f.freed_vars.contains(pname) {
+            if f.freed_vars.contains(pname) {
                 sum.frees_param
                     .entry(f.name.clone())
                     .or_default()
@@ -192,12 +220,11 @@ pub fn compute_function_summaries(shards: &[TuShard]) -> FunctionSummaries {
                             if let Some(caller_pidx) =
                                 f.params.iter().position(|p| p == arg_name)
                             {
-                                if caller_pidx < 3
-                                    && sum
-                                        .frees_param
-                                        .entry(f.name.clone())
-                                        .or_default()
-                                        .insert(caller_pidx)
+                                if sum
+                                    .frees_param
+                                    .entry(f.name.clone())
+                                    .or_default()
+                                    .insert(caller_pidx)
                                 {
                                     changed = true;
                                 }
