@@ -262,5 +262,34 @@ namespace mylib {
     let fn_cnt = cpg_core::algo::count_nodes_by_kind(&g_ns, cpg_core::NodeKind::FunctionDecl);
     assert!(fn_cnt >= 2, "C++ namespace declaration_list functions must be extracted, got {}", fn_cnt);
 
+    // 5. Ternary guard, compound && guard, unsigned + K, and alias UAF (`q = p; free(p); *q`)
+    let f7 = tmp.join("ternary_alias.c");
+    std::fs::write(
+        &f7,
+        r#"
+#include <stdlib.h>
+#include <stddef.h>
+int safe_divs(int a, int x, int flag, size_t delta) {
+    int r1 = x ? (a / x) : 0;
+    int r2 = 0;
+    if (flag && x > 0) {
+        r2 = a / x;
+    }
+    int r3 = a / (delta + 38);
+    return r1 + r2 + r3;
+}
+int alias_uaf_bug(void) {
+    int* p = (int*)malloc(sizeof(int));
+    int* q = p;
+    free(p);
+    return *q;
+}
+"#,
+    )
+    .unwrap();
+    let (_, path_ta, _, _, _) = run_pipeline(&tmp, &[f7]);
+    assert_eq!(path_ta.div_zero_findings, 0, "ternary, compound &&, and unsigned+38 must suppress DivZero");
+    assert!(path_ta.uaf_double_free_findings >= 1, "alias UAF q=p; free(p); *q must be detected");
+
     let _ = std::fs::remove_dir_all(&tmp);
 }

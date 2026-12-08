@@ -195,15 +195,44 @@ pub fn solve_andersen_points_to(shards: &[TuShard]) -> AndersenResult {
             }
         }
 
-        // Map (node_id, raw_sym) -> scoped_sym from SymbolUsrMeta
+        // Map (enclosing_fn, raw_sym) -> scoped_sym from SymbolUsrMeta
         let mut scoped_by_fn_var: FxHashMap<(u32, &str), &str> = FxHashMap::default();
+        let mut ast_parent_local = vec![u32::MAX; s.num_nodes()];
+        if let Ok(pos) = s.edges.binary_search_by_key(&cpg_core::EdgeLayer::Ast.as_u32(), |(l, _)| *l) {
+            for &(u, v) in &s.edges[pos].1 {
+                if (v as usize) < ast_parent_local.len() {
+                    ast_parent_local[v as usize] = u;
+                }
+            }
+        }
+        let find_enclosing_fn = |mut u: u32| -> u32 {
+            let mut steps = 0;
+            while (u as usize) < s.num_nodes() && steps < 32 {
+                let k = s.node_kind[u as usize];
+                if k == cpg_core::NodeKind::FunctionDecl.as_u8()
+                    || k == cpg_core::NodeKind::MethodDecl.as_u8()
+                {
+                    return u;
+                }
+                let p = ast_parent_local[u as usize];
+                if p == u32::MAX {
+                    break;
+                }
+                u = p;
+                steps += 1;
+            }
+            u32::MAX
+        };
         for um in &s.symbol_usrs {
             let nid = um.node_id as usize;
             if nid < s.num_nodes() {
                 let raw = s.symbol_str(s.node_sym[nid].0);
                 let scoped = s.symbol_str(um.scoped_sym);
                 if !raw.is_empty() && !scoped.is_empty() {
-                    scoped_by_fn_var.insert((um.node_id, raw), scoped);
+                    let efn = find_enclosing_fn(um.node_id);
+                    if efn != u32::MAX {
+                        scoped_by_fn_var.insert((efn, raw), scoped);
+                    }
                 }
             }
         }
@@ -233,11 +262,11 @@ pub fn solve_andersen_points_to(shards: &[TuShard]) -> AndersenResult {
                 continue;
             }
             let lhs = scoped_by_fn_var
-                .get(&(pc.node_id, lhs_raw))
+                .get(&(pc.enclosing_fn, lhs_raw))
                 .copied()
                 .unwrap_or(lhs_raw);
             let rhs = scoped_by_fn_var
-                .get(&(pc.node_id, rhs_raw))
+                .get(&(pc.enclosing_fn, rhs_raw))
                 .copied()
                 .unwrap_or(rhs_raw);
             let lid = intern(lhs);

@@ -446,10 +446,9 @@ fn analyze_tu_path_sensitive(
                             report.guarded_false_positives_suppressed += 1;
                             continue;
                         }
-                        let zone_safe = zone_states.get(&lift_to_cfg(gm.node_id)).is_some_and(|z| {
-                            let iv = z.interval_of(v);
-                            !iv.contains(0)
-                        });
+                        let zone_ref = zone_states.get(&lift_to_cfg(gm.node_id));
+                        let zone_safe = zone_ref.is_some_and(|z| !z.interval_of(v).contains(0))
+                            || is_sum_positive_in_zone(v, zone_ref);
                         if gm.is_guarded == 1 || zone_safe {
                             report.guarded_false_positives_suppressed += 1;
                             if zone_safe {
@@ -502,13 +501,22 @@ fn analyze_tu_path_sensitive(
                         out_map.remove(v);
                     }
                 }
-                // Gen: free(v) marks v AND its Andersen aliases as Freed
+                // Gen: free(v) marks v AND its Andersen aliases (same function scope or global) as Freed
                 if let Some(frees) = cfg_frees.get(&u) {
+                    let fn_name = s.symbol_str(s.node_sym[fn_id as usize].0);
+                    let fn_prefix = format!("{}::", fn_name);
                     for &(v, orig_nid) in frees {
                         out_map.insert(v, orig_nid);
-                        for alias in andersen.aliases_of(v) {
-                            // Do not cross function-scoped variables from other functions
-                            if !alias.contains("::") {
+                        let scoped_v = if !fn_name.is_empty() && !v.contains("::") {
+                            Some(format!("{}{}", fn_prefix, v))
+                        } else {
+                            None
+                        };
+                        let lookup_key = scoped_v.as_deref().unwrap_or(v);
+                        for alias in andersen.aliases_of(lookup_key).into_iter().chain(andersen.aliases_of(v)) {
+                            if let Some(short) = alias.strip_prefix(&fn_prefix) {
+                                out_map.entry(short).or_insert(orig_nid);
+                            } else if !alias.contains("::") {
                                 out_map.entry(alias).or_insert(orig_nid);
                             }
                         }
@@ -619,7 +627,7 @@ fn analyze_tu_path_sensitive(
     report
 }
 
-/// Evaluates `sizeof(var)`, `sizeof(var) - K`, `sizeof(var) + K`, or `sizeof var` against `array_sizes`.
+/// Evaluates `sizeof(var)`, `sizeof(*var)`, `sizeof(var) - K`, or `sizeof(Type)` against `array_sizes`.
 fn eval_sizeof_expr(expr: &str, dst_v: &str, array_sizes: &FxHashMap<&str, i64>) -> Option<i64> {
     let t = expr.trim();
     if !t.starts_with("sizeof") {
@@ -650,10 +658,40 @@ fn eval_sizeof_expr(expr: &str, dst_v: &str, array_sizes: &FxHashMap<&str, i64>)
     if let Some(&sz) = array_sizes.get(inner) {
         return Some((sz + delta).max(0));
     }
+    if let Some(deref) = inner.strip_prefix('*') {
+        let base = deref.trim();
+        if base == dst_v {
+            if let Some(&sz) = array_sizes.get(dst_v) {
+                return Some(sz.min(16));
+            }
+        }
+    }
     if inner == dst_v {
         if let Some(&sz) = array_sizes.get(dst_v) {
             return Some((sz + delta).max(0));
         }
     }
     None
+}
+
+fn is_sum_positive_in_zone(expr: &str, zone: Option<&crate::abstract_interp::ZoneDomain>) -> bool {
+    let Some(z) = zone else {
+        return false;
+    };
+    let t = expr.trim().trim_matches('(').trim_matches(')').trim();
+    if let Some((l, r)) = t.split_once('+') {
+        let l = l.trim();
+        let r = r.trim();
+        if let Ok(k) = r.parse::<i64>() {
+            if k > 0 && z.interval_of(l).lo >= 0 {
+                return true;
+            }
+        }
+        if let Ok(k) = l.parse::<i64>() {
+            if k > 0 && z.interval_of(r).lo >= 0 {
+                return true;
+            }
+        }
+    }
+    false
 }

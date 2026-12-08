@@ -125,6 +125,7 @@ impl TuExtractor for FuzzyExtractor {
             lock_seq: 0,
             local_decls: FxHashMap::default(),
             var_types: FxHashMap::default(),
+            raw_var_types: FxHashMap::default(),
             global_vars: FxHashSet::default(),
             func_nodes: FxHashMap::default(),
             active_null_guards: FxHashSet::default(),
@@ -216,6 +217,7 @@ struct FuzzyLowerCtx<'a> {
     lock_seq: u32,
     local_decls: FxHashMap<String, NodeId>,
     var_types: FxHashMap<String, String>,
+    raw_var_types: FxHashMap<String, String>,
     global_vars: FxHashSet<String>,
     func_nodes: FxHashMap<String, NodeId>,
     active_null_guards: FxHashSet<String>,
@@ -418,7 +420,8 @@ impl<'a> FuzzyLowerCtx<'a> {
                         self.b.add_edge(EdgeLayer::Ast, fn_nid, pnid);
                         self.local_decls.insert(pname.clone(), pnid);
                         if !pty.is_empty() {
-                            self.var_types.insert(pname, clean_type_name(pty));
+                            self.var_types.insert(pname.clone(), clean_type_name(pty));
+                            self.raw_var_types.insert(pname, pty.to_string());
                         }
                     }
                 }
@@ -539,6 +542,7 @@ impl<'a> FuzzyLowerCtx<'a> {
                 }
                 if !clean_ty.is_empty() {
                     self.var_types.insert(vname.clone(), clean_ty.clone());
+                    self.raw_var_types.insert(vname.clone(), ty_str.to_string());
                 }
 
                 // Fixed array size detection (`char buf[8]`)
@@ -565,8 +569,13 @@ impl<'a> FuzzyLowerCtx<'a> {
                         if val.kind() == "initializer_list" {
                             self.extract_init_list(vsym.0, vnid.0, &clean_ty, val, -1, -1, 0);
                         } else {
-                            // Check direct heap alloc (`int *p = malloc(...)`)
-                            let vtxt = self.text(val);
+                            let vtxt = self.text(val).trim();
+                            if clean_ty == "auto" {
+                                if let Some(inferred) = resolve_expr_type(vtxt, &self.var_types, self.knowledge) {
+                                    self.var_types.insert(vname.clone(), inferred.clone());
+                                    self.raw_var_types.insert(vname.clone(), inferred);
+                                }
+                            }
                             if vtxt.contains("malloc(")
                                 || vtxt.contains("calloc(")
                                 || vtxt.contains("realloc(")
@@ -585,6 +594,8 @@ impl<'a> FuzzyLowerCtx<'a> {
                                     kind: 4,
                                     _pad: [0; 3],
                                 });
+                            } else {
+                                self.emit_ptr_assign_constraints(vnid.0, &vname, vtxt);
                             }
                             if let Some(init_nid) = self.visit_expr(val, vnid, false) {
                                 self.b.add_edge(EdgeLayer::DataFlow, init_nid, vnid);
@@ -873,12 +884,48 @@ impl<'a> FuzzyLowerCtx<'a> {
                 if let Some(c) = cdg_ctrl {
                     self.b.add_edge(EdgeLayer::Cdg, c, nid);
                 }
+                let saved_null = self.active_null_guards.clone();
+                if let Some(init) = st.child_by_field_name("initializer") {
+                    self.visit_stmt(init, nid, &[nid], Some(nid));
+                    let itxt = self.text(init);
+                    if let Some((lhs, rhs)) = itxt.split_once('=') {
+                        let l = lhs.split_whitespace().last().unwrap_or("").trim();
+                        let r = rhs.trim().trim_end_matches(';').trim();
+                        if let Some(cval) = self.knowledge.eval_const(r) {
+                            if !l.is_empty() {
+                                let lsym = self.b.intern(l).0;
+                                self.b.add_path_cond(PathCondMeta {
+                                    const_val: cval,
+                                    branch_node: nid.0,
+                                    target_node: nid.0,
+                                    enclosing_fn: self.current_fn,
+                                    lhs_sym: lsym,
+                                    rhs_sym: u32::MAX,
+                                    op: 3, // Ge
+                                    is_true_branch: 1,
+                                    _pad: [0; 2],
+                                });
+                            }
+                        }
+                    }
+                }
+                if let Some(cond) = st.child_by_field_name("condition") {
+                    let mut then_g = Vec::new();
+                    let mut else_g = Vec::new();
+                    self.extract_fuzzy_guards(cond, nid.0, &mut then_g, &mut else_g);
+                    for g in then_g {
+                        self.active_null_guards.insert(g);
+                    }
+                    self.emit_fuzzy_path_conds(cond, nid.0, nid.0, true);
+                    self.visit_expr(cond, nid, false);
+                }
                 if let Some(body) = st.child_by_field_name("body") {
                     let exits = self.visit_stmt(body, nid, &[nid], Some(nid));
                     for e in exits {
                         self.b.add_edge(EdgeLayer::Cfg, e, nid);
                     }
                 }
+                self.active_null_guards = saved_null;
                 vec![nid]
             }
             "try_statement" => {
@@ -1005,9 +1052,33 @@ impl<'a> FuzzyLowerCtx<'a> {
         else_null: &mut Vec<String>,
     ) {
         let raw = self.text(cond).trim().trim_matches('(').trim_matches(')').trim();
+        self.extract_guards_from_text(raw, if_nid, then_null, else_null);
+    }
+
+    fn extract_guards_from_text(
+        &mut self,
+        raw_in: &str,
+        if_nid: u32,
+        then_null: &mut Vec<String>,
+        else_null: &mut Vec<String>,
+    ) {
+        let raw = raw_in.trim().trim_matches('(').trim_matches(')').trim();
+        if raw.is_empty() {
+            return;
+        }
+        if let Some((lhs, rhs)) = raw.split_once("&&") {
+            self.extract_guards_from_text(lhs, if_nid, then_null, &mut Vec::new());
+            self.extract_guards_from_text(rhs, if_nid, then_null, &mut Vec::new());
+            return;
+        }
+        if let Some((lhs, rhs)) = raw.split_once("||") {
+            self.extract_guards_from_text(lhs, if_nid, &mut Vec::new(), else_null);
+            self.extract_guards_from_text(rhs, if_nid, &mut Vec::new(), else_null);
+            return;
+        }
         if let Some(var) = raw.strip_prefix('!') {
             let v = var.trim();
-            if !v.is_empty() && v.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            if !v.is_empty() && v.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '-' || c == '>') {
                 else_null.push(v.to_string());
                 let vsym = self.b.intern(v).0;
                 self.b.add_guard_meta(GuardMeta {
@@ -1023,14 +1094,46 @@ impl<'a> FuzzyLowerCtx<'a> {
             }
         } else if let Some((l, r)) = raw.split_once("!=") {
             let (l, r) = (l.trim(), r.trim());
-            if r == "NULL" || r == "0" || r == "nullptr" {
+            if matches!(r, "NULL" | "0" | "nullptr") {
                 then_null.push(l.to_string());
+            } else if matches!(l, "NULL" | "0" | "nullptr") {
+                then_null.push(r.to_string());
             }
         } else if let Some((l, r)) = raw.split_once("==") {
             let (l, r) = (l.trim(), r.trim());
-            if r == "NULL" || r == "0" || r == "nullptr" {
+            if matches!(r, "NULL" | "0" | "nullptr") {
+                else_null.push(l.to_string());
+            } else if matches!(l, "NULL" | "0" | "nullptr") {
+                else_null.push(r.to_string());
+            }
+        } else if let Some((l, r)) = raw.split_once(">=") {
+            let (l, r) = (l.trim(), r.trim());
+            if let Some(v) = self.knowledge.eval_const(r) {
+                if v >= 1 {
+                    then_null.push(l.to_string());
+                }
+            }
+        } else if let Some((l, r)) = raw.split_once("<=") {
+            let (l, r) = (l.trim(), r.trim());
+            if let Some(v) = self.knowledge.eval_const(r) {
+                if v <= 0 {
+                    else_null.push(l.to_string());
+                }
+            }
+        } else if let Some((l, r)) = raw.split_once('>') {
+            let (l, r) = (l.trim(), r.trim());
+            if self.knowledge.eval_const(r).is_some_and(|v| v >= 0) {
+                then_null.push(l.to_string());
+            }
+        } else if let Some((l, r)) = raw.split_once('<') {
+            let (l, r) = (l.trim(), r.trim());
+            if self.knowledge.eval_const(l).is_some_and(|v| v >= 0) {
+                then_null.push(r.to_string());
+            } else if self.knowledge.eval_const(r).is_some_and(|v| v <= 0) {
                 else_null.push(l.to_string());
             }
+        } else if raw.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '-' || c == '>') {
+            then_null.push(raw.to_string());
         }
     }
 
@@ -1203,6 +1306,27 @@ impl<'a> FuzzyLowerCtx<'a> {
                                 self.b.add_edge(EdgeLayer::DataFlow, nid, decl_nid);
                             }
                         }
+                        // Positional param binding PtrConstraint using ProjectKnowledge::func_param_names
+                        if !atxt.is_empty() && !is_indirect {
+                            if let Some(pnames) = self.knowledge.func_param_names.get(&callee_clean) {
+                                if let Some(pname) = pnames.get(idx) {
+                                    let is_fn_ref = self.knowledge.known_funcs.contains(atxt)
+                                        || self.func_nodes.contains_key(atxt);
+                                    if is_fn_ref || self.var_types.contains_key(atxt) {
+                                        let psym = self.b.intern(pname).0;
+                                        self.b.add_ptr_constraint(PtrConstraint {
+                                            node_id: nid.0,
+                                            enclosing_fn: self.current_fn,
+                                            lhs_sym: psym,
+                                            rhs_sym: asym,
+                                            field_sym: u32::MAX,
+                                            kind: if is_fn_ref { 0 } else { 1 },
+                                            _pad: [0; 3],
+                                        });
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 self.b.add_call_site(meta);
@@ -1306,33 +1430,39 @@ impl<'a> FuzzyLowerCtx<'a> {
                     self.active_null_guards.remove(lhs_txt);
                 }
 
-                // Dynamic function pointer assignment (`ops->write = uart_write`)
-                if self.knowledge.known_funcs.contains(rhs_txt)
-                    || self.func_nodes.contains_key(rhs_txt)
-                {
-                    let canon_lhs = canonical_callee_name(lhs_txt, &self.var_types, self.knowledge);
-                    let lsym = self.b.intern(&canon_lhs).0;
-                    let rsym = self.b.intern(rhs_txt).0;
-                    self.b.add_global_access(GlobalAccessMeta {
-                        access_node: nid.0,
-                        enclosing_fn: self.current_fn,
-                        var_sym: lsym,
-                        rhs_fn_sym: rsym,
-                        is_write: 1,
-                        is_global: 0,
-                        _pad: [0; 6],
-                    });
-                    self.b.add_ptr_constraint(PtrConstraint {
-                        node_id: nid.0,
-                        enclosing_fn: self.current_fn,
-                        lhs_sym: lsym,
-                        rhs_sym: rsym,
-                        field_sym: u32::MAX,
-                        kind: 0,
-                        _pad: [0; 3],
-                    });
-                }
+                self.emit_ptr_assign_constraints(nid.0, lhs_txt, rhs_txt);
                 Some(nid)
+            }
+            "conditional_expression" => {
+                let cond = e.child_by_field_name("condition");
+                let cons = e.child_by_field_name("consequence");
+                let alt = e.child_by_field_name("alternative");
+                let mut then_g = Vec::new();
+                let mut else_g = Vec::new();
+                if let Some(c) = cond {
+                    self.extract_fuzzy_guards(c, parent.0, &mut then_g, &mut else_g);
+                    self.visit_expr(c, parent, false);
+                }
+                let saved = self.active_null_guards.clone();
+                for g in then_g {
+                    self.active_null_guards.insert(g);
+                }
+                let mut last = None;
+                if let Some(t) = cons {
+                    last = self.visit_expr(t, parent, is_write);
+                }
+                self.active_null_guards = saved.clone();
+                for g in else_g {
+                    self.active_null_guards.insert(g);
+                }
+                if let Some(a) = alt {
+                    let al = self.visit_expr(a, parent, is_write);
+                    if last.is_none() {
+                        last = al;
+                    }
+                }
+                self.active_null_guards = saved;
+                last
             }
             "binary_expression" => {
                 let op = e
@@ -1355,7 +1485,11 @@ impl<'a> FuzzyLowerCtx<'a> {
                     if matches!(op, "/" | "%") {
                         let rtxt = self.text(r).trim();
                         let rv = self.knowledge.eval_const(rtxt).unwrap_or(NO_INT_VAL);
-                        let guarded = if self.active_null_guards.contains(rtxt)
+                        let is_nonzero_const = rv != NO_INT_VAL && rv != 0;
+                        let is_unsigned_plus_pos = self.is_expr_proven_positive(rtxt);
+                        let guarded = if is_nonzero_const
+                            || is_unsigned_plus_pos
+                            || self.active_null_guards.contains(rtxt)
                             || self.active_bounds_guards.contains(rtxt)
                         {
                             1
@@ -1511,6 +1645,168 @@ impl<'a> FuzzyLowerCtx<'a> {
             }
         }
     }
+    fn emit_ptr_assign_constraints(&mut self, site_nid: u32, lhs_raw: &str, rhs_raw: &str) {
+        let lhs = lhs_raw.trim();
+        let rhs = rhs_raw.trim();
+        if lhs.is_empty() || rhs.is_empty() {
+            return;
+        }
+        // `*p = q` -> Store (`kind = 3`)
+        if let Some(l_deref) = lhs.strip_prefix('*') {
+            let l_base = l_deref.trim();
+            let r_base = rhs.trim_start_matches('&').trim();
+            if is_simple_ident(l_base) && is_simple_ident(r_base) {
+                let lsym = self.b.intern(l_base).0;
+                let rsym = self.b.intern(r_base).0;
+                self.b.add_ptr_constraint(PtrConstraint {
+                    node_id: site_nid,
+                    enclosing_fn: self.current_fn,
+                    lhs_sym: lsym,
+                    rhs_sym: rsym,
+                    field_sym: u32::MAX,
+                    kind: 3,
+                    _pad: [0; 3],
+                });
+            }
+            return;
+        }
+
+        let clean_rhs = rhs.trim_start_matches('&').trim();
+        // `obj->cb = func_name` or `fp = func_name` -> AddrOf (`kind = 0`)
+        if self.knowledge.known_funcs.contains(clean_rhs)
+            || self.func_nodes.contains_key(clean_rhs)
+        {
+            let canon_lhs = canonical_callee_name(lhs, &self.var_types, self.knowledge);
+            let lsym = self.b.intern(&canon_lhs).0;
+            let rsym = self.b.intern(clean_rhs).0;
+            self.b.add_global_access(GlobalAccessMeta {
+                access_node: site_nid,
+                enclosing_fn: self.current_fn,
+                var_sym: lsym,
+                rhs_fn_sym: rsym,
+                is_write: 1,
+                is_global: 0,
+                _pad: [0; 6],
+            });
+            self.b.add_ptr_constraint(PtrConstraint {
+                node_id: site_nid,
+                enclosing_fn: self.current_fn,
+                lhs_sym: lsym,
+                rhs_sym: rsym,
+                field_sym: u32::MAX,
+                kind: 0,
+                _pad: [0; 3],
+            });
+            return;
+        }
+
+        if !is_simple_ident(lhs) {
+            return;
+        }
+        let lsym = self.b.intern(lhs).0;
+
+        // `p = &x` -> AddrOf (`kind = 0`)
+        if let Some(addr_tgt) = rhs.strip_prefix('&') {
+            let t = addr_tgt.trim();
+            if is_simple_ident(t) {
+                let rsym = self.b.intern(t).0;
+                self.b.add_ptr_constraint(PtrConstraint {
+                    node_id: site_nid,
+                    enclosing_fn: self.current_fn,
+                    lhs_sym: lsym,
+                    rhs_sym: rsym,
+                    field_sym: u32::MAX,
+                    kind: 0,
+                    _pad: [0; 3],
+                });
+            }
+            return;
+        }
+
+        // `p = *q` -> Load (`kind = 2`)
+        if let Some(load_tgt) = rhs.strip_prefix('*') {
+            let t = load_tgt.trim();
+            if is_simple_ident(t) {
+                let rsym = self.b.intern(t).0;
+                self.b.add_ptr_constraint(PtrConstraint {
+                    node_id: site_nid,
+                    enclosing_fn: self.current_fn,
+                    lhs_sym: lsym,
+                    rhs_sym: rsym,
+                    field_sym: u32::MAX,
+                    kind: 2,
+                    _pad: [0; 3],
+                });
+            }
+            return;
+        }
+
+        // `p = s->field` or `p = s.field` -> Field (`kind = 5`)
+        if let Some((base, fld)) = rhs.rsplit_once("->").or_else(|| rhs.rsplit_once('.')) {
+            let b = base.trim();
+            let f = fld.trim();
+            if is_simple_ident(b) && is_simple_ident(f) {
+                let rsym = self.b.intern(b).0;
+                let fsym = self.b.intern(f).0;
+                self.b.add_ptr_constraint(PtrConstraint {
+                    node_id: site_nid,
+                    enclosing_fn: self.current_fn,
+                    lhs_sym: lsym,
+                    rhs_sym: rsym,
+                    field_sym: fsym,
+                    kind: 5,
+                    _pad: [0; 3],
+                });
+            }
+            return;
+        }
+
+        // `q = p` -> Copy (`kind = 1`)
+        if is_simple_ident(rhs)
+            && (self.local_decls.contains_key(rhs)
+                || self.global_vars.contains(rhs)
+                || self.var_types.contains_key(rhs))
+        {
+            let rsym = self.b.intern(rhs).0;
+            self.b.add_ptr_constraint(PtrConstraint {
+                node_id: site_nid,
+                enclosing_fn: self.current_fn,
+                lhs_sym: lsym,
+                rhs_sym: rsym,
+                field_sym: u32::MAX,
+                kind: 1,
+                _pad: [0; 3],
+            });
+        }
+    }
+
+    fn is_expr_proven_positive(&self, raw_in: &str) -> bool {
+        let t = raw_in.trim().trim_matches('(').trim_matches(')').trim();
+        if let Some((l, r)) = t.split_once('+') {
+            let l = l.trim();
+            let r = r.trim();
+            if let Some(c) = self.knowledge.eval_const(r) {
+                if c > 0 {
+                    if self.raw_var_types.get(l).is_some_and(|ty| is_unsigned_type(ty, self.knowledge)) {
+                        return true;
+                    }
+                    if self.knowledge.eval_const(l).is_some_and(|lv| lv >= 0) {
+                        return true;
+                    }
+                }
+            }
+            if let Some(c) = self.knowledge.eval_const(l) {
+                if c > 0 && self.raw_var_types.get(r).is_some_and(|ty| is_unsigned_type(ty, self.knowledge)) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
+fn is_simple_ident(s: &str) -> bool {
+    !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 fn find_child_kind<'a>(n: Node<'a>, target: &str) -> Option<Node<'a>> {
