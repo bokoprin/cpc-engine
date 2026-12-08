@@ -217,7 +217,7 @@ pub fn check_path_feasible(constraints: &[RelConstraint]) -> FeasibilityResult {
 
             let mut vars: rustc_hash::FxHashMap<&str, *mut c_void> =
                 rustc_hash::FxHashMap::default();
-            let mut get_var = |name: &str| -> *mut c_void {
+            let mut get_var = |name| -> *mut c_void {
                 if let Some(&v) = vars.get(name) {
                     return v;
                 }
@@ -295,6 +295,10 @@ pub fn z3_check_feasible(constraints: &[LinearConstraint]) -> bool {
             let x_name = CString::new("x").unwrap();
             let x_sym = Z3_mk_string_symbol(ctx, x_name.as_ptr());
             let x = Z3_mk_const(ctx, x_sym, int_sort);
+            let min = Z3_mk_int64(ctx, i64::MIN, int_sort);
+            let max = Z3_mk_int64(ctx, i64::MAX, int_sort);
+            Z3_solver_assert(ctx, solver, Z3_mk_ge(ctx, x, min));
+            Z3_solver_assert(ctx, solver, Z3_mk_le(ctx, x, max));
 
             for &c in constraints {
                 let expr = match c {
