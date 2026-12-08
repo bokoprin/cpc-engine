@@ -1,9 +1,11 @@
 use crate::config::AnalysisConfig;
+use crate::interner::FastInterner;
 use crate::points_to::AndersenResult;
 use cpg_builder::{
     CallSiteMeta, GlobalEdgeList, InitBinding, SyntheticNode, TuShard, NO_INT_VAL,
 };
 use cpg_core::{EdgeLayer, NodeFlags, NodeKind, Span};
+use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::BTreeMap;
 
@@ -68,93 +70,132 @@ pub fn link_whole_program(shards: &[TuShard], cfg: &AnalysisConfig, andersen: &A
     let mut df_edges: Vec<(u32, u32)> = Vec::new();
 
     // -------------------------------------------------------------------------
-    // Pass 1: Global Function Definition Index (USR / TU-static / Overload / Global) & Params/Returns
+    // Pass 1: Parallel Global Function Definition Index (dense u32 IDs) & Params/Returns
     // -------------------------------------------------------------------------
-    let mut fn_defs: FxHashMap<String, u32> = FxHashMap::default();
-    let mut static_fn_defs: FxHashMap<(usize, String), u32> = FxHashMap::default();
-    let mut overload_fn_defs: FxHashMap<(String, usize), u32> = FxHashMap::default();
-    let mut usr_fn_defs: FxHashMap<String, u32> = FxHashMap::default();
+    struct TuFnPart {
+        tu_idx: usize,
+        defs: Vec<(String, u32, bool, bool, usize, Option<(String, String, bool)>)>,
+        params: Vec<(u32, Vec<u32>)>,
+        returns: Vec<(u32, Vec<u32>)>,
+    }
+
+    let tu_parts: Vec<TuFnPart> = shards
+        .par_iter()
+        .enumerate()
+        .map(|(t, s)| {
+            let base = node_bases[t];
+            let mut local_params: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
+            let mut local_returns: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
+            if let Ok(pos) = s.edges.binary_search_by_key(&EdgeLayer::Ast.as_u32(), |(l, _)| *l) {
+                for &(src, dst) in &s.edges[pos].1 {
+                    let sk = s.node_kind[src as usize];
+                    let dk = s.node_kind[dst as usize];
+                    if (sk == NodeKind::FunctionDecl.as_u8() || sk == NodeKind::MethodDecl.as_u8())
+                        && dk == NodeKind::ParamDecl.as_u8()
+                    {
+                        local_params.entry(base + src).or_default().push(base + dst);
+                    }
+                    if dk == NodeKind::ReturnStmt.as_u8()
+                        && (sk == NodeKind::FunctionDecl.as_u8() || sk == NodeKind::MethodDecl.as_u8())
+                    {
+                        local_returns.entry(base + src).or_default().push(base + dst);
+                    }
+                }
+            }
+            let mut usr_by_node: FxHashMap<u32, (&str, &str, bool)> = FxHashMap::default();
+            for um in &s.symbol_usrs {
+                usr_by_node.insert(
+                    um.node_id,
+                    (
+                        s.symbol_str(um.usr_sym),
+                        s.symbol_str(um.scoped_sym),
+                        um.is_static != 0,
+                    ),
+                );
+            }
+            let mut defs = Vec::new();
+            for local_id in 0..s.num_nodes() {
+                let k = s.node_kind[local_id];
+                if k == NodeKind::FunctionDecl.as_u8() || k == NodeKind::MethodDecl.as_u8() {
+                    let name = s.symbol_str(s.node_sym[local_id].0);
+                    if name.is_empty() {
+                        continue;
+                    }
+                    let gid = base + local_id as u32;
+                    let is_def = (s.node_flags[local_id] & NodeFlags::IS_DEFINITION) != 0;
+                    let is_static = (s.node_flags[local_id] & NodeFlags::IS_STATIC) != 0;
+                    let arity = local_params.get(&gid).map_or(0, |p| p.len());
+                    let usr_info = usr_by_node
+                        .get(&(local_id as u32))
+                        .map(|&(u, sc, us)| (u.to_string(), sc.to_string(), us));
+                    defs.push((name.to_string(), gid, is_def, is_static, arity, usr_info));
+                }
+            }
+            TuFnPart {
+                tu_idx: t,
+                defs,
+                params: local_params.into_iter().collect(),
+                returns: local_returns.into_iter().collect(),
+            }
+        })
+        .collect();
+
+    let mut sym_pool = FastInterner::with_capacity(4096);
+    let mut fn_defs: FxHashMap<u32, u32> = FxHashMap::default();
+    let mut static_fn_defs: FxHashMap<(usize, u32), u32> = FxHashMap::default();
+    let mut overload_fn_defs: FxHashMap<(u32, usize), u32> = FxHashMap::default();
+    let mut usr_fn_defs: FxHashMap<u32, u32> = FxHashMap::default();
     let mut fn_params: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
     let mut fn_returns: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
     let mut fn_id_to_name: FxHashMap<u32, String> = FxHashMap::default();
 
-    for (t, s) in shards.iter().enumerate() {
-        let base = node_bases[t];
-        let mut ast_children_local: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
-        if let Ok(pos) = s.edges.binary_search_by_key(&EdgeLayer::Ast.as_u32(), |(l, _)| *l) {
-            for &(src, dst) in &s.edges[pos].1 {
-                ast_children_local.entry(src).or_default().push(dst);
-                let sk = s.node_kind[src as usize];
-                let dk = s.node_kind[dst as usize];
-                if (sk == NodeKind::FunctionDecl.as_u8() || sk == NodeKind::MethodDecl.as_u8())
-                    && dk == NodeKind::ParamDecl.as_u8()
-                {
-                    fn_params.entry(base + src).or_default().push(base + dst);
+    for part in tu_parts {
+        for (k, v) in part.params {
+            fn_params.insert(k, v);
+        }
+        for (k, v) in part.returns {
+            fn_returns.insert(k, v);
+        }
+        let t = part.tu_idx;
+        for (name, gid, is_def, is_static, arity, usr_info) in part.defs {
+            fn_id_to_name.insert(gid, name.clone());
+            let nid_sym = sym_pool.intern(&name);
+            if let Some((usr, scoped, u_static)) = usr_info {
+                if !usr.is_empty() {
+                    let uid = sym_pool.intern(&usr);
+                    if is_def || !usr_fn_defs.contains_key(&uid) {
+                        usr_fn_defs.insert(uid, gid);
+                    }
                 }
-                if dk == NodeKind::ReturnStmt.as_u8()
-                    && (sk == NodeKind::FunctionDecl.as_u8() || sk == NodeKind::MethodDecl.as_u8())
-                {
-                    fn_returns.entry(base + src).or_default().push(base + dst);
+                if !scoped.is_empty() {
+                    let scid = sym_pool.intern(&scoped);
+                    if is_def || !usr_fn_defs.contains_key(&scid) {
+                        usr_fn_defs.insert(scid, gid);
+                    }
                 }
+                if u_static || is_static {
+                    static_fn_defs.insert((t, nid_sym), gid);
+                    continue;
+                }
+            } else if is_static {
+                static_fn_defs.insert((t, nid_sym), gid);
+                continue;
             }
-        }
 
-        let mut usr_by_node: FxHashMap<u32, (&str, &str, bool)> = FxHashMap::default();
-        for um in &s.symbol_usrs {
-            usr_by_node.insert(
-                um.node_id,
-                (
-                    s.symbol_str(um.usr_sym),
-                    s.symbol_str(um.scoped_sym),
-                    um.is_static != 0,
-                ),
-            );
-        }
-
-        for local_id in 0..s.num_nodes() {
-            let k = s.node_kind[local_id];
-            if k == NodeKind::FunctionDecl.as_u8() || k == NodeKind::MethodDecl.as_u8() {
-                let sym = s.node_sym[local_id];
-                let name = s.symbol_str(sym.0).to_string();
-                if name.is_empty() {
-                    continue;
-                }
-                let gid = base + local_id as u32;
-                fn_id_to_name.insert(gid, name.clone());
-                let is_def = (s.node_flags[local_id] & NodeFlags::IS_DEFINITION) != 0;
-                let is_static = (s.node_flags[local_id] & NodeFlags::IS_STATIC) != 0;
-                let arity = fn_params.get(&gid).map_or(0, |p| p.len());
-
-                if let Some(&(usr, scoped, u_static)) = usr_by_node.get(&(local_id as u32)) {
-                    if !usr.is_empty() && (is_def || !usr_fn_defs.contains_key(usr)) {
-                        usr_fn_defs.insert(usr.to_string(), gid);
+            if is_def || !overload_fn_defs.contains_key(&(nid_sym, arity)) {
+                overload_fn_defs.insert((nid_sym, arity), gid);
+            }
+            if is_def || !fn_defs.contains_key(&nid_sym) {
+                fn_defs.insert(nid_sym, gid);
+            }
+            if let Some(short) = name.rsplit("::").next() {
+                if short != name {
+                    let sid = sym_pool.intern(short);
+                    if is_def || !overload_fn_defs.contains_key(&(sid, arity)) {
+                        overload_fn_defs.insert((sid, arity), gid);
                     }
-                    if !scoped.is_empty() && (is_def || !usr_fn_defs.contains_key(scoped)) {
-                        usr_fn_defs.insert(scoped.to_string(), gid);
-                    }
-                    if u_static || is_static {
-                        static_fn_defs.insert((t, name.clone()), gid);
-                        continue;
-                    }
-                } else if is_static {
-                    static_fn_defs.insert((t, name.clone()), gid);
-                    continue;
-                }
-
-                if is_def || !overload_fn_defs.contains_key(&(name.clone(), arity)) {
-                    overload_fn_defs.insert((name.clone(), arity), gid);
-                }
-                if is_def || !fn_defs.contains_key(&name) {
-                    fn_defs.insert(name.clone(), gid);
-                }
-                if let Some(short) = name.rsplit("::").next() {
-                    if short != name {
-                        if is_def || !overload_fn_defs.contains_key(&(short.to_string(), arity)) {
-                            overload_fn_defs.insert((short.to_string(), arity), gid);
-                        }
-                        if is_def || !fn_defs.contains_key(short) {
-                            fn_defs.insert(short.to_string(), gid);
-                        }
+                    if is_def || !fn_defs.contains_key(&sid) {
+                        fn_defs.insert(sid, gid);
                     }
                 }
             }
@@ -162,18 +203,19 @@ pub fn link_whole_program(shards: &[TuShard], cfg: &AnalysisConfig, andersen: &A
     }
 
     let resolve_fn = |tu_idx: usize, callee_name: &str, arity: Option<usize>| -> Option<u32> {
-        if let Some(&gid) = static_fn_defs.get(&(tu_idx, callee_name.to_string())) {
+        let cid = sym_pool.get(callee_name)?;
+        if let Some(&gid) = static_fn_defs.get(&(tu_idx, cid)) {
             return Some(gid);
         }
         if let Some(ar) = arity {
-            if let Some(&gid) = overload_fn_defs.get(&(callee_name.to_string(), ar)) {
+            if let Some(&gid) = overload_fn_defs.get(&(cid, ar)) {
                 return Some(gid);
             }
         }
-        if let Some(&gid) = usr_fn_defs.get(callee_name) {
+        if let Some(&gid) = usr_fn_defs.get(&cid) {
             return Some(gid);
         }
-        fn_defs.get(callee_name).copied()
+        fn_defs.get(&cid).copied()
     };
 
     // -------------------------------------------------------------------------
@@ -264,87 +306,106 @@ pub fn link_whole_program(shards: &[TuShard], cfg: &AnalysisConfig, andersen: &A
     }
 
     // -------------------------------------------------------------------------
-    // Pass 3: Cross-TU Direct Call Linking + Indirect Call Resolution + Positional Interproc DataFlow
+    // Pass 3: Parallel Cross-TU Direct Call Linking + Indirect Call Resolution + Positional Interproc DataFlow
     // -------------------------------------------------------------------------
-    for (t, s) in shards.iter().enumerate() {
-        let base = node_bases[t];
-        let mut call_args_map: FxHashMap<u32, Vec<(u16, u32)>> = FxHashMap::default();
-        for ca in &s.call_args {
-            call_args_map
-                .entry(ca.call_node)
-                .or_default()
-                .push((ca.arg_index, base + ca.arg_node));
-        }
+    struct Pass3Part {
+        calls: Vec<(u32, u32)>,
+        indirects: Vec<(u32, u32)>,
+        dfs: Vec<(u32, u32)>,
+    }
 
-        for &cs in &s.call_sites {
-            let call_gid = base + cs.call_node;
-            let callee_name = s.symbol_str(cs.callee_sym);
-            if callee_name.is_empty() {
-                continue;
+    let p3_parts: Vec<Pass3Part> = shards
+        .par_iter()
+        .enumerate()
+        .map(|(t, s)| {
+            let base = node_bases[t];
+            let mut part = Pass3Part {
+                calls: Vec::new(),
+                indirects: Vec::new(),
+                dfs: Vec::new(),
+            };
+            let mut call_args_map: FxHashMap<u32, Vec<(u16, u32)>> = FxHashMap::default();
+            for ca in &s.call_args {
+                call_args_map
+                    .entry(ca.call_node)
+                    .or_default()
+                    .push((ca.arg_index, base + ca.arg_node));
             }
-            let arity = call_args_map.get(&cs.call_node).map(|v| v.len());
 
-            if cs.is_indirect == 0 {
-                if let Some(target_fn) = resolve_fn(t, callee_name, arity) {
-                    // Add cross-TU call edge
-                    call_edges.push((call_gid, target_fn));
-                    summary.cross_tu_direct_calls += 1;
+            for &cs in &s.call_sites {
+                let call_gid = base + cs.call_node;
+                let callee_name = s.symbol_str(cs.callee_sym);
+                if callee_name.is_empty() {
+                    continue;
+                }
+                let arity = call_args_map.get(&cs.call_node).map(|v| v.len());
 
-                    // Positional Interprocedural DataFlow: arg[k] -> ParamDecl[k]
-                    if let Some(params) = fn_params.get(&target_fn) {
-                        if let Some(actual_args) = call_args_map.get(&cs.call_node) {
-                            for &(idx, arg_gid) in actual_args {
-                                if let Some(&param_gid) = params.get(idx as usize) {
-                                    df_edges.push((arg_gid, param_gid));
-                                    summary.interproc_df_edges += 1;
+                if cs.is_indirect == 0 {
+                    if let Some(target_fn) = resolve_fn(t, callee_name, arity) {
+                        part.calls.push((call_gid, target_fn));
+                        if let Some(params) = fn_params.get(&target_fn) {
+                            if let Some(actual_args) = call_args_map.get(&cs.call_node) {
+                                for &(idx, arg_gid) in actual_args {
+                                    if let Some(&param_gid) = params.get(idx as usize) {
+                                        part.dfs.push((arg_gid, param_gid));
+                                    }
+                                }
+                            } else {
+                                for &p in params {
+                                    part.dfs.push((call_gid, p));
                                 }
                             }
-                        } else {
-                            for &p in params {
-                                df_edges.push((call_gid, p));
-                                summary.interproc_df_edges += 1;
+                        }
+                        if let Some(rets) = fn_returns.get(&target_fn) {
+                            for &r in rets {
+                                part.dfs.push((r, call_gid));
                             }
                         }
                     }
-                    if let Some(rets) = fn_returns.get(&target_fn) {
-                        for &r in rets {
-                            df_edges.push((r, call_gid));
-                            summary.interproc_df_edges += 1;
+                } else {
+                    let mut targets: FxHashSet<u32> = FxHashSet::default();
+                    if let Some(set) = ptr_key_to_fns.get(callee_name) {
+                        targets.extend(set.iter().copied());
+                    }
+                    if let Some(field_only) = callee_name.rsplit('.').next() {
+                        if let Some(set) = ptr_key_to_fns.get(field_only) {
+                            targets.extend(set.iter().copied());
                         }
                     }
-                }
-            } else {
-                // Indirect call resolution via table name, `base.field`, or `field` suffix
-                let mut targets: FxHashSet<u32> = FxHashSet::default();
-                if let Some(set) = ptr_key_to_fns.get(callee_name) {
-                    targets.extend(set.iter().copied());
-                }
-                if let Some(field_only) = callee_name.rsplit('.').next() {
-                    if let Some(set) = ptr_key_to_fns.get(field_only) {
-                        targets.extend(set.iter().copied());
+                    if let Some(field_only) = callee_name.rsplit("::").next() {
+                        if let Some(set) = ptr_key_to_fns.get(field_only) {
+                            targets.extend(set.iter().copied());
+                        }
                     }
-                }
-                if let Some(field_only) = callee_name.rsplit("::").next() {
-                    if let Some(set) = ptr_key_to_fns.get(field_only) {
-                        targets.extend(set.iter().copied());
-                    }
-                }
-                // Resolve via Andersen transitive points-to sets (including param->field->call chains!)
-                for key in [callee_name, callee_name.rsplit("::").next().unwrap_or(""), callee_name.rsplit('.').next().unwrap_or("")] {
-                    if let Some(pts_set) = andersen.pts.get(key) {
-                        for target_name in pts_set {
-                            if let Some(target_fn) = resolve_fn(t, target_name, None) {
-                                targets.insert(target_fn);
+                    for key in [
+                        callee_name,
+                        callee_name.rsplit("::").next().unwrap_or(""),
+                        callee_name.rsplit('.').next().unwrap_or(""),
+                    ] {
+                        if let Some(pts_set) = andersen.pts.get(key) {
+                            for target_name in pts_set {
+                                if let Some(target_fn) = resolve_fn(t, target_name, arity) {
+                                    targets.insert(target_fn);
+                                }
                             }
                         }
                     }
-                }
-                for target_fn in targets {
-                    indirect_edges.push((call_gid, target_fn));
-                    summary.indirect_calls_resolved += 1;
+                    for target_fn in targets {
+                        part.indirects.push((call_gid, target_fn));
+                    }
                 }
             }
-        }
+            part
+        })
+        .collect();
+
+    for p in p3_parts {
+        summary.cross_tu_direct_calls += p.calls.len();
+        summary.indirect_calls_resolved += p.indirects.len();
+        summary.interproc_df_edges += p.dfs.len();
+        call_edges.extend(p.calls);
+        indirect_edges.extend(p.indirects);
+        df_edges.extend(p.dfs);
     }
 
     // -------------------------------------------------------------------------
@@ -501,17 +562,23 @@ pub fn link_whole_program(shards: &[TuShard], cfg: &AnalysisConfig, andersen: &A
                 .push(next_state);
 
             if let Some(afn) = action_fn {
-                if let Some(fn_gid) = resolve_fn(0, &afn, None).or_else(|| {
-                    (0..shards.len()).find_map(|ti| static_fn_defs.get(&(ti, afn.clone())).copied())
-                }) {
+                let opt_gid = resolve_fn(0, &afn, None).or_else(|| {
+                    sym_pool.get(&afn).and_then(|cid| {
+                        (0..shards.len()).find_map(|ti| static_fn_defs.get(&(ti, cid)).copied())
+                    })
+                });
+                if let Some(fn_gid) = opt_gid {
                     indirect_edges.push((trans_nid, fn_gid));
                     summary.indirect_calls_resolved += 1;
                 }
             }
             if let Some(gfn) = guard_fn {
-                if let Some(fn_gid) = resolve_fn(0, &gfn, None).or_else(|| {
-                    (0..shards.len()).find_map(|ti| static_fn_defs.get(&(ti, gfn.clone())).copied())
-                }) {
+                let opt_gid = resolve_fn(0, &gfn, None).or_else(|| {
+                    sym_pool.get(&gfn).and_then(|cid| {
+                        (0..shards.len()).find_map(|ti| static_fn_defs.get(&(ti, cid)).copied())
+                    })
+                });
+                if let Some(fn_gid) = opt_gid {
                     indirect_edges.push((trans_nid, fn_gid));
                     summary.indirect_calls_resolved += 1;
                 }

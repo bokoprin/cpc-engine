@@ -9,6 +9,7 @@ use cpg_analysis::{
 };
 use cpg_builder::{
     merge_and_write_slab_with_extras, parse_compile_commands, CompileCommand, IncrementalRunner,
+    TuShard,
 };
 use cpg_clang::{intercept_build, ClangNativeExtractor, CompilerDialect};
 use cpg_fuzzy::FuzzyExtractor;
@@ -320,7 +321,7 @@ fn main() -> Result<()> {
         Some(bin) => ClangNativeExtractor::new(bin),
         None => ClangNativeExtractor::default(),
     };
-    let (shards, hits, misses, extract_dt) = if fuzzy_mode || !extractor.extractor_bin.exists() {
+    let (mut shards, hits, misses, extract_dt) = if fuzzy_mode || !extractor.extractor_bin.exists() {
         let mode_lbl = if fuzzy_mode { "Fuzzy (Embedded Tree-sitter + Preproc)" } else { "Auto-Fallback Fuzzy (Clang not found)" };
         println!("[Frontend] {}", mode_lbl);
         let fuzzy = FuzzyExtractor::new(&project_dir, &commands);
@@ -348,7 +349,7 @@ fn main() -> Result<()> {
         run_path_sensitive_checks_with_db(&shards, &andersen, &summaries, &lib_db, &tu_file_names);
     let deep_dt = t_deep.elapsed();
 
-    // 3. Direct-to-MmapMut Slab Write (drops shards immediately to minimize peak RSS)
+    // 3. Direct-to-MmapMut Slab Write (drops heavy shard & extra columns immediately to minimize peak RSS)
     let slab_path = out_dir.join("graph.cpgslab");
     let merge_stats = merge_and_write_slab_with_extras(
         &shards,
@@ -356,6 +357,10 @@ fn main() -> Result<()> {
         &linked.extra_edges,
         &slab_path,
     )?;
+    let link_summary = linked.summary;
+    drop(linked.extra_nodes);
+    drop(linked.extra_edges);
+    shards.iter_mut().for_each(TuShard::release_merged_columns);
 
     println!(
         "[Build] TUs: {} (cache hits: {}, misses: {}) | extract/load: {:.1} ms | deep-analysis: {:.1} ms | merge+mmap: {:.1} ms",
@@ -396,15 +401,15 @@ fn main() -> Result<()> {
     );
     println!(
         "[Links] fn_ptr_entries: {} | indirect_calls: {} | stm: {} (states={}, ev={}, trans={}, dead={}) | msg_channels: {} (edges={})",
-        linked.summary.fn_ptr_table_entries,
-        linked.summary.indirect_calls_resolved,
-        linked.summary.stm_tables_detected,
-        linked.summary.stm_states,
-        linked.summary.stm_events,
-        linked.summary.stm_transitions,
-        linked.summary.stm_dead_states.len(),
-        linked.summary.msg_channels,
-        linked.summary.msg_flow_edges,
+        link_summary.fn_ptr_table_entries,
+        link_summary.indirect_calls_resolved,
+        link_summary.stm_tables_detected,
+        link_summary.stm_states,
+        link_summary.stm_events,
+        link_summary.stm_transitions,
+        link_summary.stm_dead_states.len(),
+        link_summary.msg_channels,
+        link_summary.msg_flow_edges,
     );
     println!(
         "[Deep] Andersen: constraints={}, heap_sites={}, alias_vars={}, scc_collapsed={}, iters={} | SVFG: edges={} (mem_ssa={}, lib={}) | IFDS: paths={}, summaries={}, traces={}",
@@ -449,7 +454,7 @@ fn main() -> Result<()> {
         );
     }
     let misra_rep = run_misra_cert_rules(&graph, &tu_file_names);
-    let audit = run_audit_with_ifds(&graph, &analysis_cfg, &linked.summary, Some(&ifds_taint), &tu_file_names);
+    let audit = run_audit_with_ifds(&graph, &analysis_cfg, &link_summary, Some(&ifds_taint), &tu_file_names);
     println!(
         "[MISRA/CERT] recursion_cycles(17.2)={}, heap_alloc(21.3)={}, unsafe_str(STR31-C)={} | Audit sinks={}, taint_paths={}",
         misra_rep.recursive_cycles,

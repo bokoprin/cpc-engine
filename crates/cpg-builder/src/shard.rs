@@ -262,6 +262,25 @@ impl TuShard {
         }
         std::str::from_utf8(self.symbol_bytes(local_id)).unwrap_or("")
     }
+
+    /// Drops heavy AST/CFG/DF/PointsTo columns immediately after `.cpgslab` merge,
+    /// retaining only lightweight metadata needed by post-merge concurrency checks.
+    pub fn release_merged_columns(&mut self) {
+        self.node_kind = Vec::new();
+        self.node_flags = Vec::new();
+        self.node_sym = Vec::new();
+        self.node_type = Vec::new();
+        self.edges = Vec::new();
+        self.init_bindings = Vec::new();
+        self.switch_cases = Vec::new();
+        self.ptr_constraints = Vec::new();
+        self.guard_metas = Vec::new();
+        self.type_layouts = Vec::new();
+        self.field_layouts = Vec::new();
+        self.call_args = Vec::new();
+        self.path_conds = Vec::new();
+        self.symbol_usrs = Vec::new();
+    }
 }
 
 /// Lock-free, thread-local builder for a single Translation Unit (TU).

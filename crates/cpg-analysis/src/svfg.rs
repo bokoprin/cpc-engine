@@ -2,6 +2,7 @@
 //! Combines direct def-use / positional call-arg flows with indirect alias-mediated
 //! memory store->load flows (using `AndersenResult` and `LibraryModelDb`).
 
+use crate::interner::FastInterner;
 use crate::lib_models::LibraryModelDb;
 use crate::points_to::AndersenResult;
 use cpg_builder::TuShard;
@@ -153,9 +154,10 @@ impl Svfg {
             })
             .collect();
 
-        // 2. Interprocedural positional call-arg & return linking
-        let mut fn_defs: FxHashMap<String, u32> = FxHashMap::default();
-        let mut static_fn_defs: FxHashMap<(usize, String), u32> = FxHashMap::default();
+        // 2. Interprocedural positional call-arg & return linking with dense u32 symbol IDs
+        let mut sym_pool = FastInterner::with_capacity(4096);
+        let mut fn_defs: FxHashMap<u32, u32> = FxHashMap::default();
+        let mut static_fn_defs: FxHashMap<(usize, u32), u32> = FxHashMap::default();
         let mut fn_params: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
         let mut fn_returns: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
 
@@ -180,16 +182,17 @@ impl Svfg {
             for nid in 0..s.num_nodes() {
                 let k = s.node_kind[nid];
                 if k == NodeKind::FunctionDecl.as_u8() || k == NodeKind::MethodDecl.as_u8() {
-                    let name = s.symbol_str(s.node_sym[nid].0).to_string();
+                    let name = s.symbol_str(s.node_sym[nid].0);
                     if name.is_empty() {
                         continue;
                     }
+                    let name_id = sym_pool.intern(name);
                     let gid = base + nid as u32;
                     let is_static = (s.node_flags[nid] & cpg_core::NodeFlags::IS_STATIC) != 0;
                     if is_static {
-                        static_fn_defs.insert((t, name), gid);
+                        static_fn_defs.insert((t, name_id), gid);
                     } else {
-                        fn_defs.entry(name).or_insert(gid);
+                        fn_defs.entry(name_id).or_insert(gid);
                     }
                 }
             }
@@ -200,32 +203,36 @@ impl Svfg {
             ..Default::default()
         };
 
-        let mut chi_by_mem: FxHashMap<String, Vec<u32>> = FxHashMap::default();
-        let mut mu_by_mem: FxHashMap<String, Vec<u32>> = FxHashMap::default();
-        let mut gwrites_by_var: FxHashMap<String, Vec<u32>> = FxHashMap::default();
-        let mut greads_by_var: FxHashMap<String, Vec<u32>> = FxHashMap::default();
+        let mut chi_by_mem: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
+        let mut mu_by_mem: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
+        let mut gwrites_by_var: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
+        let mut greads_by_var: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
 
         for part in parts {
             for (u, v, k) in part.edges {
                 svfg.add_edge(u, v, k);
             }
             for (mem, nid) in part.chi_defs {
-                chi_by_mem.entry(mem).or_default().push(nid);
+                let id = sym_pool.intern(&mem);
+                chi_by_mem.entry(id).or_default().push(nid);
             }
             for (mem, nid) in part.mu_uses {
-                mu_by_mem.entry(mem).or_default().push(nid);
+                let id = sym_pool.intern(&mem);
+                mu_by_mem.entry(id).or_default().push(nid);
             }
             for (v, nid) in part.global_writes {
-                gwrites_by_var.entry(v).or_default().push(nid);
+                let id = sym_pool.intern(&v);
+                gwrites_by_var.entry(id).or_default().push(nid);
             }
             for (v, nid) in part.global_reads {
-                greads_by_var.entry(v).or_default().push(nid);
+                let id = sym_pool.intern(&v);
+                greads_by_var.entry(id).or_default().push(nid);
             }
         }
 
         // Connect Memory SSA chi -> mu edges per abstract memory object (capped fanout to avoid blowup)
-        for (mem, defs) in &chi_by_mem {
-            if let Some(uses) = mu_by_mem.get(mem) {
+        for (mem_id, defs) in &chi_by_mem {
+            if let Some(uses) = mu_by_mem.get(mem_id) {
                 for &d in defs.iter().take(64) {
                     for &u in uses.iter().take(64) {
                         if d != u {
@@ -235,8 +242,8 @@ impl Svfg {
                 }
             }
         }
-        for (var, ws) in &gwrites_by_var {
-            if let Some(rs) = greads_by_var.get(var) {
+        for (var_id, ws) in &gwrites_by_var {
+            if let Some(rs) = greads_by_var.get(var_id) {
                 for &w in ws.iter().take(64) {
                     for &r in rs.iter().take(64) {
                         if w != r {
@@ -256,10 +263,13 @@ impl Svfg {
             }
             for &cs in &s.call_sites {
                 let cname = s.symbol_str(cs.callee_sym);
+                let Some(cid) = sym_pool.get(cname) else {
+                    continue;
+                };
                 let target = static_fn_defs
-                    .get(&(t, cname.to_string()))
+                    .get(&(t, cid))
                     .copied()
-                    .or_else(|| fn_defs.get(cname).copied());
+                    .or_else(|| fn_defs.get(&cid).copied());
                 let Some(tfn) = target else { continue };
                 let call_gid = base + cs.call_node;
                 if let Some(params) = fn_params.get(&tfn) {

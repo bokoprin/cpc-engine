@@ -32,27 +32,51 @@ pub fn run_concurrency_analysis(
     // Flow-sensitive lockset at each global_access node: (tu_idx, access_node) -> held locks
     let mut access_held_locks: FxHashMap<(usize, u32), FxHashSet<String>> = FxHashMap::default();
 
+    let mut node_bases = Vec::with_capacity(shards.len());
+    let mut base_acc = 0u32;
+    for s in shards {
+        node_bases.push(base_acc);
+        base_acc += s.node_span.len() as u32;
+    }
+    let g_kinds = graph.node_kinds();
+    let g_syms = graph.node_syms();
+    let g_ast = graph.edge_layer(EdgeLayer::Ast);
+    let g_cfg = graph.edge_layer(EdgeLayer::Cfg);
+
     for (tu_idx, s) in shards.iter().enumerate() {
         let file_uri = tu_files
             .get(tu_idx)
             .cloned()
             .unwrap_or_else(|| s.tu_name.clone());
-        let n_nodes = s.num_nodes();
+        let n_nodes = s.node_span.len();
+        let base = node_bases[tu_idx];
         let mut ast_parent = vec![u32::MAX; n_nodes];
-        if let Ok(pos) = s.edges.binary_search_by_key(&EdgeLayer::Ast.as_u32(), |(l, _)| *l) {
-            for &(u, v) in &s.edges[pos].1 {
-                if (v as usize) < n_nodes {
-                    ast_parent[v as usize] = u;
+        if let Some(ast) = g_ast {
+            for local_u in 0..n_nodes {
+                for &v in ast.neighbors(NodeId(base + local_u as u32)) {
+                    let lv = v.0.wrapping_sub(base) as usize;
+                    if lv < n_nodes {
+                        ast_parent[lv] = local_u as u32;
+                    }
                 }
             }
         }
         let mut cfg_adj: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
         let mut is_cfg_node: FxHashSet<u32> = FxHashSet::default();
-        if let Ok(pos) = s.edges.binary_search_by_key(&EdgeLayer::Cfg.as_u32(), |(l, _)| *l) {
-            for &(u, v) in &s.edges[pos].1 {
-                cfg_adj.entry(u).or_default().push(v);
-                is_cfg_node.insert(u);
-                is_cfg_node.insert(v);
+        if let Some(cfg) = g_cfg {
+            for local_u in 0..n_nodes {
+                let mut succs = Vec::new();
+                for &v in cfg.neighbors(NodeId(base + local_u as u32)) {
+                    let lv = v.0.wrapping_sub(base);
+                    if (lv as usize) < n_nodes {
+                        succs.push(lv);
+                        is_cfg_node.insert(local_u as u32);
+                        is_cfg_node.insert(lv);
+                    }
+                }
+                if !succs.is_empty() {
+                    cfg_adj.insert(local_u as u32, succs);
+                }
             }
         }
         let lift_to_cfg = |mut nid: u32| -> u32 {
@@ -70,20 +94,23 @@ pub fn run_concurrency_analysis(
 
         let mut local_fn_names: FxHashMap<u32, String> = FxHashMap::default();
         for nid in 0..n_nodes {
-            let k = s.node_kind[nid];
-            if k == NodeKind::FunctionDecl.as_u8() || k == NodeKind::MethodDecl.as_u8() {
-                let name = s.symbol_str(s.node_sym[nid].0).to_string();
-                if !name.is_empty() {
-                    let lower = name.to_ascii_lowercase();
-                    if lower == "main"
-                        || lower.contains("_isr")
-                        || lower.contains("isr_")
-                        || lower.contains("_task")
-                        || lower.contains("worker_thread")
-                    {
-                        concurrent_roots.insert(name.clone());
+            let gnid = (base as usize) + nid;
+            if gnid < g_kinds.len() {
+                let k = g_kinds[gnid];
+                if k == NodeKind::FunctionDecl.as_u8() || k == NodeKind::MethodDecl.as_u8() {
+                    let name = graph.symbol_str(g_syms[gnid]).to_string();
+                    if !name.is_empty() {
+                        let lower = name.to_ascii_lowercase();
+                        if lower == "main"
+                            || lower.contains("_isr")
+                            || lower.contains("isr_")
+                            || lower.contains("_task")
+                            || lower.contains("worker_thread")
+                        {
+                            concurrent_roots.insert(name.clone());
+                        }
+                        local_fn_names.insert(nid as u32, name);
                     }
-                    local_fn_names.insert(nid as u32, name);
                 }
             }
         }
@@ -443,11 +470,16 @@ pub fn run_concurrency_analysis(
             .get(tu_idx)
             .cloned()
             .unwrap_or_else(|| s.tu_name.clone());
+        let base = node_bases[tu_idx];
+        let n_nodes = s.node_span.len();
         let mut local_fn_names: FxHashMap<u32, String> = FxHashMap::default();
-        for nid in 0..s.num_nodes() {
-            let k = s.node_kind[nid];
-            if k == NodeKind::FunctionDecl.as_u8() || k == NodeKind::MethodDecl.as_u8() {
-                local_fn_names.insert(nid as u32, s.symbol_str(s.node_sym[nid].0).to_string());
+        for nid in 0..n_nodes {
+            let gnid = (base as usize) + nid;
+            if gnid < g_kinds.len() {
+                let k = g_kinds[gnid];
+                if k == NodeKind::FunctionDecl.as_u8() || k == NodeKind::MethodDecl.as_u8() {
+                    local_fn_names.insert(nid as u32, graph.symbol_str(g_syms[gnid]).to_string());
+                }
             }
         }
         for &g in &s.global_accesses {

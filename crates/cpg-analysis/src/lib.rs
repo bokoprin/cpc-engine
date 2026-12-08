@@ -4,6 +4,7 @@ pub mod baseline;
 pub mod concurrency;
 pub mod config;
 pub mod ifds;
+pub mod interner;
 pub mod lib_models;
 pub mod linker;
 pub mod misra;
