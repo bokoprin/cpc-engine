@@ -2,9 +2,11 @@
 //! Embeds Tree-sitter C/C++ + Project-Wide Header/Enum/Macro Preprocessor (`ProjectKnowledge`)
 //! directly in-process in Rust — zero external compiler, zero subprocess spawns, 100% parallel.
 
+pub mod builtins;
 pub mod preproc;
 pub mod type_resolver;
-pub use preproc::ProjectKnowledge;
+pub use preproc::{preprocess_source_for_tu, PreprocessedTu, ProjectKnowledge};
+pub use type_resolver::{CType, TargetAbi};
 use type_resolver::{
     canonical_callee_name, classify_raii_kind, clean_type_name, estimate_type_size,
     is_unsigned_type, resolve_expr_type,
@@ -34,6 +36,7 @@ impl FuzzyExtractor {
     pub fn new(root: &Path, commands: &[CompileCommand]) -> Self {
         let files: Vec<_> = commands.iter().map(|c| c.file.clone()).collect();
         let mut pk = ProjectKnowledge::scan_project(root, &files);
+        builtins::seed_builtins(&mut pk);
         // Quick pass to collect function definition names across all TUs for accurate fn-ptr detection
         let fn_sets: Vec<FxHashSet<String>> = files
             .par_iter()
@@ -62,7 +65,7 @@ impl FuzzyExtractor {
             .enumerate()
             .map(|(idx, cmd)| -> Result<(TuShard, bool)> {
                 let mut fcmd = cmd.clone();
-                fcmd.arguments.push("__cpg_fuzzy_v1__".to_string());
+                fcmd.arguments.push("__cpg_fuzzy_v2__".to_string());
                 let digest = TuCache::hash_tu(&fcmd)?;
                 if let Some(cached) = cache.load(&digest)? {
                     return Ok((cached, true));
@@ -90,13 +93,42 @@ impl FuzzyExtractor {
 
 impl TuExtractor for FuzzyExtractor {
     fn extract(&self, cmd: &CompileCommand, tu_index: usize) -> Result<TuShard> {
-        let src_bytes = fs::read(&cmd.file)
+        let raw_bytes = fs::read(&cmd.file)
             .with_context(|| format!("failed to read {}", cmd.file.display()))?;
         let is_cpp = cmd
             .file
             .extension()
             .and_then(|e| e.to_str())
-            .is_some_and(|e| matches!(e, "cc" | "cpp" | "cxx" | "hpp"));
+            .is_some_and(|e| matches!(e, "cc" | "cpp" | "cxx" | "C" | "hpp" | "hh" | "hxx"));
+
+        let mut extra_defines: Vec<(String, String)> = Vec::new();
+        let mut iter_args = cmd.arguments.iter();
+        while let Some(arg) = iter_args.next() {
+            let def_str = if arg == "-D" {
+                iter_args.next().map(|s| s.as_str())
+            } else {
+                arg.strip_prefix("-D")
+            };
+            if let Some(d) = def_str {
+                if !d.is_empty() {
+                    if let Some((k, v)) = d.split_once('=') {
+                        extra_defines.push((k.to_string(), v.to_string()));
+                    } else {
+                        extra_defines.push((d.to_string(), "1".to_string()));
+                    }
+                }
+            }
+        }
+
+        let raw_text = String::from_utf8_lossy(&raw_bytes);
+        let pp = preprocess_source_for_tu(
+            &raw_text,
+            &self.knowledge,
+            &extra_defines,
+            is_cpp,
+            TargetAbi::default(),
+        );
+        let src_bytes = pp.source.into_bytes();
 
         let mut parser = Parser::new();
         if is_cpp {
