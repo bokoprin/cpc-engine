@@ -3,7 +3,12 @@
 //! directly in-process in Rust — zero external compiler, zero subprocess spawns, 100% parallel.
 
 pub mod preproc;
+pub mod type_resolver;
 pub use preproc::ProjectKnowledge;
+use type_resolver::{
+    canonical_callee_name, classify_raii_kind, clean_type_name, estimate_type_size,
+    is_unsigned_type, resolve_expr_type,
+};
 
 use anyhow::{Context, Result};
 use cpg_builder::{
@@ -540,7 +545,7 @@ impl<'a> FuzzyLowerCtx<'a> {
                 if let Some(arr_decl) = find_child_kind_or_self(ch, "array_declarator") {
                     if let Some(sz_node) = arr_decl.child_by_field_name("size") {
                         if let Some(cnt) = self.knowledge.eval_const(self.text(sz_node)) {
-                            let elem_sz = estimate_type_size(&clean_ty);
+                            let elem_sz = estimate_type_size(&clean_ty, self.knowledge);
                             self.b.add_guard_meta(GuardMeta {
                                 const_val: cnt * elem_sz,
                                 node_id: vnid.0,
@@ -1128,7 +1133,7 @@ impl<'a> FuzzyLowerCtx<'a> {
                     || raw_callee.contains('.')
                     || raw_callee.contains('[')
                     || raw_callee.starts_with("(*");
-                let callee_clean = clean_callee_name(raw_callee, &self.var_types);
+                let callee_clean = canonical_callee_name(raw_callee, &self.var_types, self.knowledge);
                 let csym = self.b.intern(&callee_clean);
                 let flags = if is_indirect {
                     NodeFlags::IS_INDIRECT
@@ -1305,7 +1310,7 @@ impl<'a> FuzzyLowerCtx<'a> {
                 if self.knowledge.known_funcs.contains(rhs_txt)
                     || self.func_nodes.contains_key(rhs_txt)
                 {
-                    let canon_lhs = clean_callee_name(lhs_txt, &self.var_types);
+                    let canon_lhs = canonical_callee_name(lhs_txt, &self.var_types, self.knowledge);
                     let lsym = self.b.intern(&canon_lhs).0;
                     let rsym = self.b.intern(rhs_txt).0;
                     self.b.add_global_access(GlobalAccessMeta {
@@ -1561,46 +1566,6 @@ fn extract_declarator_name(n: Node<'_>, src: &[u8]) -> String {
     String::new()
 }
 
-fn clean_type_name(ty: &str) -> String {
-    ty.replace("const ", "")
-        .replace("static ", "")
-        .replace("struct ", "")
-        .replace("union ", "")
-        .replace('*', "")
-        .trim()
-        .to_string()
-}
-
-fn clean_callee_name(raw: &str, var_types: &FxHashMap<String, String>) -> String {
-    let s = raw
-        .trim()
-        .trim_start_matches("(*")
-        .trim_end_matches(')')
-        .trim();
-    if let Some((base, field)) = s.rsplit_once("->").or_else(|| s.rsplit_once('.')) {
-        let base_clean = base.trim().trim_matches('(').trim_matches(')');
-        let field_clean = field.trim();
-        if let Some(ty) = var_types.get(base_clean) {
-            return format!("{}::{}", ty, field_clean);
-        }
-        return format!("{}.{}", base_clean, field_clean);
-    }
-    if let Some((base, _)) = s.split_once('[') {
-        return base.trim().to_string();
-    }
-    s.to_string()
-}
-
-fn estimate_type_size(ty: &str) -> i64 {
-    match ty {
-        "char" | "uint8_t" | "int8_t" | "unsigned char" | "signed char" => 1,
-        "short" | "uint16_t" | "int16_t" => 2,
-        "int" | "uint32_t" | "int32_t" | "float" | "unsigned int" => 4,
-        "long" | "uint64_t" | "int64_t" | "double" | "size_t" => 8,
-        _ => 1,
-    }
-}
-
 fn is_noreturn_call_stmt(n: Node<'_>, src: &[u8]) -> bool {
     if n.kind() == "call_expression" {
         if let Some(fn_n) = n.child_by_field_name("function") {
@@ -1624,20 +1589,6 @@ fn is_noreturn_call_stmt(n: Node<'_>, src: &[u8]) -> bool {
         }
     }
     false
-}
-
-fn classify_raii_kind(ty: &str) -> u8 {
-    if ty.contains("lock_guard")
-        || ty.contains("unique_lock")
-        || ty.contains("scoped_lock")
-        || ty.contains("shared_lock")
-    {
-        2
-    } else if ty.contains("unique_ptr") || ty.contains("shared_ptr") || ty.contains("auto_ptr") {
-        1
-    } else {
-        0
-    }
 }
 
 fn quick_scan_fn_names(src: &str) -> FxHashSet<String> {
