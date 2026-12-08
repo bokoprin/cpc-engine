@@ -753,8 +753,8 @@ impl<'a> FuzzyLowerCtx<'a> {
                     .map(|t| self.visit_stmt(t, nid, &[nid], Some(nid)))
                     .unwrap_or_else(|| vec![nid]);
                 if let Some(cond) = cond_opt {
-                    let t_target = then_exits.first().map(|n| n.0).unwrap_or(nid.0);
-                    self.emit_fuzzy_path_conds(cond, nid.0, t_target, true);
+                    // Use branch node `nid` as wildcard target so `cond_by_branch` matches all outgoing CFG edges of `IfStmt` into Then/Else
+                    self.emit_fuzzy_path_conds(cond, nid.0, nid.0, true);
                 }
                 let then_exited = then_exits.is_empty();
 
@@ -767,8 +767,9 @@ impl<'a> FuzzyLowerCtx<'a> {
                     .map(|e| self.visit_stmt(e, nid, &[nid], Some(nid)))
                     .unwrap_or_else(|| vec![nid]);
                 if let Some(cond) = cond_opt {
-                    let f_target = else_exits.first().map(|n| n.0).unwrap_or(nid.0);
-                    self.emit_fuzzy_path_conds(cond, nid.0, f_target, false);
+                    if else_node.is_some() {
+                        self.emit_fuzzy_path_conds(cond, nid.0, nid.0, false);
+                    }
                 }
                 let else_exited = else_node.is_some() && else_exits.is_empty();
 

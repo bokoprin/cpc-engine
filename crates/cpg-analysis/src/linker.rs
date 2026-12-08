@@ -198,7 +198,7 @@ pub fn link_whole_program(shards: &[TuShard], cfg: &AnalysisConfig, andersen: &A
             }
 
             if b.is_func_ptr == 1 && !val_name.is_empty() {
-                if let Some(&target_fn) = fn_defs.get(&val_name) {
+                if let Some(target_fn) = resolve_fn(t, &val_name, None) {
                     summary.fn_ptr_table_entries += 1;
                     let tbl_node = base + b.node_id;
                     points_to_edges.push((tbl_node, target_fn));
@@ -224,7 +224,7 @@ pub fn link_whole_program(shards: &[TuShard], cfg: &AnalysisConfig, andersen: &A
             if g.rhs_fn_sym != u32::MAX {
                 let lhs = s.symbol_str(g.var_sym).to_string();
                 let rhs_fn = s.symbol_str(g.rhs_fn_sym);
-                if let Some(&target_fn) = fn_defs.get(rhs_fn) {
+                if let Some(target_fn) = resolve_fn(t, rhs_fn, None) {
                     points_to_edges.push((base + g.access_node, target_fn));
                     if !lhs.is_empty() {
                         ptr_key_to_fns.entry(lhs.clone()).or_default().insert(target_fn);
@@ -250,7 +250,7 @@ pub fn link_whole_program(shards: &[TuShard], cfg: &AnalysisConfig, andersen: &A
                 if cname == rule.func_name {
                     let cb_sym = get_arg_sym(s, &cs, rule.cb_arg);
                     let key_sym = get_arg_key(s, &cs, rule.key_arg);
-                    if let Some(&target_fn) = fn_defs.get(cb_sym) {
+                    if let Some(target_fn) = resolve_fn(t, cb_sym, None) {
                         let call_gid = base + cs.call_node;
                         points_to_edges.push((call_gid, target_fn));
                         if !key_sym.is_empty() {
@@ -333,7 +333,7 @@ pub fn link_whole_program(shards: &[TuShard], cfg: &AnalysisConfig, andersen: &A
                 for key in [callee_name, callee_name.rsplit("::").next().unwrap_or(""), callee_name.rsplit('.').next().unwrap_or("")] {
                     if let Some(pts_set) = andersen.pts.get(key) {
                         for target_name in pts_set {
-                            if let Some(&target_fn) = fn_defs.get(target_name) {
+                            if let Some(target_fn) = resolve_fn(t, target_name, None) {
                                 targets.insert(target_fn);
                             }
                         }
@@ -501,13 +501,17 @@ pub fn link_whole_program(shards: &[TuShard], cfg: &AnalysisConfig, andersen: &A
                 .push(next_state);
 
             if let Some(afn) = action_fn {
-                if let Some(&fn_gid) = fn_defs.get(&afn) {
+                if let Some(fn_gid) = resolve_fn(0, &afn, None).or_else(|| {
+                    (0..shards.len()).find_map(|ti| static_fn_defs.get(&(ti, afn.clone())).copied())
+                }) {
                     indirect_edges.push((trans_nid, fn_gid));
                     summary.indirect_calls_resolved += 1;
                 }
             }
             if let Some(gfn) = guard_fn {
-                if let Some(&fn_gid) = fn_defs.get(&gfn) {
+                if let Some(fn_gid) = resolve_fn(0, &gfn, None).or_else(|| {
+                    (0..shards.len()).find_map(|ti| static_fn_defs.get(&(ti, gfn.clone())).copied())
+                }) {
                     indirect_edges.push((trans_nid, fn_gid));
                     summary.indirect_calls_resolved += 1;
                 }
