@@ -11,11 +11,15 @@
 #include <clang/AST/ASTContext.h>
 #include <clang/AST/Expr.h>
 #include <clang/AST/ExprCXX.h>
+#include <clang/AST/RecordLayout.h>
 #include <clang/AST/Stmt.h>
+#include <clang/AST/StmtCXX.h>
 #include <clang/Basic/SourceManager.h>
 #include <clang/Frontend/CompilerInstance.h>
 #include <clang/Frontend/FrontendAction.h>
+#include <clang/Index/USRGeneration.h>
 #include <clang/Tooling/Tooling.h>
+#include <llvm/ADT/SmallString.h>
 
 #include <cstdint>
 #include <cstdio>
@@ -34,7 +38,7 @@ using namespace clang;
 
 namespace {
 
-static constexpr char SHARD_MAGIC[8] = {'T','U','S','H','A','R','D','3'};
+static constexpr char SHARD_MAGIC[8] = {'T','U','S','H','A','R','D','4'};
 static constexpr uint32_t SYM_NONE = 0xFFFFFFFFu;
 static constexpr int64_t NO_INT_VAL = std::numeric_limits<int64_t>::min();
 
@@ -179,6 +183,67 @@ struct LockEventMeta {
 };
 static_assert(sizeof(LockEventMeta) == 24, "LockEventMeta must be 24 bytes");
 
+struct TypeLayoutMeta {
+    uint64_t size_bytes;
+    uint32_t type_sym;
+    uint32_t base_sym;
+    uint32_t align_bytes;
+    uint8_t flags;
+    uint8_t _pad[3];
+};
+static_assert(sizeof(TypeLayoutMeta) == 24, "TypeLayoutMeta must be 24 bytes");
+
+struct FieldLayoutMeta {
+    uint64_t offset_bytes;
+    uint32_t size_bytes;
+    uint32_t owner_type_sym;
+    uint32_t field_sym;
+    uint32_t field_type_sym;
+};
+static_assert(sizeof(FieldLayoutMeta) == 24, "FieldLayoutMeta must be 24 bytes");
+
+struct RaiiDtorMeta {
+    uint32_t node_id;
+    uint32_t enclosing_fn;
+    uint32_t var_sym;
+    uint32_t type_sym;
+    uint8_t dtor_kind;
+    uint8_t _pad[7];
+};
+static_assert(sizeof(RaiiDtorMeta) == 24, "RaiiDtorMeta must be 24 bytes");
+
+struct CallArgMeta {
+    int64_t arg_int;
+    uint32_t call_node;
+    uint32_t arg_node;
+    uint32_t arg_sym;
+    uint16_t arg_index;
+    uint8_t _pad[2];
+};
+static_assert(sizeof(CallArgMeta) == 24, "CallArgMeta must be 24 bytes");
+
+struct PathCondMeta {
+    int64_t const_val;
+    uint32_t branch_node;
+    uint32_t target_node;
+    uint32_t enclosing_fn;
+    uint32_t lhs_sym;
+    uint32_t rhs_sym;
+    uint8_t op;
+    uint8_t is_true_branch;
+    uint8_t _pad[2];
+};
+static_assert(sizeof(PathCondMeta) == 32, "PathCondMeta must be 32 bytes");
+
+struct SymbolUsrMeta {
+    uint32_t node_id;
+    uint32_t usr_sym;
+    uint32_t scoped_sym;
+    uint8_t is_static;
+    uint8_t _pad[3];
+};
+static_assert(sizeof(SymbolUsrMeta) == 16, "SymbolUsrMeta must be 16 bytes");
+
 struct ShardData {
     std::string tu_name;
     uint32_t tu_file_id = 0;
@@ -206,6 +271,12 @@ struct ShardData {
     std::vector<PtrConstraint> ptr_constraints;
     std::vector<GuardMeta> guard_metas;
     std::vector<LockEventMeta> lock_events;
+    std::vector<TypeLayoutMeta> type_layouts;
+    std::vector<FieldLayoutMeta> field_layouts;
+    std::vector<RaiiDtorMeta> raii_dtors;
+    std::vector<CallArgMeta> call_args;
+    std::vector<PathCondMeta> path_conds;
+    std::vector<SymbolUsrMeta> symbol_usrs;
 
     static std::string sanitize_utf8(const std::string& raw) {
         bool clean = true;
@@ -370,8 +441,17 @@ class CpgExtractorVisitor {
     std::unordered_map<const Decl*, uint32_t> decl_nodes;
     std::unordered_map<std::string, uint32_t> func_nodes;
     uint32_t current_fn = SYM_NONE;
+    std::string current_fn_name;
     uint32_t current_switch_cond = SYM_NONE;
     uint32_t lock_seq = 0;
+
+    struct RaiiVarEntry {
+        uint32_t var_sym;
+        uint32_t type_sym;
+        uint8_t dtor_kind;
+    };
+    std::vector<std::vector<RaiiVarEntry>> raii_scopes;
+    std::vector<uint32_t> active_catch_targets;
 
     // Active CFG-dominating guarded variable sets (Null-guarded and Bounds-guarded)
     std::unordered_set<std::string> active_null_guards;
@@ -391,6 +471,112 @@ class CpgExtractorVisitor {
     bool is_system_loc(SourceLocation loc) {
         if (loc.isInvalid()) return true;
         return SM.isInSystemHeader(SM.getExpansionLoc(loc));
+    }
+
+    void emit_usr(uint32_t nid, const Decl* D, const std::string& scoped_name, bool is_static) {
+        llvm::SmallString<128> usr_buf;
+        std::string usr_str;
+        if (D && !clang::index::generateUSRForDecl(D, usr_buf)) {
+            usr_str = std::string(usr_buf.str());
+        } else {
+            usr_str = scoped_name;
+        }
+        SymbolUsrMeta um{};
+        um.node_id = nid;
+        um.usr_sym = S.intern(usr_str);
+        um.scoped_sym = S.intern(scoped_name);
+        um.is_static = is_static ? 1 : 0;
+        S.symbol_usrs.push_back(um);
+    }
+
+    static uint8_t classify_raii_kind(const std::string& tname) {
+        if (tname.find("lock_guard") != std::string::npos ||
+            tname.find("unique_lock") != std::string::npos ||
+            tname.find("scoped_lock") != std::string::npos ||
+            tname.find("shared_lock") != std::string::npos) {
+            return 2; // lock_guard_unlock
+        }
+        if (tname.find("unique_ptr") != std::string::npos ||
+            tname.find("shared_ptr") != std::string::npos ||
+            tname.find("auto_ptr") != std::string::npos) {
+            return 1; // smart_ptr_free
+        }
+        return 0; // generic_dtor
+    }
+
+    void emit_raii_dtors_for_scope(const std::vector<RaiiVarEntry>& entries, uint32_t site_nid) {
+        for (auto it = entries.rbegin(); it != entries.rend(); ++it) {
+            RaiiDtorMeta rm{};
+            rm.node_id = site_nid;
+            rm.enclosing_fn = current_fn;
+            rm.var_sym = it->var_sym;
+            rm.type_sym = it->type_sym;
+            rm.dtor_kind = it->dtor_kind;
+            S.raii_dtors.push_back(rm);
+        }
+    }
+
+    void emit_path_conds(const Expr* cond, uint32_t branch_nid, uint32_t target_nid, bool is_true) {
+        if (!cond) return;
+        cond = cond->IgnoreParenImpCasts();
+        if (const auto* bo = dyn_cast<BinaryOperator>(cond)) {
+            auto opc = bo->getOpcode();
+            if (opc == BO_LAnd && is_true) {
+                emit_path_conds(bo->getLHS(), branch_nid, target_nid, true);
+                emit_path_conds(bo->getRHS(), branch_nid, target_nid, true);
+                return;
+            }
+            if (opc == BO_LOr && !is_true) {
+                emit_path_conds(bo->getLHS(), branch_nid, target_nid, false);
+                emit_path_conds(bo->getRHS(), branch_nid, target_nid, false);
+                return;
+            }
+            std::string l = extract_expr_symbol(bo->getLHS());
+            std::string r = extract_expr_symbol(bo->getRHS());
+            int64_t rv = eval_const_int(bo->getRHS(), Ctx);
+            if (!l.empty()) {
+                uint8_t op_code = 255;
+                switch (opc) {
+                    case BO_LT: op_code = is_true ? 0 : 3; break;
+                    case BO_LE: op_code = is_true ? 1 : 2; break;
+                    case BO_GT: op_code = is_true ? 2 : 1; break;
+                    case BO_GE: op_code = is_true ? 3 : 0; break;
+                    case BO_EQ: op_code = is_true ? 4 : 5; break;
+                    case BO_NE: op_code = is_true ? 5 : 4; break;
+                    default: break;
+                }
+                if (op_code != 255) {
+                    PathCondMeta pm{};
+                    pm.const_val = rv;
+                    pm.branch_node = branch_nid;
+                    pm.target_node = target_nid;
+                    pm.enclosing_fn = current_fn;
+                    pm.lhs_sym = S.intern(l);
+                    pm.rhs_sym = r.empty() ? SYM_NONE : S.intern(r);
+                    pm.op = op_code;
+                    pm.is_true_branch = is_true ? 1 : 0;
+                    S.path_conds.push_back(pm);
+                }
+            }
+        } else if (const auto* uo = dyn_cast<UnaryOperator>(cond)) {
+            if (uo->getOpcode() == UO_LNot) {
+                emit_path_conds(uo->getSubExpr(), branch_nid, target_nid, !is_true);
+            }
+        } else {
+            std::string v = extract_expr_symbol(cond);
+            if (!v.empty()) {
+                PathCondMeta pm{};
+                pm.const_val = 0;
+                pm.branch_node = branch_nid;
+                pm.target_node = target_nid;
+                pm.enclosing_fn = current_fn;
+                pm.lhs_sym = S.intern(v);
+                pm.rhs_sym = SYM_NONE;
+                pm.op = is_true ? 6 : 7; // 6=NonNull, 7=IsNull
+                pm.is_true_branch = is_true ? 1 : 0;
+                S.path_conds.push_back(pm);
+            }
+        }
     }
 
     /// Collects variables guarded in the `Then` branch (positive) vs `Else`/post-exit branch (negative).
@@ -569,12 +755,17 @@ class CpgExtractorVisitor {
             connect_cfg(prev_cfg, nid);
             if (cdg_ctrl != SYM_NONE) S.edges_cdg.emplace_back(cdg_ctrl, nid);
 
+            raii_scopes.emplace_back();
             auto saved_null = active_null_guards;
             auto saved_bounds = active_bounds_guards;
             std::vector<uint32_t> cur{nid};
             for (const Stmt* child : cs->body()) {
                 cur = visit_stmt(child, nid, cur, cdg_ctrl);
             }
+            if (!cur.empty() && !raii_scopes.back().empty()) {
+                emit_raii_dtors_for_scope(raii_scopes.back(), cur.back());
+            }
+            raii_scopes.pop_back();
             active_null_guards = std::move(saved_null);
             active_bounds_guards = std::move(saved_bounds);
             return cur;
@@ -596,6 +787,9 @@ class CpgExtractorVisitor {
             for (const auto& g : then_null) active_null_guards.insert(g);
             for (const auto& g : then_bounds) active_bounds_guards.insert(g);
             auto then_exits = visit_stmt(ifs->getThen(), nid, {nid}, nid);
+            if (!then_exits.empty()) {
+                emit_path_conds(ifs->getCond(), nid, then_exits.front(), true);
+            }
             bool then_exits_fn = stmt_definitely_exits(ifs->getThen()) || then_exits.empty();
 
             // Else branch with negative guards
@@ -606,8 +800,12 @@ class CpgExtractorVisitor {
             std::vector<uint32_t> else_exits;
             if (ifs->getElse()) {
                 else_exits = visit_stmt(ifs->getElse(), nid, {nid}, nid);
+                if (!else_exits.empty()) {
+                    emit_path_conds(ifs->getCond(), nid, else_exits.front(), false);
+                }
             } else {
                 else_exits.push_back(nid);
+                emit_path_conds(ifs->getCond(), nid, nid, false);
             }
             bool else_exits_fn = ifs->getElse() && (stmt_definitely_exits(ifs->getElse()) || else_exits.empty());
 
@@ -683,6 +881,34 @@ class CpgExtractorVisitor {
             return {nid};
         }
 
+        if (const auto* ts = dyn_cast<CXXTryStmt>(St)) {
+            uint32_t nid = S.add_node(NK_BlockStmt, flags, S.intern("try"), SYM_NONE, sp);
+            S.edges_ast.emplace_back(parent_ast, nid);
+            connect_cfg(prev_cfg, nid);
+            if (cdg_ctrl != SYM_NONE) S.edges_cdg.emplace_back(cdg_ctrl, nid);
+
+            std::vector<uint32_t> catch_nodes;
+            for (unsigned ci = 0; ci < ts->getNumHandlers(); ++ci) {
+                const CXXCatchStmt* ch = ts->getHandler(ci);
+                uint32_t cnid = S.add_node(NK_BlockStmt, NF_NONE, S.intern("catch"), SYM_NONE, get_span(ch->getSourceRange()));
+                S.edges_ast.emplace_back(nid, cnid);
+                catch_nodes.push_back(cnid);
+            }
+            size_t prev_catch_sz = active_catch_targets.size();
+            active_catch_targets.insert(active_catch_targets.end(), catch_nodes.begin(), catch_nodes.end());
+            auto try_exits = visit_stmt(ts->getTryBlock(), nid, {nid}, cdg_ctrl);
+            active_catch_targets.resize(prev_catch_sz);
+
+            std::vector<uint32_t> merged = std::move(try_exits);
+            for (unsigned ci = 0; ci < ts->getNumHandlers(); ++ci) {
+                const CXXCatchStmt* ch = ts->getHandler(ci);
+                uint32_t cnid = catch_nodes[ci];
+                auto cexits = visit_stmt(ch->getHandlerBlock(), cnid, {cnid}, cdg_ctrl);
+                merged.insert(merged.end(), cexits.begin(), cexits.end());
+            }
+            return merged;
+        }
+
         if (const auto* rs = dyn_cast<ReturnStmt>(St)) {
             uint32_t nid = S.add_node(NK_ReturnStmt, flags, SYM_NONE, SYM_NONE, sp);
             S.edges_ast.emplace_back(parent_ast, nid);
@@ -691,6 +917,9 @@ class CpgExtractorVisitor {
             if (rs->getRetValue()) {
                 uint32_t rv = visit_expr(rs->getRetValue(), nid, false);
                 if (rv != SYM_NONE) S.edges_df.emplace_back(rv, nid);
+            }
+            for (auto sit = raii_scopes.rbegin(); sit != raii_scopes.rend(); ++sit) {
+                emit_raii_dtors_for_scope(*sit, nid);
             }
             return {}; // Terminates CFG path!
         }
@@ -792,12 +1021,15 @@ class CpgExtractorVisitor {
             unsigned nargs = ce->getNumArgs();
             for (unsigned a = 0; a < nargs; ++a) {
                 const Expr* arg = ce->getArg(a);
-                if (a < 3 && arg) {
+                std::string asym_s;
+                uint32_t asym = SYM_NONE;
+                int64_t aint = NO_INT_VAL;
+                if (arg) {
                     std::string fn_arg;
                     bool fn_ref = is_func_ref(arg, fn_arg);
-                    std::string asym_s = fn_ref ? fn_arg : extract_expr_symbol(arg);
-                    uint32_t asym = S.intern(asym_s);
-                    int64_t aint = fn_ref ? NO_INT_VAL : eval_const_int(arg, Ctx);
+                    asym_s = fn_ref ? fn_arg : extract_expr_symbol(arg);
+                    asym = S.intern(asym_s);
+                    aint = fn_ref ? NO_INT_VAL : eval_const_int(arg, Ctx);
                     if (a == 0) { meta.arg0_sym = asym; meta.arg0_int = aint; }
                     else if (a == 1) { meta.arg1_sym = asym; meta.arg1_int = aint; }
                     else if (a == 2) { meta.arg2_sym = asym; meta.arg2_int = aint; }
@@ -812,6 +1044,13 @@ class CpgExtractorVisitor {
                     }
                 }
                 uint32_t arg_nid = visit_expr(arg, nid, false);
+                CallArgMeta cam{};
+                cam.arg_int = aint;
+                cam.call_node = nid;
+                cam.arg_node = (arg_nid != SYM_NONE) ? arg_nid : nid;
+                cam.arg_sym = asym;
+                cam.arg_index = static_cast<uint16_t>(a);
+                S.call_args.push_back(cam);
                 // Wire argument expression -> CallExpr in DataFlow!
                 if (arg_nid != SYM_NONE) {
                     S.edges_df.emplace_back(arg_nid, nid);
@@ -1091,9 +1330,46 @@ class CpgExtractorVisitor {
 
         if (const auto* rd = dyn_cast<RecordDecl>(D)) {
             if (rd->isThisDeclarationADefinition()) flags |= NF_IS_DEFINITION;
-            uint32_t nid = S.add_node(NK_RecordDecl, flags, S.intern(rd->getQualifiedNameAsString()), SYM_NONE, sp);
+            std::string rname = rd->getQualifiedNameAsString();
+            uint32_t rsym = S.intern(rname);
+            uint32_t nid = S.add_node(NK_RecordDecl, flags, rsym, SYM_NONE, sp);
             S.edges_ast.emplace_back(parent_ast, nid);
             decl_nodes[rd] = nid;
+
+            if (rd->isCompleteDefinition()) {
+                const ASTRecordLayout& layout = Ctx.getASTRecordLayout(rd);
+                TypeLayoutMeta tlm{};
+                tlm.size_bytes = static_cast<uint64_t>(layout.getSize().getQuantity());
+                tlm.align_bytes = static_cast<uint32_t>(layout.getAlignment().getQuantity());
+                tlm.type_sym = rsym;
+                tlm.base_sym = SYM_NONE;
+                uint8_t tflags = rd->isUnion() ? (1 << 3) : 0;
+                if (const auto* cxx_rd = dyn_cast<CXXRecordDecl>(rd)) {
+                    if (cxx_rd->hasUserDeclaredDestructor() || cxx_rd->hasNonTrivialDestructor()) {
+                        tflags |= (1 << 0);
+                    }
+                    if (!cxx_rd->bases().empty()) {
+                        const auto& base = *cxx_rd->bases_begin();
+                        tlm.base_sym = S.intern(base.getType().getAsString());
+                    }
+                }
+                uint8_t rk = classify_raii_kind(rname);
+                if (rk == 2) tflags |= (1 << 1);
+                else if (rk == 1) tflags |= (1 << 2);
+                tlm.flags = tflags;
+                S.type_layouts.push_back(tlm);
+
+                for (const FieldDecl* fd : rd->fields()) {
+                    FieldLayoutMeta flm{};
+                    flm.offset_bytes = layout.getFieldOffset(fd->getFieldIndex()) / 8;
+                    flm.size_bytes = static_cast<uint32_t>(Ctx.getTypeSizeInChars(fd->getType()).getQuantity());
+                    flm.owner_type_sym = rsym;
+                    flm.field_sym = S.intern(fd->getNameAsString());
+                    flm.field_type_sym = S.intern(fd->getType().getAsString());
+                    S.field_layouts.push_back(flm);
+                }
+            }
+
             for (const Decl* sub : rd->decls()) {
                 if (const auto* fd = dyn_cast<FieldDecl>(sub)) {
                     uint32_t fnid = S.add_node(
@@ -1114,17 +1390,20 @@ class CpgExtractorVisitor {
 
         if (const auto* fd = dyn_cast<FunctionDecl>(D)) {
             bool is_method = isa<CXXMethodDecl>(fd);
+            bool is_static_fn = (fd->getStorageClass() == SC_Static);
             if (fd->isThisDeclarationADefinition()) flags |= NF_IS_DEFINITION;
-            if (fd->getStorageClass() == SC_Static) flags |= NF_IS_STATIC;
+            if (is_static_fn) flags |= NF_IS_STATIC;
             if (const auto* md = dyn_cast<CXXMethodDecl>(fd)) {
                 if (md->isVirtual()) flags |= NF_IS_VIRTUAL;
             }
             std::string qname = fd->getQualifiedNameAsString();
+            std::string scoped_fn = is_static_fn ? (S.tu_name + "::" + qname) : qname;
             uint32_t sym = S.intern(qname);
             uint32_t ty = S.intern(fd->getType().getAsString());
             uint32_t nid = S.add_node(is_method ? NK_MethodDecl : NK_FunctionDecl, flags, sym, ty, sp);
             S.edges_ast.emplace_back(parent_ast, nid);
             decl_nodes[fd] = nid;
+            emit_usr(nid, fd, scoped_fn, is_static_fn);
 
             if ((flags & NF_IS_DEFINITION) || func_nodes.find(qname) == func_nodes.end()) {
                 func_nodes[qname] = nid;
@@ -1146,9 +1425,11 @@ class CpgExtractorVisitor {
             }
 
             uint32_t saved_fn = current_fn;
+            std::string saved_fn_name = std::move(current_fn_name);
             auto saved_null = active_null_guards;
             auto saved_bounds = active_bounds_guards;
             current_fn = nid;
+            current_fn_name = scoped_fn;
             active_null_guards.clear();
             active_bounds_guards.clear();
 
@@ -1162,11 +1443,13 @@ class CpgExtractorVisitor {
                 );
                 S.edges_ast.emplace_back(nid, pnid);
                 decl_nodes[p] = pnid;
+                emit_usr(pnid, p, scoped_fn + "::" + p->getNameAsString(), false);
             }
             if (fd->hasBody()) {
                 visit_stmt(fd->getBody(), nid, {nid}, SYM_NONE);
             }
             current_fn = saved_fn;
+            current_fn_name = std::move(saved_fn_name);
             active_null_guards = std::move(saved_null);
             active_bounds_guards = std::move(saved_bounds);
             return nid;
@@ -1174,16 +1457,35 @@ class CpgExtractorVisitor {
 
         if (const auto* vd = dyn_cast<VarDecl>(D)) {
             if (vd->hasGlobalStorage()) flags |= NF_IS_GLOBAL;
-            if (vd->getStorageClass() == SC_Static) flags |= NF_IS_STATIC;
+            bool is_static_var = (vd->getStorageClass() == SC_Static);
+            if (is_static_var) flags |= NF_IS_STATIC;
             if (vd->getType().isConstQualified()) flags |= NF_IS_CONST;
             if (vd->hasInit()) flags |= NF_IS_DEFINITION;
 
             std::string vname = vd->getNameAsString();
+            std::string tname = vd->getType().getAsString();
             uint32_t sym = S.intern(vname);
-            uint32_t ty = S.intern(vd->getType().getAsString());
+            uint32_t ty = S.intern(tname);
             uint32_t nid = S.add_node(NK_VarDecl, flags, sym, ty, sp);
             S.edges_ast.emplace_back(parent_ast, nid);
             decl_nodes[vd] = nid;
+            std::string scoped_var = (current_fn != SYM_NONE && !vd->hasGlobalStorage())
+                ? (current_fn_name + "::" + vname)
+                : (is_static_var ? (S.tu_name + "::" + vname) : vname);
+            emit_usr(nid, vd, scoped_var, is_static_var);
+
+            if (!raii_scopes.empty() && !vd->hasGlobalStorage()) {
+                if (const auto* cxx_rd = vd->getType()->getAsCXXRecordDecl()) {
+                    if (cxx_rd->hasUserDeclaredDestructor() || cxx_rd->hasNonTrivialDestructor()) {
+                        raii_scopes.back().push_back(RaiiVarEntry{sym, ty, classify_raii_kind(tname)});
+                    }
+                } else {
+                    uint8_t rk = classify_raii_kind(tname);
+                    if (rk != 0) {
+                        raii_scopes.back().push_back(RaiiVarEntry{sym, ty, rk});
+                    }
+                }
+            }
 
             if (const auto* cat = Ctx.getAsConstantArrayType(vd->getType())) {
                 uint64_t elem_bytes = Ctx.getTypeSizeInChars(cat->getElementType()).getQuantity();
@@ -1324,6 +1626,12 @@ static bool write_tushard_file(const std::string& out_path, const ShardData& S) 
     write_vec(out, S.ptr_constraints);
     write_vec(out, S.guard_metas);
     write_vec(out, S.lock_events);
+    write_vec(out, S.type_layouts);
+    write_vec(out, S.field_layouts);
+    write_vec(out, S.raii_dtors);
+    write_vec(out, S.call_args);
+    write_vec(out, S.path_conds);
+    write_vec(out, S.symbol_usrs);
     return out.good();
 }
 

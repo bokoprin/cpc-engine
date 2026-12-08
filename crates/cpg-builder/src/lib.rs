@@ -11,6 +11,7 @@ pub use merge::{
     SyntheticNode,
 };
 pub use shard::{
-    CallSiteMeta, GlobalAccessMeta, GuardMeta, InitBinding, LockEventMeta, PtrConstraint, SwitchCaseMeta, TuShard, TuShardBuilder,
-    NO_INT_VAL,
+    CallArgMeta, CallSiteMeta, FieldLayoutMeta, GlobalAccessMeta, GuardMeta, InitBinding,
+    LockEventMeta, PathCondMeta, PtrConstraint, RaiiDtorMeta, SwitchCaseMeta, SymbolUsrMeta,
+    TuShard, TuShardBuilder, TypeLayoutMeta, NO_INT_VAL,
 };

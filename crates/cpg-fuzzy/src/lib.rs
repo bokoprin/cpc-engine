@@ -7,8 +7,9 @@ pub use preproc::ProjectKnowledge;
 
 use anyhow::{Context, Result};
 use cpg_builder::{
-    CallSiteMeta, CompileCommand, GlobalAccessMeta, GuardMeta, InitBinding, LockEventMeta,
-    PtrConstraint, SwitchCaseMeta, TuCache, TuDiskCache, TuExtractor, TuShard, TuShardBuilder,
+    CallArgMeta, CallSiteMeta, CompileCommand, FieldLayoutMeta, GlobalAccessMeta, GuardMeta,
+    InitBinding, LockEventMeta, PathCondMeta, PtrConstraint, RaiiDtorMeta, SwitchCaseMeta,
+    SymbolUsrMeta, TuCache, TuDiskCache, TuExtractor, TuShard, TuShardBuilder, TypeLayoutMeta,
     NO_INT_VAL,
 };
 use cpg_core::{EdgeLayer, NodeFlags, NodeId, NodeKind, Span, SymbolId};
@@ -109,10 +110,12 @@ impl TuExtractor for FuzzyExtractor {
 
         let mut ctx = FuzzyLowerCtx {
             src: &src_bytes,
+            tu_name: tu_name.clone(),
             tu_file_id: tu_index as u32,
             knowledge: &self.knowledge,
             b: &mut builder,
             current_fn: u32::MAX,
+            current_fn_name: String::new(),
             current_switch_cond: SymbolId::NONE,
             lock_seq: 0,
             local_decls: FxHashMap::default(),
@@ -122,7 +125,49 @@ impl TuExtractor for FuzzyExtractor {
             active_null_guards: FxHashSet::default(),
             active_bounds_guards: FxHashSet::default(),
             pending_calls: Vec::new(),
+            raii_scopes: Vec::new(),
         };
+
+        // Emit project-wide record/field layout metadata once per TU for downstream type-aware passes
+        for info in self.knowledge.record_layouts.values() {
+            let tsym = ctx.b.intern(&info.name).0;
+            let bsym = info
+                .base_class
+                .as_deref()
+                .map(|b| ctx.b.intern(b).0)
+                .unwrap_or(u32::MAX);
+            let mut flags = 0u8;
+            if info.has_dtor {
+                flags |= 1 << 0;
+            }
+            if classify_raii_kind(&info.name) == 2 {
+                flags |= 1 << 1;
+            } else if classify_raii_kind(&info.name) == 1 {
+                flags |= 1 << 2;
+            }
+            if info.is_union {
+                flags |= 1 << 3;
+            }
+            ctx.b.add_type_layout(TypeLayoutMeta {
+                size_bytes: info.size_bytes,
+                type_sym: tsym,
+                base_sym: bsym,
+                align_bytes: info.align_bytes,
+                flags,
+                _pad: [0; 3],
+            });
+            for f in &info.fields {
+                let fsym = ctx.b.intern(&f.name).0;
+                let ftysym = ctx.b.intern(&f.ty).0;
+                ctx.b.add_field_layout(FieldLayoutMeta {
+                    offset_bytes: f.offset_bytes,
+                    size_bytes: f.size_bytes,
+                    owner_type_sym: tsym,
+                    field_sym: fsym,
+                    field_type_sym: ftysym,
+                });
+            }
+        }
 
         let tu_sym = ctx.b.intern(&tu_name);
         let tu_nid = ctx.b.add_node(
@@ -156,10 +201,12 @@ impl TuExtractor for FuzzyExtractor {
 
 struct FuzzyLowerCtx<'a> {
     src: &'a [u8],
+    tu_name: String,
     tu_file_id: u32,
     knowledge: &'a ProjectKnowledge,
     b: &'a mut TuShardBuilder,
     current_fn: u32,
+    current_fn_name: String,
     current_switch_cond: SymbolId,
     lock_seq: u32,
     local_decls: FxHashMap<String, NodeId>,
@@ -169,6 +216,7 @@ struct FuzzyLowerCtx<'a> {
     active_null_guards: FxHashSet<String>,
     active_bounds_guards: FxHashSet<String>,
     pending_calls: Vec<(NodeId, String)>,
+    raii_scopes: Vec<Vec<(u32, u32, u8)>>,
 }
 
 impl<'a> FuzzyLowerCtx<'a> {
@@ -285,9 +333,25 @@ impl<'a> FuzzyLowerCtx<'a> {
             .unwrap_or("");
         let raw_text = self.text(n);
         let mut flags = NodeFlags::IS_DEFINITION;
-        if raw_text.starts_with("static ") {
+        let is_static_fn = raw_text.trim_start().starts_with("static ");
+        if is_static_fn {
             flags |= NodeFlags::IS_STATIC;
         }
+        let param_arity = find_child_kind(decl, "parameter_list")
+            .map(|pl| {
+                let mut pc = pl.walk();
+                pl.named_children(&mut pc)
+                    .filter(|ch| ch.kind() == "parameter_declaration")
+                    .count()
+            })
+            .unwrap_or(0);
+        let scoped_fn = if is_static_fn {
+            format!("{}::{}", self.tu_name, fn_name)
+        } else if fn_name.contains("::") {
+            format!("{}#{}", fn_name, param_arity)
+        } else {
+            fn_name.clone()
+        };
         let sym = if fn_name.is_empty() {
             SymbolId::NONE
         } else {
@@ -303,10 +367,20 @@ impl<'a> FuzzyLowerCtx<'a> {
             .add_node(NodeKind::FunctionDecl, flags, sym, ty, self.span(n));
         self.b.add_edge(EdgeLayer::Ast, parent, fn_nid);
         if !fn_name.is_empty() {
-            self.func_nodes.insert(fn_name, fn_nid);
+            self.func_nodes.insert(fn_name.clone(), fn_nid);
+            let scoped_sym = self.b.intern(&scoped_fn).0;
+            let usr_sym = self.b.intern(&format!("{}#{}", scoped_fn, param_arity)).0;
+            self.b.add_symbol_usr(SymbolUsrMeta {
+                node_id: fn_nid.0,
+                usr_sym,
+                scoped_sym,
+                is_static: if is_static_fn { 1 } else { 0 },
+                _pad: [0; 3],
+            });
         }
 
         let saved_fn = self.current_fn;
+        let saved_fn_name = std::mem::replace(&mut self.current_fn_name, scoped_fn);
         let saved_locals = std::mem::take(&mut self.local_decls);
         let saved_null = std::mem::take(&mut self.active_null_guards);
         let saved_bounds = std::mem::take(&mut self.active_bounds_guards);
@@ -351,6 +425,7 @@ impl<'a> FuzzyLowerCtx<'a> {
         }
 
         self.current_fn = saved_fn;
+        self.current_fn_name = saved_fn_name;
         self.local_decls = saved_locals;
         self.active_null_guards = saved_null;
         self.active_bounds_guards = saved_bounds;
@@ -426,6 +501,36 @@ impl<'a> FuzzyLowerCtx<'a> {
                     self.global_vars.insert(vname.clone());
                 } else {
                     self.local_decls.insert(vname.clone(), vnid);
+                }
+                let is_static_var = (flags & NodeFlags::IS_STATIC) != 0;
+                let scoped_var = if !is_global && !self.current_fn_name.is_empty() {
+                    format!("{}::{}", self.current_fn_name, vname)
+                } else if is_static_var {
+                    format!("{}::{}", self.tu_name, vname)
+                } else {
+                    vname.clone()
+                };
+                let sv_sym = self.b.intern(&scoped_var).0;
+                self.b.add_symbol_usr(SymbolUsrMeta {
+                    node_id: vnid.0,
+                    usr_sym: sv_sym,
+                    scoped_sym: sv_sym,
+                    is_static: if is_static_var { 1 } else { 0 },
+                    _pad: [0; 3],
+                });
+                if !is_global && !self.raii_scopes.is_empty() {
+                    let rk = classify_raii_kind(ty_str);
+                    let has_dtor = rk != 0
+                        || self
+                            .knowledge
+                            .record_layouts
+                            .get(&clean_ty)
+                            .is_some_and(|r| r.has_dtor);
+                    if has_dtor {
+                        if let Some(scope) = self.raii_scopes.last_mut() {
+                            scope.push((vsym.0, tysym.0, rk));
+                        }
+                    }
                 }
                 if !clean_ty.is_empty() {
                     self.var_types.insert(vname.clone(), clean_ty.clone());
@@ -593,12 +698,27 @@ impl<'a> FuzzyLowerCtx<'a> {
                 if let Some(c) = cdg_ctrl {
                     self.b.add_edge(EdgeLayer::Cdg, c, nid);
                 }
+                self.raii_scopes.push(Vec::new());
                 let saved_null = self.active_null_guards.clone();
                 let saved_bounds = self.active_bounds_guards.clone();
                 let mut cur = vec![nid];
                 let mut c = st.walk();
                 for ch in st.named_children(&mut c) {
                     cur = self.visit_stmt(ch, nid, &cur, cdg_ctrl);
+                }
+                if let Some(scope_vars) = self.raii_scopes.pop() {
+                    if let Some(&exit_nid) = cur.last() {
+                        for &(vsym, tysym, rk) in scope_vars.iter().rev() {
+                            self.b.add_raii_dtor(RaiiDtorMeta {
+                                node_id: exit_nid.0,
+                                enclosing_fn: self.current_fn,
+                                var_sym: vsym,
+                                type_sym: tysym,
+                                dtor_kind: rk,
+                                _pad: [0; 7],
+                            });
+                        }
+                    }
                 }
                 self.active_null_guards = saved_null;
                 self.active_bounds_guards = saved_bounds;
@@ -619,7 +739,8 @@ impl<'a> FuzzyLowerCtx<'a> {
                 }
                 let mut then_null = Vec::new();
                 let mut else_null = Vec::new();
-                if let Some(cond) = st.child_by_field_name("condition") {
+                let cond_opt = st.child_by_field_name("condition");
+                if let Some(cond) = cond_opt {
                     self.extract_fuzzy_guards(cond, nid.0, &mut then_null, &mut else_null);
                     self.visit_expr(cond, nid, false);
                 }
@@ -631,6 +752,10 @@ impl<'a> FuzzyLowerCtx<'a> {
                 let then_exits = then_node
                     .map(|t| self.visit_stmt(t, nid, &[nid], Some(nid)))
                     .unwrap_or_else(|| vec![nid]);
+                if let Some(cond) = cond_opt {
+                    let t_target = then_exits.first().map(|n| n.0).unwrap_or(nid.0);
+                    self.emit_fuzzy_path_conds(cond, nid.0, t_target, true);
+                }
                 let then_exited = then_exits.is_empty();
 
                 self.active_null_guards = base_null.clone();
@@ -641,6 +766,10 @@ impl<'a> FuzzyLowerCtx<'a> {
                 let else_exits = else_node
                     .map(|e| self.visit_stmt(e, nid, &[nid], Some(nid)))
                     .unwrap_or_else(|| vec![nid]);
+                if let Some(cond) = cond_opt {
+                    let f_target = else_exits.first().map(|n| n.0).unwrap_or(nid.0);
+                    self.emit_fuzzy_path_conds(cond, nid.0, f_target, false);
+                }
                 let else_exited = else_node.is_some() && else_exits.is_empty();
 
                 self.active_null_guards = base_null;
@@ -746,6 +875,41 @@ impl<'a> FuzzyLowerCtx<'a> {
                 }
                 vec![nid]
             }
+            "try_statement" => {
+                let try_sym = self.b.intern("try");
+                let nid = self.b.add_node(
+                    NodeKind::BlockStmt,
+                    NodeFlags::NONE,
+                    try_sym,
+                    SymbolId::NONE,
+                    self.span(st),
+                );
+                self.b.add_edge(EdgeLayer::Ast, parent, nid);
+                self.connect_cfg(prev_cfg, nid);
+                let mut exits = Vec::new();
+                if let Some(body) = st.child_by_field_name("body") {
+                    exits.extend(self.visit_stmt(body, nid, &[nid], cdg_ctrl));
+                }
+                let mut c = st.walk();
+                for ch in st.named_children(&mut c) {
+                    if ch.kind() == "catch_clause" {
+                        let catch_sym = self.b.intern("catch");
+                        let cnid = self.b.add_node(
+                            NodeKind::BlockStmt,
+                            NodeFlags::NONE,
+                            catch_sym,
+                            SymbolId::NONE,
+                            self.span(ch),
+                        );
+                        self.b.add_edge(EdgeLayer::Ast, nid, cnid);
+                        self.b.add_edge(EdgeLayer::Cfg, nid, cnid);
+                        if let Some(cbody) = ch.child_by_field_name("body") {
+                            exits.extend(self.visit_stmt(cbody, cnid, &[cnid], cdg_ctrl));
+                        }
+                    }
+                }
+                exits
+            }
             "return_statement" => {
                 let nid = self.b.add_node(
                     NodeKind::ReturnStmt,
@@ -763,6 +927,18 @@ impl<'a> FuzzyLowerCtx<'a> {
                 for ch in st.named_children(&mut c) {
                     if let Some(rv) = self.visit_expr(ch, nid, false) {
                         self.b.add_edge(EdgeLayer::DataFlow, rv, nid);
+                    }
+                }
+                for scope_vars in self.raii_scopes.iter().rev() {
+                    for &(vsym, tysym, rk) in scope_vars.iter().rev() {
+                        self.b.add_raii_dtor(RaiiDtorMeta {
+                            node_id: nid.0,
+                            enclosing_fn: self.current_fn,
+                            var_sym: vsym,
+                            type_sym: tysym,
+                            dtor_kind: rk,
+                            _pad: [0; 7],
+                        });
                     }
                 }
                 Vec::new() // Terminates CFG!
@@ -844,6 +1020,89 @@ impl<'a> FuzzyLowerCtx<'a> {
         }
     }
 
+    fn emit_fuzzy_path_conds(&mut self, cond: Node<'_>, branch_nid: u32, target_nid: u32, is_true: bool) {
+        let raw = self.text(cond).trim().trim_matches('(').trim_matches(')').trim();
+        if let Some((lhs, rhs)) = raw.split_once("&&") {
+            if is_true {
+                self.parse_single_cond_text(lhs.trim(), branch_nid, target_nid, true);
+                self.parse_single_cond_text(rhs.trim(), branch_nid, target_nid, true);
+            }
+            return;
+        }
+        if let Some((lhs, rhs)) = raw.split_once("||") {
+            if !is_true {
+                self.parse_single_cond_text(lhs.trim(), branch_nid, target_nid, false);
+                self.parse_single_cond_text(rhs.trim(), branch_nid, target_nid, false);
+            }
+            return;
+        }
+        self.parse_single_cond_text(raw, branch_nid, target_nid, is_true);
+    }
+
+    fn parse_single_cond_text(&mut self, raw: &str, branch_nid: u32, target_nid: u32, is_true: bool) {
+        let raw = raw.trim().trim_matches('(').trim_matches(')').trim();
+        if let Some(inner) = raw.strip_prefix('!') {
+            let v = inner.trim();
+            if !v.is_empty() && v.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                let lsym = self.b.intern(v).0;
+                self.b.add_path_cond(PathCondMeta {
+                    const_val: 0,
+                    branch_node: branch_nid,
+                    target_node: target_nid,
+                    enclosing_fn: self.current_fn,
+                    lhs_sym: lsym,
+                    rhs_sym: u32::MAX,
+                    op: if is_true { 7 } else { 6 },
+                    is_true_branch: if is_true { 1 } else { 0 },
+                    _pad: [0; 2],
+                });
+            }
+            return;
+        }
+
+        let ops: [(&str, u8, u8); 6] = [
+            ("<=", 1, 2),
+            (">=", 3, 0),
+            ("==", 4, 5),
+            ("!=", 5, 4),
+            ("<", 0, 3),
+            (">", 2, 1),
+        ];
+        for &(tok, true_op, false_op) in &ops {
+            if let Some((l, r)) = raw.split_once(tok) {
+                let l = l.trim();
+                let r = r.trim();
+                if l.is_empty() || r.is_empty() {
+                    return;
+                }
+                let lsym = self.b.intern(l).0;
+                let cval = if r == "NULL" || r == "nullptr" {
+                    0
+                } else {
+                    self.knowledge.eval_const(r).unwrap_or(NO_INT_VAL)
+                };
+                let rsym = if cval == NO_INT_VAL {
+                    self.b.intern(r).0
+                } else {
+                    u32::MAX
+                };
+                let op = if is_true { true_op } else { false_op };
+                self.b.add_path_cond(PathCondMeta {
+                    const_val: cval,
+                    branch_node: branch_nid,
+                    target_node: target_nid,
+                    enclosing_fn: self.current_fn,
+                    lhs_sym: lsym,
+                    rhs_sym: rsym,
+                    op,
+                    is_true_branch: if is_true { 1 } else { 0 },
+                    _pad: [0; 2],
+                });
+                return;
+            }
+        }
+    }
+
     fn visit_expr(&mut self, e: Node<'_>, parent: NodeId, is_write: bool) -> Option<NodeId> {
         match e.kind() {
             "parenthesized_expression" => {
@@ -895,13 +1154,13 @@ impl<'a> FuzzyLowerCtx<'a> {
                     let mut c = args.walk();
                     for (idx, a) in args.named_children(&mut c).enumerate() {
                         let atxt = self.text(a).trim().trim_start_matches('&').trim();
+                        let asym = if atxt.is_empty() {
+                            u32::MAX
+                        } else {
+                            self.b.intern(atxt).0
+                        };
+                        let aint = self.knowledge.eval_const(atxt).unwrap_or(NO_INT_VAL);
                         if idx < 3 {
-                            let asym = if atxt.is_empty() {
-                                u32::MAX
-                            } else {
-                                self.b.intern(atxt).0
-                            };
-                            let aint = self.knowledge.eval_const(atxt).unwrap_or(NO_INT_VAL);
                             if idx == 0 {
                                 meta.arg0_sym = asym;
                                 meta.arg0_int = aint;
@@ -913,7 +1172,16 @@ impl<'a> FuzzyLowerCtx<'a> {
                                 meta.arg2_int = aint;
                             }
                         }
-                        if let Some(anid) = self.visit_expr(a, nid, false) {
+                        let anid_opt = self.visit_expr(a, nid, false);
+                        self.b.add_call_arg(CallArgMeta {
+                            arg_int: aint,
+                            call_node: nid.0,
+                            arg_node: anid_opt.map(|x| x.0).unwrap_or(nid.0),
+                            arg_sym: asym,
+                            arg_index: idx as u16,
+                            _pad: [0; 2],
+                        });
+                        if let Some(anid) = anid_opt {
                             self.b.add_edge(EdgeLayer::DataFlow, anid, nid);
                         }
                         if is_input_src {
@@ -1321,6 +1589,20 @@ fn estimate_type_size(ty: &str) -> i64 {
         "int" | "uint32_t" | "int32_t" | "float" | "unsigned int" => 4,
         "long" | "uint64_t" | "int64_t" | "double" | "size_t" => 8,
         _ => 1,
+    }
+}
+
+fn classify_raii_kind(ty: &str) -> u8 {
+    if ty.contains("lock_guard")
+        || ty.contains("unique_lock")
+        || ty.contains("scoped_lock")
+        || ty.contains("shared_lock")
+    {
+        2
+    } else if ty.contains("unique_ptr") || ty.contains("shared_ptr") || ty.contains("auto_ptr") {
+        1
+    } else {
+        0
     }
 }
 

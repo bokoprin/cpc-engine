@@ -1,17 +1,21 @@
 use crate::merge::{merge_and_write_slab, MergeStats};
-use crate::shard::{CallSiteMeta, GlobalAccessMeta, GuardMeta, InitBinding, LockEventMeta, PtrConstraint, SwitchCaseMeta, TuShard};
+use crate::shard::{
+    CallArgMeta, CallSiteMeta, FieldLayoutMeta, GlobalAccessMeta, GuardMeta, InitBinding,
+    LockEventMeta, PathCondMeta, PtrConstraint, RaiiDtorMeta, SwitchCaseMeta, SymbolUsrMeta,
+    TuShard, TypeLayoutMeta,
+};
 use anyhow::{bail, ensure, Context, Result};
 use blake3::Hasher;
 use cpg_core::{Span, SymbolId};
 use rayon::prelude::*;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-pub const SHARD_MAGIC: [u8; 8] = *b"TUSHARD3";
+pub const SHARD_MAGIC: [u8; 8] = *b"TUSHARD4";
 
 #[derive(Debug, Clone)]
 pub struct CompileCommand {
@@ -100,7 +104,7 @@ pub fn parse_compile_commands(json_str: &str) -> Result<Vec<CompileCommand>> {
                 "command" => {
                     let cmd = parse_str(bytes, &mut i)?;
                     if args.is_empty() {
-                        args = cmd.split_whitespace().map(|s| s.to_string()).collect();
+                        args = split_shell_command(&cmd);
                     }
                 }
                 "arguments" => {
@@ -167,13 +171,31 @@ impl TuCache {
         hasher.update(&SHARD_MAGIC);
         hasher.update(cmd.file.to_string_lossy().as_bytes());
         hasher.update(&[0]);
+        let mut inc_dirs: Vec<PathBuf> = Vec::new();
+        if let Some(parent) = cmd.file.parent() {
+            if !parent.as_os_str().is_empty() {
+                inc_dirs.push(parent.to_path_buf());
+            }
+        }
+        inc_dirs.push(cmd.directory.clone());
+        let mut expect_inc = false;
         for arg in &cmd.arguments {
             hasher.update(arg.as_bytes());
             hasher.update(&[0]);
+            if expect_inc {
+                inc_dirs.push(resolve_rel(&cmd.directory, Path::new(arg)));
+                expect_inc = false;
+            } else if arg == "-I" || arg == "-isystem" {
+                expect_inc = true;
+            } else if let Some(dir) = arg.strip_prefix("-I") {
+                if !dir.is_empty() {
+                    inc_dirs.push(resolve_rel(&cmd.directory, Path::new(dir)));
+                }
+            }
         }
         if cmd.file.exists() {
-            let content = fs::read(&cmd.file)?;
-            hasher.update(&content);
+            let mut visited = FxHashSet::default();
+            hash_file_with_includes(&cmd.file, &inc_dirs, 0, &mut visited, &mut hasher)?;
         }
         Ok(*hasher.finalize().as_bytes())
     }
@@ -222,6 +244,12 @@ pub fn read_tushard_stream<R: Read>(mut r: R) -> Result<TuShard> {
     let ptr_constraints: Vec<PtrConstraint> = read_pod_vec(&mut r)?;
     let guard_metas: Vec<GuardMeta> = read_pod_vec(&mut r)?;
     let lock_events: Vec<LockEventMeta> = read_pod_vec(&mut r)?;
+    let type_layouts: Vec<TypeLayoutMeta> = read_pod_vec(&mut r)?;
+    let field_layouts: Vec<FieldLayoutMeta> = read_pod_vec(&mut r)?;
+    let raii_dtors: Vec<RaiiDtorMeta> = read_pod_vec(&mut r)?;
+    let call_args: Vec<CallArgMeta> = read_pod_vec(&mut r)?;
+    let path_conds: Vec<PathCondMeta> = read_pod_vec(&mut r)?;
+    let symbol_usrs: Vec<SymbolUsrMeta> = read_pod_vec(&mut r)?;
 
     Ok(TuShard {
         tu_name,
@@ -240,6 +268,12 @@ pub fn read_tushard_stream<R: Read>(mut r: R) -> Result<TuShard> {
         ptr_constraints,
         guard_metas,
         lock_events,
+        type_layouts,
+        field_layouts,
+        raii_dtors,
+        call_args,
+        path_conds,
+        symbol_usrs,
     })
 }
 
@@ -270,6 +304,12 @@ pub fn write_tushard_stream<W: Write>(mut w: W, shard: &TuShard) -> Result<()> {
     write_pod_slice(&mut w, &shard.ptr_constraints)?;
     write_pod_slice(&mut w, &shard.guard_metas)?;
     write_pod_slice(&mut w, &shard.lock_events)?;
+    write_pod_slice(&mut w, &shard.type_layouts)?;
+    write_pod_slice(&mut w, &shard.field_layouts)?;
+    write_pod_slice(&mut w, &shard.raii_dtors)?;
+    write_pod_slice(&mut w, &shard.call_args)?;
+    write_pod_slice(&mut w, &shard.path_conds)?;
+    write_pod_slice(&mut w, &shard.symbol_usrs)?;
     w.flush()?;
     Ok(())
 }
@@ -417,4 +457,139 @@ fn read_pod_vec<R: Read, T: bytemuck::Pod>(r: &mut R) -> Result<Vec<T>> {
     let mut vec = vec![T::zeroed(); len];
     r.read_exact(bytemuck::cast_slice_mut(&mut vec))?;
     Ok(vec)
+}
+
+fn split_shell_command(cmd: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut chars = cmd.chars().peekable();
+
+    while let Some(c) = chars.next() {
+        if in_single {
+            if c == '\'' {
+                in_single = false;
+            } else {
+                cur.push(c);
+            }
+        } else if in_double {
+            if c == '"' {
+                in_double = false;
+            } else if c == '\\' {
+                if let Some(&next) = chars.peek() {
+                    if matches!(next, '"' | '\\' | '$' | '`') {
+                        cur.push(chars.next().unwrap());
+                    } else {
+                        cur.push(c);
+                    }
+                } else {
+                    cur.push(c);
+                }
+            } else {
+                cur.push(c);
+            }
+        } else {
+            match c {
+                '\'' => in_single = true,
+                '"' => in_double = true,
+                '\\' => {
+                    if let Some(&next) = chars.peek() {
+                        if next.is_whitespace() || matches!(next, '"' | '\'') {
+                            cur.push(chars.next().unwrap());
+                        } else {
+                            cur.push(c);
+                        }
+                    }
+                }
+                c if c.is_whitespace() => {
+                    if !cur.is_empty() {
+                        out.push(std::mem::take(&mut cur));
+                    }
+                }
+                _ => cur.push(c),
+            }
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+fn resolve_rel(base: &Path, p: &Path) -> PathBuf {
+    if p.is_absolute() || base.as_os_str().is_empty() {
+        p.to_path_buf()
+    } else {
+        base.join(p)
+    }
+}
+
+fn hash_file_with_includes(
+    file: &Path,
+    inc_dirs: &[PathBuf],
+    depth: usize,
+    visited: &mut FxHashSet<PathBuf>,
+    hasher: &mut Hasher,
+) -> Result<()> {
+    const MAX_INCLUDE_DEPTH: usize = 16;
+    let canon = fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
+    if !visited.insert(canon.clone()) {
+        return Ok(());
+    }
+    let content = fs::read(file)?;
+    hasher.update(canon.to_string_lossy().as_bytes());
+    hasher.update(&[0]);
+    hasher.update(&content);
+    hasher.update(&[0]);
+
+    if depth >= MAX_INCLUDE_DEPTH {
+        return Ok(());
+    }
+    let parent_dir = file.parent().map(|p| p.to_path_buf());
+    let text = String::from_utf8_lossy(&content);
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        let Some(after_hash) = trimmed.strip_prefix('#') else {
+            continue;
+        };
+        let rest = after_hash.trim_start();
+        let Some(after_inc) = rest.strip_prefix("include") else {
+            continue;
+        };
+        let inc_arg = after_inc.trim_start();
+        let (hdr_name, is_quoted) = if let Some(s) = inc_arg.strip_prefix('"') {
+            if let Some(end) = s.find('"') {
+                (&s[..end], true)
+            } else {
+                continue;
+            }
+        } else if let Some(s) = inc_arg.strip_prefix('<') {
+            if let Some(end) = s.find('>') {
+                (&s[..end], false)
+            } else {
+                continue;
+            }
+        } else {
+            continue;
+        };
+
+        if is_quoted {
+            if let Some(ref pdir) = parent_dir {
+                let candidate = pdir.join(hdr_name);
+                if candidate.is_file() {
+                    let _ = hash_file_with_includes(&candidate, inc_dirs, depth + 1, visited, hasher);
+                    continue;
+                }
+            }
+        }
+        for dir in inc_dirs {
+            let candidate = dir.join(hdr_name);
+            if candidate.is_file() {
+                let _ = hash_file_with_includes(&candidate, inc_dirs, depth + 1, visited, hasher);
+                break;
+            }
+        }
+    }
+    Ok(())
 }

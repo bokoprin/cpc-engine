@@ -1,6 +1,6 @@
 use cpg_builder::{
-    merge_and_write_slab, parse_compile_commands, CompileCommand, TuCache, TuDiskCache,
-    TuShardBuilder,
+    merge_and_write_slab, parse_compile_commands, CallArgMeta, CompileCommand, FieldLayoutMeta,
+    PathCondMeta, RaiiDtorMeta, SymbolUsrMeta, TuCache, TuDiskCache, TuShardBuilder, TypeLayoutMeta,
 };
 use cpg_core::algo::{
     build_reverse_csr, count_nodes_by_kind, filter_nodes_by_kind, reachable_from,
@@ -119,4 +119,99 @@ fn compile_commands_and_disk_cache_roundtrip() {
     assert_eq!(loaded.edges.len(), 1);
 
     let _ = std::fs::remove_dir_all(&cache_dir);
+}
+
+#[test]
+fn tushard4_metadata_header_cache_and_quoted_compile_commands() {
+    let json = r#"[
+        {"directory": "/repo/build", "file": "/repo/src/c.cpp", "command": "clang++ -I\"/path with space/inc\" -DFOO=\"bar baz\" -c c.cpp"}
+    ]"#;
+    let cmds = parse_compile_commands(json).unwrap();
+    assert_eq!(cmds.len(), 1);
+    assert_eq!(cmds[0].arguments[0], "clang++");
+    assert_eq!(cmds[0].arguments[1], "-I/path with space/inc");
+    assert_eq!(cmds[0].arguments[2], "-DFOO=bar baz");
+
+    let tmp_proj = std::env::temp_dir().join("cpg_hdr_hash_test");
+    let _ = std::fs::remove_dir_all(&tmp_proj);
+    std::fs::create_dir_all(&tmp_proj).unwrap();
+    let hdr = tmp_proj.join("defs.h");
+    let src = tmp_proj.join("main.c");
+    std::fs::write(&hdr, "#define BUF_SZ 16\n").unwrap();
+    std::fs::write(&src, "#include \"defs.h\"\nint main() { return BUF_SZ; }\n").unwrap();
+
+    let cmd = CompileCommand {
+        directory: tmp_proj.clone(),
+        file: src.clone(),
+        arguments: vec!["clang".into(), format!("-I{}", tmp_proj.display())],
+    };
+    let h1 = TuCache::hash_tu(&cmd).unwrap();
+    std::fs::write(&hdr, "#define BUF_SZ 32\n").unwrap();
+    let h2 = TuCache::hash_tu(&cmd).unwrap();
+    assert_ne!(h1, h2, "header modification must invalidate TU cache digest");
+
+    let mut b = TuShardBuilder::with_capacity("main.c", 8, 8);
+    let sym = b.intern("Foo");
+    b.add_type_layout(TypeLayoutMeta {
+        size_bytes: 16,
+        type_sym: sym.0,
+        base_sym: u32::MAX,
+        align_bytes: 8,
+        flags: 1,
+        _pad: [0; 3],
+    });
+    b.add_field_layout(FieldLayoutMeta {
+        offset_bytes: 8,
+        size_bytes: 4,
+        owner_type_sym: sym.0,
+        field_sym: sym.0,
+        field_type_sym: sym.0,
+    });
+    b.add_raii_dtor(RaiiDtorMeta {
+        node_id: 1,
+        enclosing_fn: 0,
+        var_sym: sym.0,
+        type_sym: sym.0,
+        dtor_kind: 2,
+        _pad: [0; 7],
+    });
+    b.add_call_arg(CallArgMeta {
+        arg_int: 42,
+        call_node: 2,
+        arg_node: 3,
+        arg_sym: sym.0,
+        arg_index: 4,
+        _pad: [0; 2],
+    });
+    b.add_path_cond(PathCondMeta {
+        const_val: 16,
+        branch_node: 1,
+        target_node: 2,
+        enclosing_fn: 0,
+        lhs_sym: sym.0,
+        rhs_sym: u32::MAX,
+        op: 0,
+        is_true_branch: 1,
+        _pad: [0; 2],
+    });
+    b.add_symbol_usr(SymbolUsrMeta {
+        node_id: 0,
+        usr_sym: sym.0,
+        scoped_sym: sym.0,
+        is_static: 1,
+        _pad: [0; 3],
+    });
+    let shard = b.finish();
+    let cache = TuDiskCache::open(tmp_proj.join("cache")).unwrap();
+    cache.save(&h2, &shard).unwrap();
+    let loaded = cache.load(&h2).unwrap().unwrap();
+    assert_eq!(loaded.type_layouts.len(), 1);
+    assert_eq!(loaded.field_layouts.len(), 1);
+    assert_eq!(loaded.raii_dtors.len(), 1);
+    assert_eq!(loaded.call_args.len(), 1);
+    assert_eq!(loaded.call_args[0].arg_index, 4);
+    assert_eq!(loaded.path_conds.len(), 1);
+    assert_eq!(loaded.symbol_usrs.len(), 1);
+
+    let _ = std::fs::remove_dir_all(&tmp_proj);
 }

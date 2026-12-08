@@ -114,6 +114,87 @@ pub struct LockEventMeta {
     pub _pad: [u8; 3],
 }
 
+/// Struct / Class / Union layout metadata for type-aware OOB, CHA, and RAII analysis.
+/// `flags`: bit 0 = has_dtor, bit 1 = is_raii_lock, bit 2 = is_smart_ptr, bit 3 = is_union.
+/// 24 bytes exact.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, Pod, Zeroable)]
+pub struct TypeLayoutMeta {
+    pub size_bytes: u64,
+    pub type_sym: u32,
+    pub base_sym: u32,
+    pub align_bytes: u32,
+    pub flags: u8,
+    pub _pad: [u8; 3],
+}
+
+/// Field offset and size metadata within a record type.
+/// 24 bytes exact.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, Pod, Zeroable)]
+pub struct FieldLayoutMeta {
+    pub offset_bytes: u64,
+    pub size_bytes: u32,
+    pub owner_type_sym: u32,
+    pub field_sym: u32,
+    pub field_type_sym: u32,
+}
+
+/// Implicit RAII destructor / scope-exit cleanup event.
+/// `dtor_kind`: 0 = generic_dtor, 1 = smart_ptr_free, 2 = lock_guard_unlock, 3 = file_close.
+/// 24 bytes exact.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, Pod, Zeroable)]
+pub struct RaiiDtorMeta {
+    pub node_id: u32,
+    pub enclosing_fn: u32,
+    pub var_sym: u32,
+    pub type_sym: u32,
+    pub dtor_kind: u8,
+    pub _pad: [u8; 7],
+}
+
+/// Positional call argument metadata supporting arbitrary argument counts.
+/// 24 bytes exact.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, Pod, Zeroable)]
+pub struct CallArgMeta {
+    pub arg_int: i64,
+    pub call_node: u32,
+    pub arg_node: u32,
+    pub arg_sym: u32,
+    pub arg_index: u16,
+    pub _pad: [u8; 2],
+}
+
+/// CFG branch path condition (`op`: 0=Lt, 1=Le, 2=Gt, 3=Ge, 4=Eq, 5=Ne, 6=NonNull, 7=IsNull).
+/// 32 bytes exact.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, Pod, Zeroable)]
+pub struct PathCondMeta {
+    pub const_val: i64,
+    pub branch_node: u32,
+    pub target_node: u32,
+    pub enclosing_fn: u32,
+    pub lhs_sym: u32,
+    pub rhs_sym: u32,
+    pub op: u8,
+    pub is_true_branch: u8,
+    pub _pad: [u8; 2],
+}
+
+/// USR / scope-qualified symbol identity (`TU::static_fn`, `fn::local_var`, C++ signature).
+/// 16 bytes exact.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, Pod, Zeroable)]
+pub struct SymbolUsrMeta {
+    pub node_id: u32,
+    pub usr_sym: u32,
+    pub scoped_sym: u32,
+    pub is_static: u8,
+    pub _pad: [u8; 3],
+}
+
 const _: () = {
     assert!(std::mem::size_of::<InitBinding>() == 48);
     assert!(std::mem::size_of::<CallSiteMeta>() == 56);
@@ -122,6 +203,12 @@ const _: () = {
     assert!(std::mem::size_of::<PtrConstraint>() == 24);
     assert!(std::mem::size_of::<GuardMeta>() == 32);
     assert!(std::mem::size_of::<LockEventMeta>() == 24);
+    assert!(std::mem::size_of::<TypeLayoutMeta>() == 24);
+    assert!(std::mem::size_of::<FieldLayoutMeta>() == 24);
+    assert!(std::mem::size_of::<RaiiDtorMeta>() == 24);
+    assert!(std::mem::size_of::<CallArgMeta>() == 24);
+    assert!(std::mem::size_of::<PathCondMeta>() == 32);
+    assert!(std::mem::size_of::<SymbolUsrMeta>() == 16);
 };
 
 /// Immutable per-TU binary shard ready to be sent across threads or cached on disk.
@@ -143,6 +230,12 @@ pub struct TuShard {
     pub ptr_constraints: Vec<PtrConstraint>,
     pub guard_metas: Vec<GuardMeta>,
     pub lock_events: Vec<LockEventMeta>,
+    pub type_layouts: Vec<TypeLayoutMeta>,
+    pub field_layouts: Vec<FieldLayoutMeta>,
+    pub raii_dtors: Vec<RaiiDtorMeta>,
+    pub call_args: Vec<CallArgMeta>,
+    pub path_conds: Vec<PathCondMeta>,
+    pub symbol_usrs: Vec<SymbolUsrMeta>,
 }
 
 impl TuShard {
@@ -193,6 +286,12 @@ pub struct TuShardBuilder {
     ptr_constraints: Vec<PtrConstraint>,
     guard_metas: Vec<GuardMeta>,
     lock_events: Vec<LockEventMeta>,
+    type_layouts: Vec<TypeLayoutMeta>,
+    field_layouts: Vec<FieldLayoutMeta>,
+    raii_dtors: Vec<RaiiDtorMeta>,
+    call_args: Vec<CallArgMeta>,
+    path_conds: Vec<PathCondMeta>,
+    symbol_usrs: Vec<SymbolUsrMeta>,
 }
 
 impl TuShardBuilder {
@@ -223,6 +322,12 @@ impl TuShardBuilder {
             ptr_constraints: Vec::new(),
             guard_metas: Vec::new(),
             lock_events: Vec::new(),
+            type_layouts: Vec::new(),
+            field_layouts: Vec::new(),
+            raii_dtors: Vec::new(),
+            call_args: Vec::new(),
+            path_conds: Vec::new(),
+            symbol_usrs: Vec::new(),
         }
     }
 
@@ -297,6 +402,30 @@ impl TuShardBuilder {
         self.lock_events.push(l);
     }
 
+    pub fn add_type_layout(&mut self, t: TypeLayoutMeta) {
+        self.type_layouts.push(t);
+    }
+
+    pub fn add_field_layout(&mut self, f: FieldLayoutMeta) {
+        self.field_layouts.push(f);
+    }
+
+    pub fn add_raii_dtor(&mut self, r: RaiiDtorMeta) {
+        self.raii_dtors.push(r);
+    }
+
+    pub fn add_call_arg(&mut self, a: CallArgMeta) {
+        self.call_args.push(a);
+    }
+
+    pub fn add_path_cond(&mut self, p: PathCondMeta) {
+        self.path_conds.push(p);
+    }
+
+    pub fn add_symbol_usr(&mut self, u: SymbolUsrMeta) {
+        self.symbol_usrs.push(u);
+    }
+
     pub fn finish(self) -> TuShard {
         let mut edges_vec: Vec<(u32, Vec<(u32, u32)>)> = self
             .edges
@@ -325,6 +454,12 @@ impl TuShardBuilder {
             ptr_constraints: self.ptr_constraints,
             guard_metas: self.guard_metas,
             lock_events: self.lock_events,
+            type_layouts: self.type_layouts,
+            field_layouts: self.field_layouts,
+            raii_dtors: self.raii_dtors,
+            call_args: self.call_args,
+            path_conds: self.path_conds,
+            symbol_usrs: self.symbol_usrs,
         }
     }
 }

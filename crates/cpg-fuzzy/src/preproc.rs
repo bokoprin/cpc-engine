@@ -8,6 +8,25 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Default)]
+pub struct FieldInfo {
+    pub name: String,
+    pub ty: String,
+    pub offset_bytes: u64,
+    pub size_bytes: u32,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RecordInfo {
+    pub name: String,
+    pub base_class: Option<String>,
+    pub size_bytes: u64,
+    pub align_bytes: u32,
+    pub has_dtor: bool,
+    pub is_union: bool,
+    pub fields: Vec<FieldInfo>,
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct ProjectKnowledge {
     /// Object-like `#define NAME VALUE` -> raw replacement text
     pub macros: FxHashMap<String, String>,
@@ -16,6 +35,8 @@ pub struct ProjectKnowledge {
     /// Struct/typedef field name -> owning struct type name(s) (for canonical `StructType::field`)
     pub field_to_struct: FxHashMap<String, String>,
     pub struct_fields: FxHashMap<String, Vec<String>>,
+    /// Detailed record layouts (size, alignment, base class, destructor, field offsets)
+    pub record_layouts: FxHashMap<String, RecordInfo>,
     /// Known function names across project headers/sources (for distinguishing fn-ptr initializers)
     pub known_funcs: rustc_hash::FxHashSet<String>,
 }
@@ -40,6 +61,7 @@ impl ProjectKnowledge {
             merged.int_consts.extend(part.int_consts);
             merged.field_to_struct.extend(part.field_to_struct);
             merged.struct_fields.extend(part.struct_fields);
+            merged.record_layouts.extend(part.record_layouts);
             merged.known_funcs.extend(part.known_funcs);
         }
         merged
@@ -160,17 +182,51 @@ fn scan_text(text: &str) -> ProjectKnowledge {
         }
     }
 
-    // 3. Scan `typedef struct ... { field1; field2; } TypeName;` for positional initializer field mapping
+    // 3. Scan `typedef struct / struct / class / union` for positional initializer & layout estimation
     let mut in_struct = false;
     let mut cur_fields: Vec<String> = Vec::new();
+    let mut cur_field_infos: Vec<FieldInfo> = Vec::new();
+    let mut cur_offset: u64 = 0;
+    let mut max_align: u32 = 1;
     let mut named_struct = String::new();
+    let mut base_class: Option<String> = None;
+    let mut has_dtor = false;
+    let mut is_union = false;
+
     for raw_line in text.lines() {
         let line = raw_line.trim();
-        if (line.starts_with("typedef struct") || line.starts_with("struct ")) && line.contains('{') && !line.contains('}') {
+        let starts_rec = line.starts_with("typedef struct")
+            || line.starts_with("struct ")
+            || line.starts_with("class ")
+            || line.starts_with("typedef union")
+            || line.starts_with("union ");
+        if starts_rec && line.contains('{') && !line.contains('}') {
             in_struct = true;
             cur_fields.clear();
-            let parts: Vec<&str> = line.split_whitespace().collect();
-            named_struct = if parts.len() >= 2 && parts[0] == "struct" && is_ident(parts[1]) {
+            cur_field_infos.clear();
+            cur_offset = 0;
+            max_align = 1;
+            has_dtor = false;
+            is_union = line.contains("union");
+            base_class = None;
+            let header = line.split('{').next().unwrap_or(line);
+            if let Some((_, base_part)) = header.split_once(':') {
+                let bname = base_part
+                    .replace("public", "")
+                    .replace("protected", "")
+                    .replace("private", "")
+                    .trim()
+                    .to_string();
+                if !bname.is_empty() {
+                    base_class = Some(bname);
+                }
+            }
+            let clean_hdr = header.split(':').next().unwrap_or(header);
+            let parts: Vec<&str> = clean_hdr.split_whitespace().collect();
+            named_struct = if parts.len() >= 2
+                && matches!(parts[0], "struct" | "class" | "union")
+                && is_ident(parts[1])
+            {
                 parts[1].to_string()
             } else {
                 String::new()
@@ -180,29 +236,90 @@ fn scan_text(text: &str) -> ProjectKnowledge {
         if in_struct {
             if let Some(after_brace) = line.strip_prefix('}') {
                 let tname = after_brace.trim().trim_end_matches(';').trim();
+                let total_size = if is_union {
+                    cur_field_infos.iter().map(|f| f.size_bytes as u64).max().unwrap_or(1)
+                } else {
+                    let a = max_align.max(1) as u64;
+                    (cur_offset + a - 1) & !(a - 1)
+                }.max(1);
+
+                let record_name = if is_ident(tname) {
+                    tname.to_string()
+                } else {
+                    named_struct.clone()
+                };
+
                 if is_ident(tname) && !cur_fields.is_empty() {
                     pk.struct_fields.insert(tname.to_string(), cur_fields.clone());
                 }
                 if !named_struct.is_empty() && !cur_fields.is_empty() {
                     pk.struct_fields.insert(named_struct.clone(), cur_fields.clone());
                 }
+                if !record_name.is_empty() {
+                    let info = RecordInfo {
+                        name: record_name.clone(),
+                        base_class: base_class.clone(),
+                        size_bytes: total_size,
+                        align_bytes: max_align,
+                        has_dtor,
+                        is_union,
+                        fields: cur_field_infos.clone(),
+                    };
+                    pk.record_layouts.insert(record_name, info.clone());
+                    if !named_struct.is_empty() {
+                        pk.record_layouts.insert(named_struct.clone(), info);
+                    }
+                }
                 in_struct = false;
                 continue;
             }
             let clean = line.split("//").next().unwrap_or("").split("/*").next().unwrap_or("").trim();
+            if clean.starts_with('~') {
+                has_dtor = true;
+            }
             if let Some(before_semi) = clean.strip_suffix(';') {
-                // Handle function pointer field `int (*write)(...)` or normal `EcuState cur_state`
                 if let Some(fp_start) = before_semi.find("(*") {
                     if let Some(fp_end) = before_semi[fp_start + 2..].find(')') {
                         let fname = before_semi[fp_start + 2..fp_start + 2 + fp_end].trim();
                         if is_ident(fname) {
+                            let align = 8u32;
+                            let off = if is_union { 0 } else { (cur_offset + 7) & !7 };
+                            if !is_union { cur_offset = off + 8; }
+                            max_align = max_align.max(align);
                             cur_fields.push(fname.to_string());
+                            cur_field_infos.push(FieldInfo {
+                                name: fname.to_string(),
+                                ty: "fn_ptr".to_string(),
+                                offset_bytes: off,
+                                size_bytes: 8,
+                            });
                         }
                     }
                 } else if let Some(last) = before_semi.split_whitespace().last() {
                     let fname = last.trim_start_matches('*').split('[').next().unwrap_or("");
                     if is_ident(fname) {
+                        let fty = before_semi[..before_semi.len().saturating_sub(last.len())].trim();
+                        let is_ptr = last.starts_with('*') || fty.contains('*');
+                        let arr_len = last
+                            .split('[')
+                            .nth(1)
+                            .and_then(|s| s.split(']').next())
+                            .and_then(|s| parse_c_int(s))
+                            .unwrap_or(1)
+                            .max(1) as u32;
+                        let (elem_sz, align) = if is_ptr { (8u32, 8u32) } else { estimate_c_type_size_align(fty) };
+                        let sz = elem_sz.saturating_mul(arr_len);
+                        let a = align.max(1) as u64;
+                        let off = if is_union { 0 } else { (cur_offset + a - 1) & !(a - 1) };
+                        if !is_union { cur_offset = off + sz as u64; }
+                        max_align = max_align.max(align);
                         cur_fields.push(fname.to_string());
+                        cur_field_infos.push(FieldInfo {
+                            name: fname.to_string(),
+                            ty: fty.to_string(),
+                            offset_bytes: off,
+                            size_bytes: sz,
+                        });
                     }
                 }
             }
@@ -219,5 +336,17 @@ fn is_ident(s: &str) -> bool {
             chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
         }
         _ => false,
+    }
+}
+
+fn estimate_c_type_size_align(ty: &str) -> (u32, u32) {
+    let t = ty.replace("const ", "").replace("volatile ", "").trim().to_string();
+    match t.as_str() {
+        "bool" | "_Bool" | "char" | "signed char" | "unsigned char" | "int8_t" | "uint8_t" => (1, 1),
+        "short" | "unsigned short" | "int16_t" | "uint16_t" => (2, 2),
+        "int" | "unsigned" | "unsigned int" | "int32_t" | "uint32_t" | "float" => (4, 4),
+        "long" | "unsigned long" | "long long" | "unsigned long long" | "int64_t" | "uint64_t"
+        | "double" | "size_t" | "ssize_t" | "ptrdiff_t" | "intptr_t" | "uintptr_t" => (8, 8),
+        _ => (8, 8),
     }
 }
