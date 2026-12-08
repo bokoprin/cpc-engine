@@ -8,12 +8,74 @@ use cpg_builder::{
 use rayon::prelude::*;
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// RAII guard that removes temporary files when dropped.
+struct TempFilesGuard(Vec<PathBuf>);
+
+impl Drop for TempFilesGuard {
+    fn drop(&mut self) {
+        for p in &self.0 {
+            let _ = fs::remove_file(p);
+        }
+    }
+}
+
+fn escape_tsv_field(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn is_compiler_wrapper(arg: &str) -> bool {
+    let base = Path::new(arg)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(arg);
+    matches!(base, "ccache" | "sccache" | "distcc" | "icecc")
+}
+
+fn is_compiler_driver(arg: &str) -> bool {
+    let base = Path::new(arg)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(arg);
+    let stem = base.strip_suffix(".exe").unwrap_or(base);
+    matches!(stem, "cc" | "c++" | "gcc" | "g++" | "clang" | "clang++" | "cl")
+        || stem.starts_with("gcc-")
+        || stem.starts_with("g++-")
+        || stem.starts_with("clang-")
+        || stem.starts_with("clang++-")
+        || stem.ends_with("-gcc")
+        || stem.ends_with("-g++")
+        || stem.ends_with("-clang")
+        || stem.ends_with("-clang++")
+        || stem.ends_with("-cc")
+        || stem.ends_with("-c++")
+}
+
+fn is_source_file_arg(arg: &str) -> bool {
+    if arg.starts_with('-') {
+        return false;
+    }
+    matches!(
+        Path::new(arg).extension().and_then(|s| s.to_str()),
+        Some("c" | "cc" | "cpp" | "cxx" | "C" | "m" | "mm")
+    )
+}
 
 /// High-speed native C++ Clang LibTooling binary extractor (`cpg-clang-extract`).
 /// Supports both single-TU extraction (`TuExtractor`) and persistent multi-worker `--batch` mode
@@ -30,65 +92,67 @@ impl ClangNativeExtractor {
     }
 
     pub fn discover() -> PathBuf {
+        let bin_name = if cfg!(windows) {
+            "cpg-clang-extract.exe"
+        } else {
+            "cpg-clang-extract"
+        };
         if let Ok(env_p) = std::env::var("CPG_CLANG_EXTRACT") {
             let p = PathBuf::from(env_p);
-            if p.exists() {
+            if p.is_file() {
                 return fs::canonicalize(&p).unwrap_or(p);
-            }
-        }
-        let candidates = [
-            PathBuf::from("tools/cpg-clang-extract/cpg-clang-extract"),
-            PathBuf::from("./cpg-clang-extract"),
-        ];
-        for c in candidates {
-            if c.exists() {
-                return fs::canonicalize(&c).unwrap_or(c);
             }
         }
         if let Ok(exe) = std::env::current_exe() {
             if let Some(dir) = exe.parent() {
-                let sibling = dir.join("cpg-clang-extract");
-                if sibling.exists() {
+                let sibling = dir.join(bin_name);
+                if sibling.is_file() {
                     return sibling;
                 }
             }
         }
-        PathBuf::from("cpg-clang-extract")
+        let repo_tool = PathBuf::from("tools/cpg-clang-extract").join(bin_name);
+        if repo_tool.is_file() {
+            return fs::canonicalize(&repo_tool).unwrap_or(repo_tool);
+        }
+        PathBuf::from(bin_name)
     }
 
-    fn filter_clang_args(cmd: &CompileCommand) -> Vec<String> {
+    pub fn filter_clang_args(cmd: &CompileCommand) -> Vec<String> {
         let mut out = Vec::new();
         let mut skip_next = false;
         let file_str = cmd.file.to_string_lossy();
-        for (idx, arg) in cmd.arguments.iter().enumerate() {
-            if idx == 0
-                && (arg.ends_with("clang")
-                    || arg.ends_with("clang++")
-                    || arg.ends_with("gcc")
-                    || arg.ends_with("g++")
-                    || arg == "cc"
-                    || arg == "c++")
-            {
-                continue;
+        let mut start_idx = 0usize;
+        if let Some(first) = cmd.arguments.first() {
+            if is_compiler_wrapper(first) {
+                start_idx = 1;
             }
+        }
+        if let Some(driver) = cmd.arguments.get(start_idx) {
+            if is_compiler_driver(driver) {
+                start_idx += 1;
+            }
+        }
+
+        for arg in &cmd.arguments[start_idx..] {
             if skip_next {
                 skip_next = false;
                 continue;
             }
-            if arg == "-o" || arg == "-MF" || arg == "-MT" || arg == "-MQ" {
+            if matches!(arg.as_str(), "-o" | "-MF" | "-MT" | "-MQ") {
                 skip_next = true;
                 continue;
             }
-            if arg == "-c"
-                || arg == "-MD"
-                || arg == "-MMD"
-                || arg == "-MP"
+            if (arg.starts_with("-o") && arg.len() > 2)
+                || (arg.starts_with("-MF") && arg.len() > 3)
+                || (arg.starts_with("-MT") && arg.len() > 3)
+                || (arg.starts_with("-MQ") && arg.len() > 3)
+            {
+                continue;
+            }
+            if matches!(arg.as_str(), "-c" | "-MD" | "-MMD" | "-MP")
                 || arg.as_str() == file_str.as_ref()
-                || (!arg.starts_with('-')
-                    && (arg.ends_with(".c")
-                        || arg.ends_with(".cc")
-                        || arg.ends_with(".cpp")
-                        || arg.ends_with(".cxx")))
+                || is_source_file_arg(arg)
             {
                 continue;
             }
@@ -142,27 +206,32 @@ impl ClangNativeExtractor {
                 .par_chunks(chunk_size)
                 .enumerate()
                 .map(|(w_idx, chunk)| -> Result<Vec<(usize, [u8; 32], TuShard)>> {
+                    let batch_seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
                     let batch_file = std::env::temp_dir()
-                        .join(format!("cpg_batch_{}_{}.tsv", pid, w_idx));
+                        .join(format!("cpg_batch_{}_{}_{}.tsv", pid, w_idx, batch_seq));
+                    let mut guard = TempFilesGuard(vec![batch_file.clone()]);
                     let mut job_outputs: Vec<(usize, [u8; 32], PathBuf)> =
                         Vec::with_capacity(chunk.len());
                     {
                         let mut bw = BufWriter::new(File::create(&batch_file)?);
                         for &(tu_idx, digest) in chunk {
                             let cmd = &commands[tu_idx];
+                            let shard_seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
                             let out_tmp = std::env::temp_dir().join(format!(
-                                "cpg_bsh_{}_{}_{}.tushard",
-                                pid, w_idx, tu_idx
+                                "cpg_bsh_{}_{}_{}_{}.tushard",
+                                pid, w_idx, tu_idx, shard_seq
                             ));
+                            guard.0.push(out_tmp.clone());
                             write!(
                                 bw,
-                                "{}\t{}\t{}",
+                                "{}\t{}\t{}\t{}",
                                 tu_idx,
-                                cmd.file.display(),
-                                out_tmp.display()
+                                escape_tsv_field(&cmd.file.to_string_lossy()),
+                                escape_tsv_field(&out_tmp.to_string_lossy()),
+                                escape_tsv_field(&cmd.directory.to_string_lossy()),
                             )?;
                             for a in Self::filter_clang_args(cmd) {
-                                write!(bw, "\t{}", a)?;
+                                write!(bw, "\t{}", escape_tsv_field(&a))?;
                             }
                             writeln!(bw)?;
                             job_outputs.push((tu_idx, digest, out_tmp));
@@ -170,29 +239,31 @@ impl ClangNativeExtractor {
                         bw.flush()?;
                     }
 
-                    let status = Command::new(&self.extractor_bin)
+                    let output = Command::new(&self.extractor_bin)
                         .arg("--batch")
                         .arg(&batch_file)
-                        .status()
+                        .output()
                         .with_context(|| {
                             format!(
                                 "failed to execute batch worker {}",
                                 self.extractor_bin.display()
                             )
                         })?;
-                    let _ = fs::remove_file(&batch_file);
-                    if !status.success() {
-                        for (_, _, p) in &job_outputs {
-                            let _ = fs::remove_file(p);
-                        }
-                        bail!("cpg-clang-extract --batch exited with {}", status);
+                    if !output.status.success() {
+                        let stderr = String::from_utf8_lossy(&output.stderr);
+                        bail!(
+                            "cpg-clang-extract --batch exited with {}: {}",
+                            output.status,
+                            stderr.trim()
+                        );
                     }
 
                     let mut out_shards = Vec::with_capacity(job_outputs.len());
                     for (tu_idx, digest, out_tmp) in job_outputs {
-                        let f = File::open(&out_tmp)?;
+                        let f = File::open(&out_tmp).with_context(|| {
+                            format!("missing batch output shard {}", out_tmp.display())
+                        })?;
                         let shard = read_tushard_stream(BufReader::with_capacity(256 * 1024, f))?;
-                        let _ = fs::remove_file(&out_tmp);
                         disk_cache.save(&digest, &shard)?;
                         out_shards.push((tu_idx, digest, shard));
                     }
@@ -207,7 +278,11 @@ impl ClangNativeExtractor {
             }
         }
 
-        let shards: Vec<TuShard> = results.into_iter().map(|o| o.unwrap()).collect();
+        let shards: Vec<TuShard> = results
+            .into_iter()
+            .enumerate()
+            .map(|(i, o)| o.with_context(|| format!("missing extracted shard for TU {}", i)))
+            .collect::<Result<Vec<_>>>()?;
         Ok((shards, hits, miss_count, t0.elapsed()))
     }
 }
@@ -227,6 +302,7 @@ impl TuExtractor for ClangNativeExtractor {
             tu_index,
             seq
         ));
+        let _guard = TempFilesGuard(vec![tmp_path.clone()]);
 
         let mut proc = Command::new(&self.extractor_bin);
         if cmd.directory.exists() {
@@ -240,7 +316,7 @@ impl TuExtractor for ClangNativeExtractor {
             proc.arg(a);
         }
 
-        let status = proc.status().with_context(|| {
+        let output = proc.output().with_context(|| {
             format!(
                 "failed to execute native Clang extractor `{}` on {}",
                 self.extractor_bin.display(),
@@ -248,18 +324,18 @@ impl TuExtractor for ClangNativeExtractor {
             )
         })?;
 
-        if !status.success() {
-            let _ = fs::remove_file(&tmp_path);
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
             bail!(
-                "cpg-clang-extract exited with {} for {}",
-                status,
-                cmd.file.display()
+                "cpg-clang-extract exited with {} for {}: {}",
+                output.status,
+                cmd.file.display(),
+                stderr.trim()
             );
         }
 
         let file = File::open(&tmp_path)?;
         let shard = read_tushard_stream(BufReader::with_capacity(256 * 1024, file))?;
-        let _ = fs::remove_file(&tmp_path);
         Ok(shard)
     }
 }

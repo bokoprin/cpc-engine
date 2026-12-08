@@ -2,9 +2,11 @@
 //! + Interval Abstract Interpretation for mathematical path feasibility (`SAT` / `UNSAT`).
 
 #[cfg(feature = "z3-ffi")]
+use std::cell::RefCell;
+#[cfg(feature = "z3-ffi")]
 use std::ffi::CString;
 #[cfg(feature = "z3-ffi")]
-use std::os::raw::{c_char, c_int, c_void};
+use std::os::raw::{c_char, c_int, c_uint, c_void};
 
 #[cfg(feature = "z3-ffi")]
 #[repr(C)]
@@ -26,10 +28,13 @@ extern "C" {
     fn Z3_mk_solver(ctx: *mut c_void) -> *mut c_void;
     fn Z3_solver_inc_ref(ctx: *mut c_void, s: *mut c_void);
     fn Z3_solver_dec_ref(ctx: *mut c_void, s: *mut c_void);
+    fn Z3_solver_push(ctx: *mut c_void, s: *mut c_void);
+    fn Z3_solver_pop(ctx: *mut c_void, s: *mut c_void, n: c_uint);
     fn Z3_mk_int_sort(ctx: *mut c_void) -> *mut c_void;
     fn Z3_mk_string_symbol(ctx: *mut c_void, s: *const c_char) -> *mut c_void;
     fn Z3_mk_const(ctx: *mut c_void, s: *mut c_void, ty: *mut c_void) -> *mut c_void;
     fn Z3_mk_int64(ctx: *mut c_void, v: i64, ty: *mut c_void) -> *mut c_void;
+    fn Z3_mk_sub(ctx: *mut c_void, num_args: c_uint, args: *const *mut c_void) -> *mut c_void;
     fn Z3_mk_lt(ctx: *mut c_void, t1: *mut c_void, t2: *mut c_void) -> *mut c_void;
     fn Z3_mk_le(ctx: *mut c_void, t1: *mut c_void, t2: *mut c_void) -> *mut c_void;
     fn Z3_mk_gt(ctx: *mut c_void, t1: *mut c_void, t2: *mut c_void) -> *mut c_void;
@@ -40,6 +45,52 @@ extern "C" {
     fn Z3_solver_check(ctx: *mut c_void, s: *mut c_void) -> c_int;
 }
 
+#[cfg(feature = "z3-ffi")]
+struct ThreadLocalZ3 {
+    ctx: *mut c_void,
+    solver: *mut c_void,
+    int_sort: *mut c_void,
+}
+
+#[cfg(feature = "z3-ffi")]
+impl ThreadLocalZ3 {
+    unsafe fn new() -> Self {
+        let cfg = Z3_mk_config();
+        let k_to = CString::new("timeout").unwrap();
+        let v_to = CString::new("50").unwrap();
+        Z3_set_param_value(cfg, k_to.as_ptr(), v_to.as_ptr());
+        let ctx = Z3_mk_context(cfg);
+        Z3_del_config(cfg);
+        let solver = Z3_mk_solver(ctx);
+        Z3_solver_inc_ref(ctx, solver);
+        let int_sort = Z3_mk_int_sort(ctx);
+        Self { ctx, solver, int_sort }
+    }
+}
+
+#[cfg(feature = "z3-ffi")]
+impl Drop for ThreadLocalZ3 {
+    fn drop(&mut self) {
+        unsafe {
+            Z3_solver_dec_ref(self.ctx, self.solver);
+            Z3_del_context(self.ctx);
+        }
+    }
+}
+
+#[cfg(feature = "z3-ffi")]
+thread_local! {
+    static Z3_TLS: RefCell<Option<ThreadLocalZ3>> = const { RefCell::new(None) };
+}
+
+#[cfg(feature = "z3-ffi")]
+fn sanitize_c_name(name: &str) -> CString {
+    CString::new(name).unwrap_or_else(|_| {
+        let cleaned: String = name.chars().map(|c| if c == '\0' { '_' } else { c }).collect();
+        CString::new(cleaned).expect("cleaned CString has no NUL bytes")
+    })
+}
+
 /// Abstract numerical interval `[lo, hi]`.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct Interval {
@@ -48,7 +99,8 @@ pub struct Interval {
 }
 
 impl Interval {
-    pub const TOP: Self = Self { lo: i64::MIN / 2, hi: i64::MAX / 2 };
+    pub const TOP: Self = Self { lo: i64::MIN, hi: i64::MAX };
+    pub const EMPTY: Self = Self { lo: 1, hi: 0 };
 
     pub const fn singleton(v: i64) -> Self {
         Self { lo: v, hi: v }
@@ -59,11 +111,25 @@ impl Interval {
     }
 
     pub fn refine_lt(self, bound: i64) -> Self {
-        Self { lo: self.lo, hi: self.hi.min(bound.saturating_sub(1)) }
+        if bound == i64::MIN {
+            return Self::EMPTY;
+        }
+        Self { lo: self.lo, hi: self.hi.min(bound - 1) }
+    }
+
+    pub fn refine_gt(self, bound: i64) -> Self {
+        if bound == i64::MAX {
+            return Self::EMPTY;
+        }
+        Self { lo: self.lo.max(bound + 1), hi: self.hi }
     }
 
     pub fn refine_ge(self, bound: i64) -> Self {
         Self { lo: self.lo.max(bound), hi: self.hi }
+    }
+
+    pub fn refine_le(self, bound: i64) -> Self {
+        Self { lo: self.lo, hi: self.hi.min(bound) }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -103,7 +169,7 @@ pub enum FeasibilityResult {
 
 /// Stage-2 multi-variable path feasibility checker:
 /// 1. Runs exact Difference-Bound Matrix (Zone) closure in O(V^3) to detect UNSAT relational cycles.
-/// 2. When `z3-ffi` feature is enabled, invokes Z3 LIA solver with a 50ms timeout.
+/// 2. When `z3-ffi` feature is enabled, invokes a reused thread-local Z3 LIA solver with a 50ms timeout.
 pub fn check_path_feasible(constraints: &[RelConstraint]) -> FeasibilityResult {
     if constraints.is_empty() {
         return FeasibilityResult::Sat;
@@ -139,61 +205,67 @@ pub fn check_path_feasible(constraints: &[RelConstraint]) -> FeasibilityResult {
     }
 
     #[cfg(feature = "z3-ffi")]
-    unsafe {
-        let cfg = Z3_mk_config();
-        let k_to = CString::new("timeout").unwrap();
-        let v_to = CString::new("50").unwrap();
-        Z3_set_param_value(cfg, k_to.as_ptr(), v_to.as_ptr());
-        let ctx = Z3_mk_context(cfg);
-        Z3_del_config(cfg);
-        let solver = Z3_mk_solver(ctx);
-        Z3_solver_inc_ref(ctx, solver);
-        let int_sort = Z3_mk_int_sort(ctx);
+    {
+        return Z3_TLS.with(|cell| unsafe {
+            let mut slot = cell.borrow_mut();
+            let z3 = slot.get_or_insert_with(|| ThreadLocalZ3::new());
+            let ctx = z3.ctx;
+            let solver = z3.solver;
+            let int_sort = z3.int_sort;
 
-        let mut vars: rustc_hash::FxHashMap<&str, *mut c_void> = rustc_hash::FxHashMap::default();
-        let mut get_var = |name: &str| -> *mut c_void {
-            if let Some(&v) = vars.get(name) {
-                return v;
-            }
-            let cs = CString::new(name).unwrap();
-            let sym = Z3_mk_string_symbol(ctx, cs.as_ptr());
-            let c = Z3_mk_const(ctx, sym, int_sort);
-            vars.insert(name, c);
-            c
-        };
+            Z3_solver_push(ctx, solver);
 
-        for c in constraints {
-            let expr = match c {
-                RelConstraint::VarLtConst(v, k) => Z3_mk_lt(ctx, get_var(v), Z3_mk_int64(ctx, *k, int_sort)),
-                RelConstraint::VarLeConst(v, k) => Z3_mk_le(ctx, get_var(v), Z3_mk_int64(ctx, *k, int_sort)),
-                RelConstraint::VarGtConst(v, k) => Z3_mk_gt(ctx, get_var(v), Z3_mk_int64(ctx, *k, int_sort)),
-                RelConstraint::VarGeConst(v, k) => Z3_mk_ge(ctx, get_var(v), Z3_mk_int64(ctx, *k, int_sort)),
-                RelConstraint::VarEqConst(v, k) => Z3_mk_eq(ctx, get_var(v), Z3_mk_int64(ctx, *k, int_sort)),
-                RelConstraint::VarNeConst(v, k) => {
-                    let eq = Z3_mk_eq(ctx, get_var(v), Z3_mk_int64(ctx, *k, int_sort));
-                    Z3_mk_not(ctx, eq)
+            let mut vars: rustc_hash::FxHashMap<&str, *mut c_void> =
+                rustc_hash::FxHashMap::default();
+            let mut get_var = |name: &str| -> *mut c_void {
+                if let Some(&v) = vars.get(name) {
+                    return v;
                 }
-                RelConstraint::VarSubVarLe(l, r, b) => {
-                    let lv = get_var(l);
-                    let rv = get_var(r);
-                    if *b == -1 {
-                        Z3_mk_lt(ctx, lv, rv)
-                    } else {
-                        Z3_mk_le(ctx, lv, rv)
-                    }
-                }
+                let cs = sanitize_c_name(name);
+                let sym = Z3_mk_string_symbol(ctx, cs.as_ptr());
+                let c = Z3_mk_const(ctx, sym, int_sort);
+                vars.insert(name, c);
+                c
             };
-            Z3_solver_assert(ctx, solver, expr);
-        }
 
-        let res = Z3_solver_check(ctx, solver);
-        Z3_solver_dec_ref(ctx, solver);
-        Z3_del_context(ctx);
-        return match res {
-            x if x == Z3Lbool::False as c_int => FeasibilityResult::Unsat,
-            x if x == Z3Lbool::True as c_int => FeasibilityResult::Sat,
-            _ => FeasibilityResult::Unknown,
-        };
+            for c in constraints {
+                let expr = match c {
+                    RelConstraint::VarLtConst(v, k) => {
+                        Z3_mk_lt(ctx, get_var(v), Z3_mk_int64(ctx, *k, int_sort))
+                    }
+                    RelConstraint::VarLeConst(v, k) => {
+                        Z3_mk_le(ctx, get_var(v), Z3_mk_int64(ctx, *k, int_sort))
+                    }
+                    RelConstraint::VarGtConst(v, k) => {
+                        Z3_mk_gt(ctx, get_var(v), Z3_mk_int64(ctx, *k, int_sort))
+                    }
+                    RelConstraint::VarGeConst(v, k) => {
+                        Z3_mk_ge(ctx, get_var(v), Z3_mk_int64(ctx, *k, int_sort))
+                    }
+                    RelConstraint::VarEqConst(v, k) => {
+                        Z3_mk_eq(ctx, get_var(v), Z3_mk_int64(ctx, *k, int_sort))
+                    }
+                    RelConstraint::VarNeConst(v, k) => {
+                        let eq = Z3_mk_eq(ctx, get_var(v), Z3_mk_int64(ctx, *k, int_sort));
+                        Z3_mk_not(ctx, eq)
+                    }
+                    RelConstraint::VarSubVarLe(l, r, b) => {
+                        let args = [get_var(l), get_var(r)];
+                        let diff = Z3_mk_sub(ctx, 2, args.as_ptr());
+                        Z3_mk_le(ctx, diff, Z3_mk_int64(ctx, *b, int_sort))
+                    }
+                };
+                Z3_solver_assert(ctx, solver, expr);
+            }
+
+            let res = Z3_solver_check(ctx, solver);
+            Z3_solver_pop(ctx, solver, 1);
+            match res {
+                x if x == Z3Lbool::False as c_int => FeasibilityResult::Unsat,
+                x if x == Z3Lbool::True as c_int => FeasibilityResult::Sat,
+                _ => FeasibilityResult::Unknown,
+            }
+        });
     }
 
     #[cfg(not(feature = "z3-ffi"))]
@@ -210,65 +282,61 @@ pub fn z3_check_feasible(constraints: &[LinearConstraint]) -> bool {
         return true;
     }
     #[cfg(feature = "z3-ffi")]
-    unsafe {
-        let cfg = Z3_mk_config();
-        let k_to = CString::new("timeout").unwrap();
-        let v_to = CString::new("50").unwrap();
-        Z3_set_param_value(cfg, k_to.as_ptr(), v_to.as_ptr());
+    {
+        return Z3_TLS.with(|cell| unsafe {
+            let mut slot = cell.borrow_mut();
+            let z3 = slot.get_or_insert_with(|| ThreadLocalZ3::new());
+            let ctx = z3.ctx;
+            let solver = z3.solver;
+            let int_sort = z3.int_sort;
 
-        let ctx = Z3_mk_context(cfg);
-        Z3_del_config(cfg);
-        let solver = Z3_mk_solver(ctx);
-        Z3_solver_inc_ref(ctx, solver);
+            Z3_solver_push(ctx, solver);
 
-        let int_sort = Z3_mk_int_sort(ctx);
-        let x_name = CString::new("x").unwrap();
-        let x_sym = Z3_mk_string_symbol(ctx, x_name.as_ptr());
-        let x = Z3_mk_const(ctx, x_sym, int_sort);
+            let x_name = CString::new("x").unwrap();
+            let x_sym = Z3_mk_string_symbol(ctx, x_name.as_ptr());
+            let x = Z3_mk_const(ctx, x_sym, int_sort);
 
-        for &c in constraints {
-            let expr = match c {
-                LinearConstraint::Lt(v) => Z3_mk_lt(ctx, x, Z3_mk_int64(ctx, v, int_sort)),
-                LinearConstraint::Le(v) => Z3_mk_le(ctx, x, Z3_mk_int64(ctx, v, int_sort)),
-                LinearConstraint::Gt(v) => Z3_mk_gt(ctx, x, Z3_mk_int64(ctx, v, int_sort)),
-                LinearConstraint::Ge(v) => Z3_mk_ge(ctx, x, Z3_mk_int64(ctx, v, int_sort)),
-                LinearConstraint::Eq(v) => Z3_mk_eq(ctx, x, Z3_mk_int64(ctx, v, int_sort)),
-                LinearConstraint::Ne(v) => {
-                    let eq = Z3_mk_eq(ctx, x, Z3_mk_int64(ctx, v, int_sort));
-                    Z3_mk_not(ctx, eq)
-                }
-            };
-            Z3_solver_assert(ctx, solver, expr);
-        }
+            for &c in constraints {
+                let expr = match c {
+                    LinearConstraint::Lt(v) => Z3_mk_lt(ctx, x, Z3_mk_int64(ctx, v, int_sort)),
+                    LinearConstraint::Le(v) => Z3_mk_le(ctx, x, Z3_mk_int64(ctx, v, int_sort)),
+                    LinearConstraint::Gt(v) => Z3_mk_gt(ctx, x, Z3_mk_int64(ctx, v, int_sort)),
+                    LinearConstraint::Ge(v) => Z3_mk_ge(ctx, x, Z3_mk_int64(ctx, v, int_sort)),
+                    LinearConstraint::Eq(v) => Z3_mk_eq(ctx, x, Z3_mk_int64(ctx, v, int_sort)),
+                    LinearConstraint::Ne(v) => {
+                        let eq = Z3_mk_eq(ctx, x, Z3_mk_int64(ctx, v, int_sort));
+                        Z3_mk_not(ctx, eq)
+                    }
+                };
+                Z3_solver_assert(ctx, solver, expr);
+            }
 
-        let res = Z3_solver_check(ctx, solver);
-        Z3_solver_dec_ref(ctx, solver);
-        Z3_del_context(ctx);
-        return res != (Z3Lbool::False as c_int);
+            let res = Z3_solver_check(ctx, solver);
+            Z3_solver_pop(ctx, solver, 1);
+            res != (Z3Lbool::False as c_int)
+        });
     }
 
     #[cfg(not(feature = "z3-ffi"))]
     {
-        let mut lo = i64::MIN / 2;
-        let mut hi = i64::MAX / 2;
+        let mut iv = Interval::TOP;
         let mut neqs: Vec<i64> = Vec::new();
         for &c in constraints {
             match c {
-                LinearConstraint::Lt(v) => hi = hi.min(v.saturating_sub(1)),
-                LinearConstraint::Le(v) => hi = hi.min(v),
-                LinearConstraint::Gt(v) => lo = lo.max(v.saturating_add(1)),
-                LinearConstraint::Ge(v) => lo = lo.max(v),
+                LinearConstraint::Lt(v) => iv = iv.refine_lt(v),
+                LinearConstraint::Le(v) => iv = iv.refine_le(v),
+                LinearConstraint::Gt(v) => iv = iv.refine_gt(v),
+                LinearConstraint::Ge(v) => iv = iv.refine_ge(v),
                 LinearConstraint::Eq(v) => {
-                    lo = lo.max(v);
-                    hi = hi.min(v);
+                    iv = iv.refine_ge(v).refine_le(v);
                 }
                 LinearConstraint::Ne(v) => neqs.push(v),
             }
+            if iv.is_empty() {
+                return false;
+            }
         }
-        if lo > hi {
-            return false;
-        }
-        if lo == hi && neqs.contains(&lo) {
+        if iv.lo == iv.hi && neqs.contains(&iv.lo) {
             return false;
         }
         true
@@ -296,5 +364,30 @@ mod tests {
             LinearConstraint::Gt(0),
             LinearConstraint::Eq(0),
         ]));
+    }
+
+    #[test]
+    fn interval_handles_extreme_i64_bounds_and_rel_offset() {
+        assert!(z3_check_feasible(&[LinearConstraint::Eq(i64::MAX)]));
+        assert!(z3_check_feasible(&[LinearConstraint::Eq(i64::MIN)]));
+        assert!(!z3_check_feasible(&[LinearConstraint::Lt(i64::MIN)]));
+        assert!(!z3_check_feasible(&[LinearConstraint::Gt(i64::MAX)]));
+
+        // l - r <= 5 AND r - l <= -6 -> 0 <= -1 -> UNSAT
+        assert_eq!(
+            check_path_feasible(&[
+                RelConstraint::VarSubVarLe("l".into(), "r".into(), 5),
+                RelConstraint::VarSubVarLe("r".into(), "l".into(), -6),
+            ]),
+            FeasibilityResult::Unsat
+        );
+        // l - r <= 5 AND r - l <= -5 -> l - r == 5 -> SAT
+        assert_eq!(
+            check_path_feasible(&[
+                RelConstraint::VarSubVarLe("l".into(), "r".into(), 5),
+                RelConstraint::VarSubVarLe("r".into(), "l".into(), -5),
+            ]),
+            FeasibilityResult::Sat
+        );
     }
 }

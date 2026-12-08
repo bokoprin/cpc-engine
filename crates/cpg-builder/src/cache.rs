@@ -4,18 +4,25 @@ use crate::shard::{
     LockEventMeta, PathCondMeta, PtrConstraint, RaiiDtorMeta, SwitchCaseMeta, SymbolUsrMeta,
     TuShard, TypeLayoutMeta,
 };
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{ensure, Context, Result};
 use blake3::Hasher;
 use cpg_core::{Span, SymbolId};
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
+use serde::Deserialize;
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 pub const SHARD_MAGIC: [u8; 8] = *b"TUSHARD4";
+
+const MAX_TU_NAME_BYTES: usize = 1024 * 1024;
+const MAX_SHARD_LAYERS: usize = 1024;
+const MAX_SHARD_VEC_BYTES: usize = 512 * 1024 * 1024;
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone)]
 pub struct CompileCommand {
@@ -28,131 +35,37 @@ pub trait TuExtractor: Sync {
     fn extract(&self, cmd: &CompileCommand, tu_index: usize) -> Result<TuShard>;
 }
 
-/// Fast zero-dependency parser for `compile_commands.json` (supports both `arguments` and `command`).
+#[derive(Deserialize)]
+struct RawCompileCommand {
+    #[serde(default)]
+    directory: String,
+    #[serde(default)]
+    file: String,
+    #[serde(default)]
+    arguments: Vec<String>,
+    #[serde(default)]
+    command: Option<String>,
+}
+
+/// Standards-compliant parser for `compile_commands.json` (supports UTF-8, `\uXXXX`, `arguments`, and `command`).
 pub fn parse_compile_commands(json_str: &str) -> Result<Vec<CompileCommand>> {
-    let bytes = json_str.as_bytes();
-    let mut i = 0usize;
-    let mut out = Vec::new();
-
-    fn skip_ws(b: &[u8], i: &mut usize) {
-        while *i < b.len() && b[*i].is_ascii_whitespace() {
-            *i += 1;
-        }
-    }
-
-    fn parse_str(b: &[u8], i: &mut usize) -> Result<String> {
-        skip_ws(b, i);
-        ensure!(*i < b.len() && b[*i] == b'"', "expected '\"' in JSON");
-        *i += 1;
-        let mut s = String::new();
-        while *i < b.len() {
-            let c = b[*i];
-            *i += 1;
-            if c == b'"' {
-                return Ok(s);
-            }
-            if c == b'\\' && *i < b.len() {
-                let esc = b[*i];
-                *i += 1;
-                match esc {
-                    b'"' => s.push('"'),
-                    b'\\' => s.push('\\'),
-                    b'/' => s.push('/'),
-                    b'n' => s.push('\n'),
-                    b'r' => s.push('\r'),
-                    b't' => s.push('\t'),
-                    other => s.push(other as char),
-                }
-            } else {
-                s.push(c as char);
-            }
-        }
-        bail!("unterminated JSON string")
-    }
-
-    skip_ws(bytes, &mut i);
-    ensure!(i < bytes.len() && bytes[i] == b'[', "expected '['");
-    i += 1;
-
-    loop {
-        skip_ws(bytes, &mut i);
-        if i >= bytes.len() || bytes[i] == b']' {
-            break;
-        }
-        ensure!(bytes[i] == b'{', "expected '{{'");
-        i += 1;
-
-        let mut dir = PathBuf::new();
-        let mut file = PathBuf::new();
-        let mut args: Vec<String> = Vec::new();
-
-        loop {
-            skip_ws(bytes, &mut i);
-            if i < bytes.len() && bytes[i] == b'}' {
-                i += 1;
-                break;
-            }
-            let key = parse_str(bytes, &mut i)?;
-            skip_ws(bytes, &mut i);
-            ensure!(i < bytes.len() && bytes[i] == b':', "expected ':'");
-            i += 1;
-            skip_ws(bytes, &mut i);
-
-            match key.as_str() {
-                "directory" => dir = PathBuf::from(parse_str(bytes, &mut i)?),
-                "file" => file = PathBuf::from(parse_str(bytes, &mut i)?),
-                "command" => {
-                    let cmd = parse_str(bytes, &mut i)?;
-                    if args.is_empty() {
-                        args = split_shell_command(&cmd);
-                    }
-                }
-                "arguments" => {
-                    ensure!(i < bytes.len() && bytes[i] == b'[', "expected '['");
-                    i += 1;
-                    args.clear();
-                    loop {
-                        skip_ws(bytes, &mut i);
-                        if i < bytes.len() && bytes[i] == b']' {
-                            i += 1;
-                            break;
-                        }
-                        args.push(parse_str(bytes, &mut i)?);
-                        skip_ws(bytes, &mut i);
-                        if i < bytes.len() && bytes[i] == b',' {
-                            i += 1;
-                        }
-                    }
-                }
-                _ => {
-                    if i < bytes.len() && bytes[i] == b'"' {
-                        let _ = parse_str(bytes, &mut i)?;
-                    } else {
-                        while i < bytes.len() && bytes[i] != b',' && bytes[i] != b'}' {
-                            i += 1;
-                        }
-                    }
-                }
-            }
-
-            skip_ws(bytes, &mut i);
-            if i < bytes.len() && bytes[i] == b',' {
-                i += 1;
-            }
-        }
-
+    let raw: Vec<RawCompileCommand> =
+        serde_json::from_str(json_str).context("failed to parse compile_commands.json")?;
+    let mut out = Vec::with_capacity(raw.len());
+    for entry in raw {
+        let arguments = if !entry.arguments.is_empty() {
+            entry.arguments
+        } else if let Some(cmd) = entry.command {
+            split_shell_command(&cmd)
+        } else {
+            Vec::new()
+        };
         out.push(CompileCommand {
-            directory: dir,
-            file,
-            arguments: args,
+            directory: PathBuf::from(entry.directory),
+            file: PathBuf::from(entry.file),
+            arguments,
         });
-
-        skip_ws(bytes, &mut i);
-        if i < bytes.len() && bytes[i] == b',' {
-            i += 1;
-        }
     }
-
     Ok(out)
 }
 
@@ -185,17 +98,25 @@ impl TuCache {
             if expect_inc {
                 inc_dirs.push(resolve_rel(&cmd.directory, Path::new(arg)));
                 expect_inc = false;
-            } else if arg == "-I" || arg == "-isystem" {
+            } else if matches!(arg.as_str(), "-I" | "-isystem" | "-iquote" | "-idirafter") {
                 expect_inc = true;
-            } else if let Some(dir) = arg.strip_prefix("-I") {
+            } else if let Some(dir) = arg
+                .strip_prefix("-I")
+                .or_else(|| arg.strip_prefix("-isystem"))
+                .or_else(|| arg.strip_prefix("-iquote"))
+                .or_else(|| arg.strip_prefix("-idirafter"))
+            {
                 if !dir.is_empty() {
                     inc_dirs.push(resolve_rel(&cmd.directory, Path::new(dir)));
                 }
             }
         }
         if cmd.file.exists() {
+            hasher.update(&[1]);
             let mut visited = FxHashSet::default();
             hash_file_with_includes(&cmd.file, &inc_dirs, 0, &mut visited, &mut hasher)?;
+        } else {
+            hasher.update(&[0]);
         }
         Ok(*hasher.finalize().as_bytes())
     }
@@ -209,13 +130,19 @@ impl TuCache {
     }
 }
 
-/// Reads a v2 `.tushard` binary stream (produced by either `TuDiskCache::save` or C++ `cpg-clang-extract`).
+/// Reads a v4 `.tushard` binary stream (produced by either `TuDiskCache::save` or C++ `cpg-clang-extract`).
 pub fn read_tushard_stream<R: Read>(mut r: R) -> Result<TuShard> {
     let mut magic = [0u8; 8];
     r.read_exact(&mut magic)?;
-    ensure!(magic == SHARD_MAGIC, "invalid .tushard v2 magic");
+    ensure!(magic == SHARD_MAGIC, "invalid .tushard v4 magic");
 
     let tu_name_len = read_u32(&mut r)? as usize;
+    ensure!(
+        tu_name_len <= MAX_TU_NAME_BYTES,
+        "tu_name length {} exceeds limit {}",
+        tu_name_len,
+        MAX_TU_NAME_BYTES
+    );
     let mut name_buf = vec![0u8; tu_name_len];
     r.read_exact(&mut name_buf)?;
     let tu_name = String::from_utf8(name_buf)?;
@@ -229,6 +156,12 @@ pub fn read_tushard_stream<R: Read>(mut r: R) -> Result<TuShard> {
     let node_span: Vec<Span> = read_pod_vec(&mut r)?;
 
     let num_layers = read_u32(&mut r)? as usize;
+    ensure!(
+        num_layers <= MAX_SHARD_LAYERS,
+        "num_layers {} exceeds limit {}",
+        num_layers,
+        MAX_SHARD_LAYERS
+    );
     let mut edges = Vec::with_capacity(num_layers);
     for _ in 0..num_layers {
         let layer_id = read_u32(&mut r)?;
@@ -279,7 +212,7 @@ pub fn read_tushard_stream<R: Read>(mut r: R) -> Result<TuShard> {
 
 pub fn write_tushard_stream<W: Write>(mut w: W, shard: &TuShard) -> Result<()> {
     w.write_all(&SHARD_MAGIC)?;
-    write_u32(&mut w, shard.tu_name.len() as u32)?;
+    write_u32(&mut w, u32::try_from(shard.tu_name.len()).context("tu_name exceeds u32::MAX")?)?;
     w.write_all(shard.tu_name.as_bytes())?;
 
     write_pod_slice(&mut w, &shard.str_offsets)?;
@@ -290,7 +223,7 @@ pub fn write_tushard_stream<W: Write>(mut w: W, shard: &TuShard) -> Result<()> {
     write_pod_slice(&mut w, &shard.node_type)?;
     write_pod_slice(&mut w, &shard.node_span)?;
 
-    write_u32(&mut w, shard.edges.len() as u32)?;
+    write_u32(&mut w, u32::try_from(shard.edges.len()).context("edges layers exceed u32::MAX")?)?;
     for (layer_id, pairs) in &shard.edges {
         write_u32(&mut w, *layer_id)?;
         let raw: Vec<[u32; 2]> = pairs.iter().map(|&(a, b)| [a, b]).collect();
@@ -349,12 +282,27 @@ impl TuDiskCache {
 
     pub fn save(&self, digest: &[u8; 32], shard: &TuShard) -> Result<()> {
         let path = self.shard_path(digest);
-        let tmp = path.with_extension("tushard.tmp");
-        {
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let file_name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("shard");
+        let tmp = self
+            .cache_dir
+            .join(format!("{}.{}.{}.tmp", file_name, std::process::id(), seq));
+        let write_res = (|| -> Result<()> {
             let w = BufWriter::with_capacity(256 * 1024, File::create(&tmp)?);
             write_tushard_stream(w, shard)?;
+            Ok(())
+        })();
+        if let Err(e) = write_res {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
         }
-        fs::rename(&tmp, &path)?;
+        if let Err(e) = fs::rename(&tmp, &path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e.into());
+        }
         Ok(())
     }
 }
@@ -447,13 +395,23 @@ fn write_u32<W: Write>(w: &mut W, v: u32) -> Result<()> {
 }
 
 fn write_pod_slice<W: Write, T: bytemuck::Pod>(w: &mut W, slice: &[T]) -> Result<()> {
-    write_u32(w, slice.len() as u32)?;
+    let len = u32::try_from(slice.len()).context("POD slice length exceeds u32::MAX")?;
+    write_u32(w, len)?;
     w.write_all(bytemuck::cast_slice(slice))?;
     Ok(())
 }
 
 fn read_pod_vec<R: Read, T: bytemuck::Pod>(r: &mut R) -> Result<Vec<T>> {
     let len = read_u32(r)? as usize;
+    let byte_len = len
+        .checked_mul(std::mem::size_of::<T>())
+        .context("POD vec byte length overflow")?;
+    ensure!(
+        byte_len <= MAX_SHARD_VEC_BYTES,
+        "POD vec byte size {} exceeds limit {}",
+        byte_len,
+        MAX_SHARD_VEC_BYTES
+    );
     let mut vec = vec![T::zeroed(); len];
     r.read_exact(bytemuck::cast_slice_mut(&mut vec))?;
     Ok(vec)
@@ -578,7 +536,13 @@ fn hash_file_with_includes(
             if let Some(ref pdir) = parent_dir {
                 let candidate = pdir.join(hdr_name);
                 if candidate.is_file() {
-                    let _ = hash_file_with_includes(&candidate, inc_dirs, depth + 1, visited, hasher);
+                    if hash_file_with_includes(&candidate, inc_dirs, depth + 1, visited, hasher)
+                        .is_err()
+                    {
+                        hasher.update(b"<include-read-error>");
+                        hasher.update(candidate.to_string_lossy().as_bytes());
+                        hasher.update(&[0]);
+                    }
                     continue;
                 }
             }
@@ -586,7 +550,13 @@ fn hash_file_with_includes(
         for dir in inc_dirs {
             let candidate = dir.join(hdr_name);
             if candidate.is_file() {
-                let _ = hash_file_with_includes(&candidate, inc_dirs, depth + 1, visited, hasher);
+                if hash_file_with_includes(&candidate, inc_dirs, depth + 1, visited, hasher)
+                    .is_err()
+                {
+                    hasher.update(b"<include-read-error>");
+                    hasher.update(candidate.to_string_lossy().as_bytes());
+                    hasher.update(&[0]);
+                }
                 break;
             }
         }

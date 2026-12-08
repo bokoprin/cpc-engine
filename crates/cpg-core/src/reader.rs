@@ -65,14 +65,20 @@ impl MmapGraph {
             mmap.len()
         );
 
-        let st_off = header.section_table_offset as usize;
-        let st_bytes = header.num_sections as usize * std::mem::size_of::<SectionEntry>();
+        let st_off = usize::try_from(header.section_table_offset)
+            .context("section table offset overflow")?;
+        let st_bytes = (header.num_sections as usize)
+            .checked_mul(std::mem::size_of::<SectionEntry>())
+            .context("section table size overflow")?;
+        let st_end = st_off
+            .checked_add(st_bytes)
+            .context("section table end overflow")?;
         ensure!(
-            st_off % ALIGN == 0 && st_off + st_bytes <= mmap.len(),
+            st_off % ALIGN == 0 && st_end <= mmap.len(),
             "section table out of bounds or unaligned"
         );
         let sections: Vec<SectionEntry> =
-            bytemuck::cast_slice(&mmap[st_off..st_off + st_bytes]).to_vec();
+            bytemuck::cast_slice(&mmap[st_off..st_end]).to_vec();
 
         for s in &sections {
             ensure!(
@@ -116,11 +122,65 @@ impl MmapGraph {
         if self.slice::<Span>(SectionTag::NodeSpan, 0).map(|s| s.len()) != Some(n) {
             bail!("missing or invalid NodeSpan section");
         }
-        if self.slice::<u32>(SectionTag::StrOffsets, 0).map(|s| s.len()) != Some(syms + 1) {
-            bail!("missing or invalid StrOffsets section");
+        let Some(str_offs) = self.slice::<u32>(SectionTag::StrOffsets, 0) else {
+            bail!("missing StrOffsets section");
+        };
+        if str_offs.len() != syms + 1 {
+            bail!("invalid StrOffsets section length");
         }
-        if self.slice::<u8>(SectionTag::StrBytes, 0).is_none() {
+        let Some(str_bytes) = self.slice::<u8>(SectionTag::StrBytes, 0) else {
             bail!("missing StrBytes section");
+        };
+        // Validate StrOffsets monotonicity, bounds, and UTF-8 so symbol_str's
+        // unchecked conversion is sound even for untrusted/corrupted slabs.
+        let full_str =
+            std::str::from_utf8(str_bytes).context("StrBytes section contains invalid UTF-8")?;
+        let mut prev_off = 0usize;
+        for (i, &off_u32) in str_offs.iter().enumerate() {
+            let off = off_u32 as usize;
+            ensure!(
+                off >= prev_off && off <= str_bytes.len(),
+                "StrOffsets[{}]={} out of bounds or non-monotonic (prev={}, len={})",
+                i,
+                off,
+                prev_off,
+                str_bytes.len()
+            );
+            ensure!(
+                full_str.is_char_boundary(off),
+                "StrOffsets[{}]={} is not a valid UTF-8 char boundary",
+                i,
+                off
+            );
+            prev_off = off;
+        }
+
+        // Validate every present CSR layer's offsets and target bounds.
+        for layer_id in self.edge_layers_present() {
+            let Some(csr) = self.edge_layer_raw(layer_id) else {
+                bail!("CSR layer {} missing targets section", layer_id);
+            };
+            ensure!(
+                csr.offsets.len() == n + 1,
+                "CSR layer {} offsets length {} != num_nodes + 1 ({})",
+                layer_id,
+                csr.offsets.len(),
+                n + 1
+            );
+            let mut prev = 0usize;
+            for (i, &off_u32) in csr.offsets.iter().enumerate() {
+                let off = off_u32 as usize;
+                ensure!(
+                    off >= prev && off <= csr.targets.len(),
+                    "CSR layer {} offsets[{}]={} invalid (prev={}, targets={})",
+                    layer_id,
+                    i,
+                    off,
+                    prev,
+                    csr.targets.len()
+                );
+                prev = off;
+            }
         }
         Ok(())
     }
@@ -152,7 +212,8 @@ impl MmapGraph {
             .find(|s| s.tag == tag as u32 && s.layer_id == layer_id)?;
         let start = entry.offset as usize;
         let end = start + entry.byte_len as usize;
-        Some(bytemuck::cast_slice(&self.mmap[start..end]))
+        let raw = &self.mmap[start..end];
+        bytemuck::try_cast_slice(raw).ok()
     }
 
     #[inline(always)]
@@ -199,8 +260,11 @@ impl MmapGraph {
         let offs = self.slice::<u32>(SectionTag::StrOffsets, 0).unwrap();
         let bytes = self.slice::<u8>(SectionTag::StrBytes, 0).unwrap();
         let i = id.0 as usize;
+        if i + 1 >= offs.len() {
+            return "";
+        }
         let slice = &bytes[offs[i] as usize..offs[i + 1] as usize];
-        // SAFETY: StringPool is validated UTF-8 on write.
+        // SAFETY: StrBytes UTF-8 validity and StrOffsets char boundaries are validated in open().
         unsafe { std::str::from_utf8_unchecked(slice) }
     }
 

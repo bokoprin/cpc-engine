@@ -56,6 +56,12 @@ pub fn count_u8(data: &[u8], needle: u8) -> usize {
 /// Appends `NodeId(base + idx)` for every `idx` where `data[idx] == needle`.
 #[inline]
 pub fn filter_u8_indices(data: &[u8], needle: u8, base: u32, out: &mut Vec<NodeId>) {
+    assert!(
+        u64::from(base).saturating_add(data.len() as u64) <= u64::from(u32::MAX),
+        "filter_u8_indices: base ({}) + data.len() ({}) exceeds u32::MAX",
+        base,
+        data.len()
+    );
     #[cfg(target_arch = "x86_64")]
     {
         if std::arch::is_x86_feature_detected!("avx512bw")

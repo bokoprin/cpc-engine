@@ -26,9 +26,14 @@ pub fn run_concurrency_analysis(
 
     // 1. Build Lock-Order Graph (`lock_A -> lock_B`) with source locations & collect concurrent task/ISR roots
     let mut lock_order: FxHashMap<String, FxHashSet<String>> = FxHashMap::default();
-    let mut lock_edge_loc: FxHashMap<(String, String), (String, u32, u32, u32)> = FxHashMap::default();
+    let mut lock_edge_loc: FxHashMap<(String, String), (String, u32, u32, u32)> =
+        FxHashMap::default();
     let mut fn_held_locks: FxHashMap<String, FxHashSet<String>> = FxHashMap::default();
-    let mut concurrent_roots: FxHashSet<String> = FxHashSet::default();
+    // Each concurrent task instance is `(task_label, entry_fn_name)` so spawning the same worker
+    // function twice still produces 2 distinct concurrent tasks.
+    let mut concurrent_tasks: Vec<(String, String)> = Vec::new();
+    let mut named_root_seen: FxHashSet<String> = FxHashSet::default();
+    let mut spawn_counts: FxHashMap<String, usize> = FxHashMap::default();
     // Flow-sensitive lockset at each global_access node: (tu_idx, access_node) -> held locks
     let mut access_held_locks: FxHashMap<(usize, u32), FxHashSet<String>> = FxHashMap::default();
 
@@ -101,13 +106,14 @@ pub fn run_concurrency_analysis(
                     let name = graph.symbol_str(g_syms[gnid]).to_string();
                     if !name.is_empty() {
                         let lower = name.to_ascii_lowercase();
-                        if lower == "main"
+                        if (lower == "main"
                             || lower.contains("_isr")
                             || lower.contains("isr_")
                             || lower.contains("_task")
-                            || lower.contains("worker_thread")
+                            || lower.contains("worker_thread"))
+                            && named_root_seen.insert(name.clone())
                         {
-                            concurrent_roots.insert(name.clone());
+                            concurrent_tasks.push((name.clone(), name.clone()));
                         }
                         local_fn_names.insert(nid as u32, name);
                     }
@@ -115,27 +121,34 @@ pub fn run_concurrency_analysis(
             }
         }
 
-        // Thread/async callback registrations create real concurrent execution roots
+        // Thread/async callback registrations create real concurrent execution roots.
+        // Extract only the actual callback argument position per API.
         for &cs in &s.call_sites {
             let cname = s.symbol_str(cs.callee_sym);
-            if matches!(
-                cname,
-                "pthread_create"
-                    | "uv_queue_work"
-                    | "uv_async_init"
-                    | "uv_thread_create"
-                    | "xTaskCreate"
-            ) {
-                for raw in [cs.arg0_sym, cs.arg1_sym, cs.arg2_sym] {
-                    let cb = s.symbol_str(raw);
-                    if !cb.is_empty() {
-                        concurrent_roots.insert(cb.to_string());
+            let cb_raw = match cname {
+                "pthread_create" | "uv_queue_work" | "uv_async_init" => Some(cs.arg2_sym),
+                "uv_thread_create" => Some(cs.arg1_sym),
+                "xTaskCreate" => Some(cs.arg0_sym),
+                _ => None,
+            };
+            if let Some(raw) = cb_raw {
+                let cb = s.symbol_str(raw);
+                if !cb.is_empty() {
+                    let cnt = spawn_counts.entry(cb.to_string()).or_insert(0);
+                    *cnt += 1;
+                    let label = if *cnt == 1 {
+                        cb.to_string()
+                    } else {
+                        format!("{}#{}", cb, *cnt)
+                    };
+                    if *cnt > 1 || named_root_seen.insert(cb.to_string()) {
+                        concurrent_tasks.push((label, cb.to_string()));
                     }
                 }
             }
         }
 
-        // Group LockEventMeta + RAII lock_guard dtors by enclosing_fn
+        // Group LockEventMeta, RAII lock_guard dtors, call sites, and global accesses by enclosing_fn
         let mut by_fn: FxHashMap<u32, Vec<_>> = FxHashMap::default();
         for &ev in &s.lock_events {
             by_fn.entry(ev.enclosing_fn).or_default().push(ev);
@@ -152,57 +165,37 @@ pub fn run_concurrency_analysis(
                 }
             }
         }
-
-        // Cross-function lock-order edges: if fn holds lock A and calls helper acquiring lock B -> A -> B
-        let mut calls_by_fn: FxHashMap<u32, Vec<&str>> = FxHashMap::default();
+        let mut calls_by_fn: FxHashMap<u32, Vec<(u32, &str)>> = FxHashMap::default();
         for &cs in &s.call_sites {
             if cs.enclosing_fn != u32::MAX {
                 let cn = s.symbol_str(cs.callee_sym);
                 if !cn.is_empty() {
-                    calls_by_fn.entry(cs.enclosing_fn).or_default().push(cn);
+                    calls_by_fn
+                        .entry(cs.enclosing_fn)
+                        .or_default()
+                        .push((cs.call_node, cn));
                 }
             }
         }
+        let mut globals_by_fn: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
+        for &g in &s.global_accesses {
+            if g.enclosing_fn != u32::MAX {
+                globals_by_fn
+                    .entry(g.enclosing_fn)
+                    .or_default()
+                    .push(g.access_node);
+            }
+        }
+
         for (fn_id, mut evs) in by_fn {
             evs.sort_unstable_by_key(|e| e.seq_order);
             let fn_name = local_fn_names
                 .get(&fn_id)
                 .cloned()
                 .unwrap_or_else(|| format!("fn_{}", fn_id));
-            let mut held: Vec<String> = Vec::new();
 
-            if let Some(callees) = calls_by_fn.get(&fn_id) {
-                let mut my_locks: Vec<String> = Vec::new();
-                for ev in &evs {
-                    if ev.is_unlock == 0 {
-                        let ln = s.symbol_str(ev.lock_sym).to_string();
-                        if !ln.is_empty() && !my_locks.contains(&ln) {
-                            my_locks.push(ln);
-                        }
-                    }
-                }
-                for &callee in callees {
-                    if let Some(clocks) = summaries.acquired_locks.get(callee) {
-                        for a in &my_locks {
-                            for b in clocks {
-                                if a != b && lock_order.entry(a.clone()).or_default().insert(b.clone()) {
-                                    report.lock_edges += 1;
-                                    if let Some(first_ev) = evs.first() {
-                                        let sp = s.node_span[first_ev.node_id as usize];
-                                        lock_edge_loc.insert(
-                                            (a.clone(), b.clone()),
-                                            (file_uri.clone(), sp.start_byte, sp.len, first_ev.node_id),
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Flow-sensitive CFG lockset propagation inside `fn_id`
-            let mut lock_ops_at: FxHashMap<u32, Vec<(String, bool)>> = FxHashMap::default();
+            // Map CFG node -> ordered (lock_name, is_unlock, node_id)
+            let mut lock_ops_at: FxHashMap<u32, Vec<(String, bool, u32)>> = FxHashMap::default();
             for ev in &evs {
                 let lock_name = s.symbol_str(ev.lock_sym).to_string();
                 if lock_name.is_empty() {
@@ -212,30 +205,12 @@ pub fn run_concurrency_analysis(
                 lock_ops_at
                     .entry(cfg_n)
                     .or_default()
-                    .push((lock_name.clone(), ev.is_unlock != 0));
+                    .push((lock_name.clone(), ev.is_unlock != 0, ev.node_id));
                 if ev.is_unlock == 0 {
-                    for prev_lock in &held {
-                        if prev_lock != &lock_name
-                            && lock_order
-                                .entry(prev_lock.clone())
-                                .or_default()
-                                .insert(lock_name.clone())
-                        {
-                            report.lock_edges += 1;
-                            let sp = s.node_span[ev.node_id as usize];
-                            lock_edge_loc.insert(
-                                (prev_lock.clone(), lock_name.clone()),
-                                (file_uri.clone(), sp.start_byte, sp.len, ev.node_id),
-                            );
-                        }
-                    }
-                    held.push(lock_name.clone());
                     fn_held_locks
                         .entry(fn_name.clone())
                         .or_default()
                         .insert(lock_name);
-                } else if let Some(pos) = held.iter().rposition(|x| x == &lock_name) {
-                    held.remove(pos);
                 }
             }
             if let Some(raii_unlocks) = raii_locks_by_fn.get(&fn_id) {
@@ -243,63 +218,139 @@ pub fn run_concurrency_analysis(
                     lock_ops_at
                         .entry(lift_to_cfg(*nid))
                         .or_default()
-                        .push((ln.clone(), true));
+                        .push((ln.clone(), true, *nid));
                 }
             }
 
+            // Flow-sensitive CFG lockset propagation inside `fn_id` (must-lock intersection on merge)
+            let has_cfg = cfg_adj.contains_key(&fn_id);
             let mut cfg_held: FxHashMap<u32, FxHashSet<String>> = FxHashMap::default();
-            let mut visited_cfg: FxHashSet<u32> = FxHashSet::default();
-            let mut wl: VecDeque<u32> = VecDeque::new();
-            cfg_held.entry(fn_id).or_default();
-            wl.push_back(fn_id);
-            let mut steps = 0usize;
-            while let Some(u) = wl.pop_front() {
-                visited_cfg.insert(u);
-                steps += 1;
-                if steps > 10_000 {
-                    break;
-                }
-                let mut cur_ls = cfg_held.get(&u).cloned().unwrap_or_default();
-                if let Some(ops) = lock_ops_at.get(&u) {
-                    for (ln, is_unl) in ops {
-                        if *is_unl {
-                            cur_ls.remove(ln);
-                        } else {
-                            cur_ls.insert(ln.clone());
+            if has_cfg {
+                let mut wl: VecDeque<u32> = VecDeque::new();
+                cfg_held.insert(fn_id, FxHashSet::default());
+                wl.push_back(fn_id);
+                let mut steps = 0usize;
+                while let Some(u) = wl.pop_front() {
+                    steps += 1;
+                    if steps > 10_000 {
+                        break;
+                    }
+                    let mut cur_ls = cfg_held.get(&u).cloned().unwrap_or_default();
+                    if let Some(ops) = lock_ops_at.get(&u) {
+                        for (ln, is_unl, ev_nid) in ops {
+                            if *is_unl {
+                                cur_ls.remove(ln);
+                            } else {
+                                for prev_lock in &cur_ls {
+                                    if prev_lock != ln
+                                        && lock_order
+                                            .entry(prev_lock.clone())
+                                            .or_default()
+                                            .insert(ln.clone())
+                                    {
+                                        report.lock_edges += 1;
+                                        let sp = s.node_span[*ev_nid as usize];
+                                        lock_edge_loc.insert(
+                                            (prev_lock.clone(), ln.clone()),
+                                            (file_uri.clone(), sp.start_byte, sp.len, *ev_nid),
+                                        );
+                                    }
+                                }
+                                cur_ls.insert(ln.clone());
+                            }
+                        }
+                    }
+                    if let Some(succs) = cfg_adj.get(&u) {
+                        for &w in succs {
+                            if let Some(existing) = cfg_held.get_mut(&w) {
+                                let prev_len = existing.len();
+                                existing.retain(|k| cur_ls.contains(k));
+                                if existing.len() < prev_len {
+                                    wl.push_back(w);
+                                }
+                            } else {
+                                cfg_held.insert(w, cur_ls.clone());
+                                wl.push_back(w);
+                            }
                         }
                     }
                 }
-                if let Some(succs) = cfg_adj.get(&u) {
-                    for &w in succs {
-                        let prev_len = cfg_held.get(&w).map_or(usize::MAX, |s| s.len());
-                        let entry = cfg_held.entry(w).or_default();
-                        if !visited_cfg.contains(&w) {
-                            *entry = cur_ls.clone();
-                            wl.push_back(w);
+            } else {
+                // Fallback when no CFG edges exist for `fn_id`: sequential lock stack
+                let mut held: Vec<String> = Vec::new();
+                for ev in &evs {
+                    let lock_name = s.symbol_str(ev.lock_sym).to_string();
+                    if lock_name.is_empty() {
+                        continue;
+                    }
+                    if ev.is_unlock == 0 {
+                        for prev_lock in &held {
+                            if prev_lock != &lock_name
+                                && lock_order
+                                    .entry(prev_lock.clone())
+                                    .or_default()
+                                    .insert(lock_name.clone())
+                            {
+                                report.lock_edges += 1;
+                                let sp = s.node_span[ev.node_id as usize];
+                                lock_edge_loc.insert(
+                                    (prev_lock.clone(), lock_name.clone()),
+                                    (file_uri.clone(), sp.start_byte, sp.len, ev.node_id),
+                                );
+                            }
+                        }
+                        held.push(lock_name);
+                    } else if let Some(pos) = held.iter().rposition(|x| x == &lock_name) {
+                        held.remove(pos);
+                    }
+                }
+            }
+
+            // Cross-function lock-order edges using the flow-sensitive lockset held at each call site
+            if let Some(callees) = calls_by_fn.get(&fn_id) {
+                for &(call_nid, callee) in callees {
+                    if let Some(clocks) = summaries.acquired_locks.get(callee) {
+                        let held_at_call: FxHashSet<String> = if has_cfg {
+                            cfg_held
+                                .get(&lift_to_cfg(call_nid))
+                                .cloned()
+                                .unwrap_or_default()
                         } else {
-                            let intersected: FxHashSet<String> =
-                                entry.intersection(&cur_ls).cloned().collect();
-                            if intersected.len() < prev_len {
-                                *entry = intersected;
-                                wl.push_back(w);
+                            fn_held_locks.get(&fn_name).cloned().unwrap_or_default()
+                        };
+                        for a in &held_at_call {
+                            for b in clocks {
+                                if a != b
+                                    && lock_order
+                                        .entry(a.clone())
+                                        .or_default()
+                                        .insert(b.clone())
+                                {
+                                    report.lock_edges += 1;
+                                    let sp = s.node_span[call_nid as usize];
+                                    lock_edge_loc.insert(
+                                        (a.clone(), b.clone()),
+                                        (file_uri.clone(), sp.start_byte, sp.len, call_nid),
+                                    );
+                                }
                             }
                         }
                     }
                 }
             }
 
-            for &g in &s.global_accesses {
-                if g.enclosing_fn == fn_id {
-                    let cfg_n = lift_to_cfg(g.access_node);
+            if let Some(acc_nodes) = globals_by_fn.get(&fn_id) {
+                for &acc_nid in acc_nodes {
+                    let cfg_n = lift_to_cfg(acc_nid);
                     if let Some(ls) = cfg_held.get(&cfg_n) {
-                        access_held_locks.insert((tu_idx, g.access_node), ls.clone());
+                        access_held_locks.insert((tu_idx, acc_nid), ls.clone());
                     }
                 }
             }
         }
     }
 
-    report.concurrent_entry_fns = concurrent_roots.len();
+    report.concurrent_entry_fns = concurrent_tasks.len();
 
     // 2. Cycle detection on Lock-Order Graph -> AB-BA Deadlocks (`CWE-833`)
     let mut reported_cycles: FxHashSet<(String, String)> = FxHashSet::default();
@@ -373,7 +424,7 @@ pub fn run_concurrency_analysis(
         }
     }
 
-    // 3. True Call-Graph MHP Reachability: map each function name -> set of concurrent root tasks that can reach it
+    // 3. True Call-Graph MHP Reachability: map each function name -> set of concurrent task instances that can reach it
     let kinds = graph.node_kinds();
     let syms = graph.node_syms();
     let n = graph.num_nodes();
@@ -391,7 +442,8 @@ pub fn run_concurrency_analysis(
     if let Some(ast) = graph.edge_layer(EdgeLayer::Ast) {
         let mut stack: Vec<(u32, u32)> = (0..n)
             .filter(|&i| {
-                kinds[i] == NodeKind::FunctionDecl.as_u8() || kinds[i] == NodeKind::MethodDecl.as_u8()
+                kinds[i] == NodeKind::FunctionDecl.as_u8()
+                    || kinds[i] == NodeKind::MethodDecl.as_u8()
             })
             .map(|i| (i as u32, i as u32))
             .collect();
@@ -432,20 +484,20 @@ pub fn run_concurrency_analysis(
         }
     }
 
-    // For each concurrent root task, BFS forward over `fn_call_adj` to compute `fn_tasks[fn]`
+    // For each concurrent task instance, BFS forward over `fn_call_adj` to compute `fn_tasks[fn]`
     let mut fn_tasks: FxHashMap<String, FxHashSet<String>> = FxHashMap::default();
-    for root in &concurrent_roots {
-        if !fn_name_to_ids.contains_key(root.as_str()) {
+    for (task_label, entry_fn) in &concurrent_tasks {
+        if !fn_name_to_ids.contains_key(entry_fn.as_str()) {
             continue;
         }
         let mut visited: FxHashSet<&str> = FxHashSet::default();
-        let mut stack = vec![root.as_str()];
+        let mut stack = vec![entry_fn.as_str()];
         while let Some(cur) = stack.pop() {
             if visited.insert(cur) {
                 fn_tasks
                     .entry(cur.to_string())
                     .or_default()
-                    .insert(root.clone());
+                    .insert(task_label.clone());
                 if let Some(nbrs) = fn_call_adj.get(cur) {
                     for &next in nbrs {
                         if !visited.contains(next) {
@@ -458,8 +510,7 @@ pub fn run_concurrency_analysis(
     }
 
     // 4. Only report MHP Data Races when >= 2 distinct concurrent tasks can reach the variable with disjoint locksets!
-    if concurrent_roots.len() < 2 {
-        // Single-threaded library/binary -> zero concurrent MHP data races
+    if concurrent_tasks.len() < 2 {
         return report;
     }
 
@@ -511,9 +562,7 @@ pub fn run_concurrency_analysis(
             continue;
         }
         let mut accessing_tasks: FxHashSet<&str> = FxHashSet::default();
-        let mut distinct_fns: FxHashSet<&str> = FxHashSet::default();
         for (fn_name, _, _, _, _, _, _) in accs {
-            distinct_fns.insert(fn_name.as_str());
             if let Some(tasks) = fn_tasks.get(fn_name) {
                 for t in tasks {
                     accessing_tasks.insert(t.as_str());

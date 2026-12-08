@@ -1,6 +1,6 @@
 mod lsp;
 
-use anyhow::{ensure, Result};
+use anyhow::{bail, ensure, Result};
 use cpg_analysis::{
     analyze_llvm_ssa, compute_function_summaries_with_db, compute_impact, diff_against_baseline,
     link_whole_program, run_audit_with_ifds, run_concurrency_analysis, run_ifds_taint,
@@ -20,20 +20,43 @@ use cpg_io::{
     export_mermaid, export_neo4j_csv_parallel, export_nodes_ndjson_parallel, export_nodes_tsv_parallel, generate_libfuzzer_harness, verify_flatgraph_v4,
 };
 use cpg_query::{execute_datalog, execute_query};
+use std::collections::HashSet;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+fn is_excluded(root: &Path, path: &Path, excludes: &[String]) -> bool {
+    if excludes.is_empty() {
+        return false;
+    }
+    let rel = path.strip_prefix(root).unwrap_or(path);
+    let rel_str = rel.to_string_lossy().replace('\\', "/");
+    excludes.iter().any(|ex| {
+        let ex_norm = ex.trim_matches('/');
+        if ex_norm.is_empty() {
+            return false;
+        }
+        rel_str == ex_norm
+            || rel_str.starts_with(&format!("{}/", ex_norm))
+            || rel.components().any(|c| c.as_os_str().to_string_lossy() == ex_norm)
+    })
+}
+
 fn collect_sources_recursive(
+    root: &Path,
     dir: &Path,
     excludes: &[String],
+    visited_dirs: &mut HashSet<PathBuf>,
     out: &mut Vec<PathBuf>,
 ) -> Result<()> {
+    let canon_dir = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    if !visited_dirs.insert(canon_dir) {
+        return Ok(());
+    }
     for entry in fs::read_dir(dir)? {
         let p = entry?.path();
-        let p_str = p.to_string_lossy();
-        if excludes.iter().any(|ex| p_str.contains(ex.as_str())) {
+        if is_excluded(root, &p, excludes) {
             continue;
         }
         if p.is_dir() {
@@ -44,10 +67,10 @@ fn collect_sources_recursive(
             ) {
                 continue;
             }
-            collect_sources_recursive(&p, excludes, out)?;
+            collect_sources_recursive(root, &p, excludes, visited_dirs, out)?;
         } else if p.is_file() {
             if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
-                if matches!(ext, "c" | "cc" | "cpp" | "cxx") {
+                if matches!(ext, "c" | "cc" | "cpp" | "cxx" | "C" | "m" | "mm") {
                     out.push(p);
                 }
             }
@@ -122,6 +145,10 @@ fn main() -> Result<()> {
             let work_dir = fs::canonicalize(&args[2])?;
             let out_cc = PathBuf::from(&args[3]);
             let dash = args.iter().position(|a| a == "--").unwrap_or(4);
+            ensure!(
+                dash + 1 < args.len(),
+                "missing <build_cmd...> after `--` in `cpg-cli intercept`"
+            );
             let build_cmd = &args[dash + 1..];
             let count = intercept_build(&work_dir, build_cmd, &out_cc)?;
             println!(
@@ -227,7 +254,7 @@ fn main() -> Result<()> {
                 extra_flags.push(other.to_string());
                 i += 1;
             }
-            _ => i += 1,
+            other => bail!("unknown or incomplete CLI argument: `{}`", other),
         }
     }
 
@@ -244,7 +271,8 @@ fn main() -> Result<()> {
     } else {
         let mut sources = Vec::new();
         if recursive {
-            collect_sources_recursive(&project_dir, &excludes, &mut sources)?;
+            let mut visited_dirs = HashSet::new();
+            collect_sources_recursive(&project_dir, &project_dir, &excludes, &mut visited_dirs, &mut sources)?;
         } else {
             for entry in fs::read_dir(&project_dir)? {
                 let p = entry?.path();

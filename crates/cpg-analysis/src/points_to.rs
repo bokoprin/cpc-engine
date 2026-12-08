@@ -1,8 +1,8 @@
 //! High-Speed Field-Sensitive Andersen Points-To Solver with:
-//! - Chunked SparseBitSet (`Vec<(u32, u64)>` word-level bitwise OR)
+//! - Chunked SparseBitSet (`Vec<(u32, u64)>` word-level bitwise OR, O(1) bit count)
 //! - Tarjan SCC Cycle Elimination on the Copy constraint graph
-//! - Delta-Propagation Worklist (eliminates redundant re-scanning of already-propagated targets)
-//! - Scope-qualified variable keys (`SymbolUsrMeta`) & `FieldLayoutMeta` offset resolution
+//! - Delta-Propagation Worklist (zero per-pop cloning, O(1) copy-edge dedup)
+//! - Scope-qualified variable keys (`SymbolUsrMeta`) & true field-depth k-limiting
 
 use cpg_builder::TuShard;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -17,17 +17,21 @@ pub struct AndersenResult {
     pub resolved_alias_vars: usize,
     pub scc_collapsed: usize,
     pub iterations: usize,
+    pub truncated: bool,
 }
 
 impl AndersenResult {
     /// Returns true if two pointer expressions may alias (share at least one abstract target).
     pub fn may_alias(&self, a: &str, b: &str) -> bool {
-        if a == b {
-            return true;
-        }
         let Some(pa) = self.pts.get(a) else {
             return false;
         };
+        if pa.is_empty() {
+            return false;
+        }
+        if a == b {
+            return true;
+        }
         let Some(pb) = self.pts.get(b) else {
             return false;
         };
@@ -60,10 +64,11 @@ impl AndersenResult {
     }
 }
 
-/// Chunked 64-bit word SparseBitSet for cache-friendly O(1) word-OR set union.
+/// Chunked 64-bit word SparseBitSet for cache-friendly O(1) word-OR set union and O(1) cardinality.
 #[derive(Clone, Default)]
 struct SparseBitSet {
     blocks: Vec<(u32, u64)>,
+    bit_count: usize,
 }
 
 impl SparseBitSet {
@@ -78,11 +83,13 @@ impl SparseBitSet {
                     false
                 } else {
                     self.blocks[i].1 = prev | mask;
+                    self.bit_count += 1;
                     true
                 }
             }
             Err(pos) => {
                 self.blocks.insert(pos, (blk, mask));
+                self.bit_count += 1;
                 true
             }
         }
@@ -90,22 +97,32 @@ impl SparseBitSet {
 
     #[inline]
     fn is_empty(&self) -> bool {
-        self.blocks.is_empty()
+        self.bit_count == 0
     }
 
     #[inline]
     fn len_bits(&self) -> usize {
-        self.blocks.iter().map(|&(_, m)| m.count_ones() as usize).sum()
+        self.bit_count
     }
 
     /// Unions `src` into `self` and appends newly added bit indices into `delta_out`.
-    fn union_with_delta(&mut self, src: &SparseBitSet, max_bits: usize, delta_out: &mut Vec<u32>) {
-        if src.blocks.is_empty() || self.len_bits() >= max_bits {
-            return;
+    /// Returns `true` if `max_bits` truncation occurred.
+    fn union_with_delta(
+        &mut self,
+        src: &SparseBitSet,
+        max_bits: usize,
+        delta_out: &mut Vec<u32>,
+    ) -> bool {
+        if src.blocks.is_empty() {
+            return false;
+        }
+        if self.len_bits() >= max_bits {
+            return true;
         }
         let mut i = 0usize;
         let mut j = 0usize;
         let mut merged = Vec::with_capacity(self.blocks.len() + src.blocks.len());
+        let mut new_count = self.bit_count;
         while i < self.blocks.len() && j < src.blocks.len() {
             let (ba, ma) = self.blocks[i];
             let (bb, mb) = src.blocks[j];
@@ -114,11 +131,13 @@ impl SparseBitSet {
                 i += 1;
             } else if bb < ba {
                 merged.push((bb, mb));
+                new_count += mb.count_ones() as usize;
                 push_set_bits(bb, mb, delta_out);
                 j += 1;
             } else {
                 let diff = mb & !ma;
                 if diff != 0 {
+                    new_count += diff.count_ones() as usize;
                     push_set_bits(ba, diff, delta_out);
                 }
                 merged.push((ba, ma | mb));
@@ -133,10 +152,13 @@ impl SparseBitSet {
         while j < src.blocks.len() {
             let (bb, mb) = src.blocks[j];
             merged.push((bb, mb));
+            new_count += mb.count_ones() as usize;
             push_set_bits(bb, mb, delta_out);
             j += 1;
         }
         self.blocks = merged;
+        self.bit_count = new_count;
+        false
     }
 
     fn iter_bits(&self) -> impl Iterator<Item = u32> + '_ {
@@ -163,6 +185,27 @@ fn push_set_bits(blk: u32, mut mask: u64, out: &mut Vec<u32>) {
     }
 }
 
+/// Unions `pts[src]` into `pts[dst]` without cloning `pts[src]`.
+#[inline]
+fn union_pts_pair(
+    pts: &mut [SparseBitSet],
+    src: usize,
+    dst: usize,
+    max_bits: usize,
+    delta_out: &mut Vec<u32>,
+) -> bool {
+    if src == dst {
+        return false;
+    }
+    if src < dst {
+        let (left, right) = pts.split_at_mut(dst);
+        right[0].union_with_delta(&left[src], max_bits, delta_out)
+    } else {
+        let (left, right) = pts.split_at_mut(src);
+        left[dst].union_with_delta(&right[0], max_bits, delta_out)
+    }
+}
+
 pub fn solve_andersen_points_to(shards: &[TuShard]) -> AndersenResult {
     let mut str_to_id: FxHashMap<String, u32> = FxHashMap::default();
     let mut id_to_str: Vec<String> = Vec::new();
@@ -182,23 +225,17 @@ pub fn solve_andersen_points_to(shards: &[TuShard]) -> AndersenResult {
     let mut loads_raw: Vec<(u32, u32)> = Vec::new();
     let mut stores_raw: Vec<(u32, u32)> = Vec::new();
     let mut fields_raw: Vec<(u32, u32, u32)> = Vec::new(); // (lhs, rhs, field_id)
-    let mut field_offsets: FxHashMap<String, u64> = FxHashMap::default();
     let mut total_constraints = 0usize;
     let mut heap_alloc_sites = 0usize;
 
     for s in shards {
-        for fl in &s.field_layouts {
-            let owner = s.symbol_str(fl.owner_type_sym);
-            let fld = s.symbol_str(fl.field_sym);
-            if !owner.is_empty() && !fld.is_empty() {
-                field_offsets.insert(format!("{}::{}", owner, fld), fl.offset_bytes);
-            }
-        }
-
         // Map (enclosing_fn, raw_sym) -> scoped_sym from SymbolUsrMeta
         let mut scoped_by_fn_var: FxHashMap<(u32, &str), &str> = FxHashMap::default();
         let mut ast_parent_local = vec![u32::MAX; s.num_nodes()];
-        if let Ok(pos) = s.edges.binary_search_by_key(&cpg_core::EdgeLayer::Ast.as_u32(), |(l, _)| *l) {
+        if let Ok(pos) = s
+            .edges
+            .binary_search_by_key(&cpg_core::EdgeLayer::Ast.as_u32(), |(l, _)| *l)
+        {
             for &(u, v) in &s.edges[pos].1 {
                 if (v as usize) < ast_parent_local.len() {
                     ast_parent_local[v as usize] = u;
@@ -309,20 +346,20 @@ pub fn solve_andersen_points_to(shards: &[TuShard]) -> AndersenResult {
     let mut pts: Vec<SparseBitSet> = vec![SparseBitSet::default(); num_vars];
     let mut delta_pts: Vec<SparseBitSet> = vec![SparseBitSet::default(); num_vars];
     let mut copy_adj: Vec<Vec<u32>> = vec![Vec::new(); num_vars];
+    let mut copy_adj_set: Vec<FxHashSet<u32>> = vec![FxHashSet::default(); num_vars];
     let mut loads_by_rhs: Vec<Vec<u32>> = vec![Vec::new(); num_vars];
     let mut stores_by_lhs: Vec<Vec<u32>> = vec![Vec::new(); num_vars];
     let mut fields_by_rhs: Vec<Vec<(u32, u32)>> = vec![Vec::new(); num_vars];
+    // Track actual field-derivation depth (independent of scope `::` qualifiers).
+    let mut field_depth: Vec<u8> = vec![0u8; num_vars];
+    let mut last_field_id: Vec<Option<u32>> = vec![None; num_vars];
 
     for (src, dst) in copy_edges_raw {
         let rs = rep_of[src as usize];
         let rd = rep_of[dst as usize];
-        if rs != rd {
+        if rs != rd && copy_adj_set[rs as usize].insert(rd) {
             copy_adj[rs as usize].push(rd);
         }
-    }
-    for adj in &mut copy_adj {
-        adj.sort_unstable();
-        adj.dedup();
     }
     for (lhs, rhs) in loads_raw {
         loads_by_rhs[rep_of[rhs as usize] as usize].push(rep_of[lhs as usize]);
@@ -350,15 +387,19 @@ pub fn solve_andersen_points_to(shards: &[TuShard]) -> AndersenResult {
     }
 
     let mut iterations = 0usize;
+    let mut truncated = false;
     const MAX_ITERS: usize = 250_000;
     const MAX_PTS_PER_VAR: usize = 256;
+    const MAX_FIELD_DEPTH: u8 = 2;
     let mut new_bits_buf: Vec<u32> = Vec::with_capacity(64);
     let mut field_cache: FxHashMap<(u32, u32), u32> = FxHashMap::default();
+    let max_total_vars = num_vars + 65_536;
 
     while let Some(v) = worklist.pop_front() {
         in_wl[v as usize] = false;
         iterations += 1;
         if iterations > MAX_ITERS {
+            truncated = true;
             break;
         }
 
@@ -368,15 +409,24 @@ pub fn solve_andersen_points_to(shards: &[TuShard]) -> AndersenResult {
         }
 
         // Load: `lhs = *v` => add copy edge `o -> lhs` for each newly added `o` in delta
-        if !loads_by_rhs[v as usize].is_empty() {
+        let n_loads = loads_by_rhs[v as usize].len();
+        if n_loads > 0 {
             for o in delta.iter_bits() {
                 let ro = rep_of[o as usize];
-                for &lhs in &loads_by_rhs[v as usize] {
-                    if ro != lhs && !copy_adj[ro as usize].contains(&lhs) {
+                for li in 0..n_loads {
+                    let lhs = loads_by_rhs[v as usize][li];
+                    if ro != lhs && copy_adj_set[ro as usize].insert(lhs) {
                         copy_adj[ro as usize].push(lhs);
                         if !pts[ro as usize].is_empty() {
-                            let src_ro = pts[ro as usize].clone();
-                            pts[lhs as usize].union_with_delta(&src_ro, MAX_PTS_PER_VAR, &mut new_bits_buf);
+                            if union_pts_pair(
+                                &mut pts,
+                                ro as usize,
+                                lhs as usize,
+                                MAX_PTS_PER_VAR,
+                                &mut new_bits_buf,
+                            ) {
+                                truncated = true;
+                            }
                             if !new_bits_buf.is_empty() {
                                 for &b in &new_bits_buf {
                                     delta_pts[lhs as usize].insert(b);
@@ -394,15 +444,24 @@ pub fn solve_andersen_points_to(shards: &[TuShard]) -> AndersenResult {
         }
 
         // Store: `*v = rhs` => add copy edge `rhs -> o`
-        if !stores_by_lhs[v as usize].is_empty() {
+        let n_stores = stores_by_lhs[v as usize].len();
+        if n_stores > 0 {
             for o in delta.iter_bits() {
                 let ro = rep_of[o as usize];
-                for &rhs in &stores_by_lhs[v as usize] {
-                    if rhs != ro && !copy_adj[rhs as usize].contains(&ro) {
+                for si in 0..n_stores {
+                    let rhs = stores_by_lhs[v as usize][si];
+                    if rhs != ro && copy_adj_set[rhs as usize].insert(ro) {
                         copy_adj[rhs as usize].push(ro);
                         if !pts[rhs as usize].is_empty() {
-                            let src_rhs = pts[rhs as usize].clone();
-                            pts[ro as usize].union_with_delta(&src_rhs, MAX_PTS_PER_VAR, &mut new_bits_buf);
+                            if union_pts_pair(
+                                &mut pts,
+                                rhs as usize,
+                                ro as usize,
+                                MAX_PTS_PER_VAR,
+                                &mut new_bits_buf,
+                            ) {
+                                truncated = true;
+                            }
                             if !new_bits_buf.is_empty() {
                                 for &b in &new_bits_buf {
                                     delta_pts[ro as usize].insert(b);
@@ -419,49 +478,41 @@ pub fn solve_andersen_points_to(shards: &[TuShard]) -> AndersenResult {
             }
         }
 
-        // Field: `lhs = v.field` => propagate field-sensitive object `(o::field)` to `lhs` with k-limiting
-        if !fields_by_rhs[v as usize].is_empty() {
-            let field_edges = fields_by_rhs[v as usize].clone();
-            let max_total_vars = num_vars + 65_536;
+        // Field: `lhs = v.field` => propagate field-sensitive object `(o::field)` with true field-depth k-limiting
+        let n_fields = fields_by_rhs[v as usize].len();
+        if n_fields > 0 {
             for o in delta.iter_bits() {
-                for &(lhs, fid) in &field_edges {
-                    let k_limited = {
-                        let base_name = id_to_str[o as usize].as_str();
-                        let fld_name = id_to_str[fid as usize].as_str();
-                        base_name.matches("::").count() >= 2
-                            || (base_name.ends_with(fld_name)
-                                && base_name
-                                    .strip_suffix(fld_name)
-                                    .is_some_and(|p| p.ends_with("::")))
-                            || id_to_str.len() >= max_total_vars
-                    };
+                for fi in 0..n_fields {
+                    let (lhs, fid) = fields_by_rhs[v as usize][fi];
+                    let depth = field_depth[o as usize];
+                    let k_limited = depth >= MAX_FIELD_DEPTH
+                        || last_field_id[o as usize] == Some(fid)
+                        || id_to_str.len() >= max_total_vars;
                     let fld_obj = if k_limited {
-                        // k-limiting: collapse recursive/deep field paths back onto `o`
                         o
                     } else if let Some(&existing) = field_cache.get(&(o, fid)) {
                         existing
                     } else {
                         let key = format!("{}::{}", id_to_str[o as usize], id_to_str[fid as usize]);
-                        let _off = field_offsets.get(&key).copied();
                         let id = id_to_str.len() as u32;
                         id_to_str.push(key);
                         field_cache.insert((o, fid), id);
-                        id
-                    };
-                    while pts.len() <= fld_obj as usize {
-                        let next_id = pts.len() as u32;
                         pts.push(SparseBitSet::default());
                         delta_pts.push(SparseBitSet::default());
                         copy_adj.push(Vec::new());
+                        copy_adj_set.push(FxHashSet::default());
                         loads_by_rhs.push(Vec::new());
                         stores_by_lhs.push(Vec::new());
                         fields_by_rhs.push(Vec::new());
                         in_wl.push(false);
-                        if rep_of.len() <= next_id as usize {
-                            rep_of.push(next_id);
-                        }
-                    }
-                    if pts[lhs as usize].insert(fld_obj) {
+                        rep_of.push(id);
+                        field_depth.push(depth + 1);
+                        last_field_id.push(Some(fid));
+                        id
+                    };
+                    if pts[lhs as usize].len_bits() >= MAX_PTS_PER_VAR {
+                        truncated = true;
+                    } else if pts[lhs as usize].insert(fld_obj) {
                         delta_pts[lhs as usize].insert(fld_obj);
                         if !in_wl[lhs as usize] {
                             in_wl[lhs as usize] = true;
@@ -472,10 +523,13 @@ pub fn solve_andersen_points_to(shards: &[TuShard]) -> AndersenResult {
             }
         }
 
-        // Delta propagation along copy edges `v -> dst`
-        let dsts = copy_adj[v as usize].clone();
-        for dst in dsts {
-            pts[dst as usize].union_with_delta(&delta, MAX_PTS_PER_VAR, &mut new_bits_buf);
+        // Delta propagation along copy edges `v -> dst` (index-based, zero cloning)
+        let n_dsts = copy_adj[v as usize].len();
+        for di in 0..n_dsts {
+            let dst = copy_adj[v as usize][di];
+            if pts[dst as usize].union_with_delta(&delta, MAX_PTS_PER_VAR, &mut new_bits_buf) {
+                truncated = true;
+            }
             if !new_bits_buf.is_empty() {
                 for &b in &new_bits_buf {
                     delta_pts[dst as usize].insert(b);
@@ -510,6 +564,7 @@ pub fn solve_andersen_points_to(shards: &[TuShard]) -> AndersenResult {
         resolved_alias_vars,
         scc_collapsed,
         iterations,
+        truncated,
     }
 }
 
@@ -612,6 +667,7 @@ mod tests {
         let res = solve_andersen_points_to(&[shard]);
         assert!(res.scc_collapsed >= 2);
         assert!(res.may_alias("p", "r"));
+        assert!(!res.may_alias("nonexistent", "nonexistent"));
         assert!(res.points_to("f_dst").is_some_and(|s| s.contains("heap@1::buf")));
     }
 
@@ -628,5 +684,26 @@ mod tests {
         let res = solve_andersen_points_to(&[shard]);
         assert!(res.points_to("p").is_some_and(|s| s.contains("heap@head")));
         assert!(res.iterations < 100);
+    }
+
+    #[test]
+    fn andersen_preserves_field_sensitivity_for_scoped_names() {
+        let mut b = TuShardBuilder::with_capacity("scoped.c", 6, 6);
+        let p = b.intern("tu0::func::p").0;
+        let obj = b.intern("tu0::func::obj").0;
+        let fld_a = b.intern("a").0;
+        let fld_b = b.intern("b").0;
+        let dst_a = b.intern("tu0::func::pa").0;
+        let dst_b = b.intern("tu0::func::pb").0;
+
+        b.add_ptr_constraint(PtrConstraint { node_id: 0, enclosing_fn: 0, lhs_sym: p, rhs_sym: obj, field_sym: u32::MAX, kind: 4, _pad: [0; 3] });
+        b.add_ptr_constraint(PtrConstraint { node_id: 1, enclosing_fn: 0, lhs_sym: dst_a, rhs_sym: p, field_sym: fld_a, kind: 5, _pad: [0; 3] });
+        b.add_ptr_constraint(PtrConstraint { node_id: 2, enclosing_fn: 0, lhs_sym: dst_b, rhs_sym: p, field_sym: fld_b, kind: 5, _pad: [0; 3] });
+
+        let shard = b.finish();
+        let res = solve_andersen_points_to(&[shard]);
+        assert!(res.points_to("tu0::func::pa").is_some_and(|s| s.contains("tu0::func::obj::a")));
+        assert!(res.points_to("tu0::func::pb").is_some_and(|s| s.contains("tu0::func::obj::b")));
+        assert!(!res.may_alias("tu0::func::pa", "tu0::func::pb"));
     }
 }

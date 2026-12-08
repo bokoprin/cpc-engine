@@ -1,4 +1,4 @@
-// Native C++17 Clang LibTooling Direct Binary TUSHARD3 Extractor (v0.4 — High-Precision).
+// Native C++17 Clang LibTooling Direct Binary TUSHARD4 Extractor (v0.4 — High-Precision).
 // Extracts:
 // - Full AST, multi-exit CFG (return-aware), CDG, Call, and complete Def-Use / RHS->LHS / Arg->Call DataFlow
 // - Canonical StructType::field normalization for Field-Sensitive Andersen Points-To & Indirect Calls
@@ -21,7 +21,10 @@
 #include <clang/Tooling/Tooling.h>
 #include <llvm/ADT/SmallString.h>
 
+#include <cerrno>
 #include <cstdint>
+#include <cstdlib>
+#include <filesystem>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -1577,62 +1580,160 @@ public:
 };
 
 template <typename T>
-static void write_vec(std::ofstream& out, const std::vector<T>& v) {
+static bool write_vec(std::ofstream& out, const std::vector<T>& v) {
+    if (v.size() > static_cast<size_t>(std::numeric_limits<uint32_t>::max())) {
+        std::cerr << "Shard vector length exceeds u32::MAX\n";
+        return false;
+    }
     uint32_t len = static_cast<uint32_t>(v.size());
     out.write(reinterpret_cast<const char*>(&len), sizeof(len));
-    if (len > 0) out.write(reinterpret_cast<const char*>(v.data()), len * sizeof(T));
+    if (len > 0) out.write(reinterpret_cast<const char*>(v.data()), static_cast<std::streamsize>(len) * sizeof(T));
+    return out.good();
 }
 
-static void write_u32(std::ofstream& out, uint32_t v) {
+static bool write_u32(std::ofstream& out, uint32_t v) {
     out.write(reinterpret_cast<const char*>(&v), sizeof(v));
+    return out.good();
 }
 
 static bool write_tushard_file(const std::string& out_path, const ShardData& S) {
-    std::ofstream out(out_path, std::ios::binary | std::ios::trunc);
-    if (!out) return false;
-    out.write(SHARD_MAGIC, 8);
-    write_u32(out, static_cast<uint32_t>(S.tu_name.size()));
-    out.write(S.tu_name.data(), S.tu_name.size());
+    if (S.tu_name.size() > static_cast<size_t>(std::numeric_limits<uint32_t>::max())) {
+        std::cerr << "tu_name length exceeds u32::MAX\n";
+        return false;
+    }
+    std::string tmp_path = out_path + ".tmp";
+    {
+        std::ofstream out(tmp_path, std::ios::binary | std::ios::trunc);
+        if (!out) return false;
+        out.write(SHARD_MAGIC, 8);
+        if (!write_u32(out, static_cast<uint32_t>(S.tu_name.size()))) return false;
+        out.write(S.tu_name.data(), static_cast<std::streamsize>(S.tu_name.size()));
 
-    write_vec(out, S.str_offsets);
-    write_vec(out, S.str_bytes);
-    write_vec(out, S.node_kind);
-    write_vec(out, S.node_flags);
-    write_vec(out, S.node_sym);
-    write_vec(out, S.node_type);
-    write_vec(out, S.node_span);
+        if (!write_vec(out, S.str_offsets) ||
+            !write_vec(out, S.str_bytes) ||
+            !write_vec(out, S.node_kind) ||
+            !write_vec(out, S.node_flags) ||
+            !write_vec(out, S.node_sym) ||
+            !write_vec(out, S.node_type) ||
+            !write_vec(out, S.node_span)) {
+            std::remove(tmp_path.c_str());
+            return false;
+        }
 
-    std::vector<std::pair<uint32_t, const std::vector<std::pair<uint32_t, uint32_t>>*>> layers;
-    if (!S.edges_ast.empty()) layers.push_back({EL_Ast, &S.edges_ast});
-    if (!S.edges_cfg.empty()) layers.push_back({EL_Cfg, &S.edges_cfg});
-    if (!S.edges_call.empty()) layers.push_back({EL_Call, &S.edges_call});
-    if (!S.edges_df.empty()) layers.push_back({EL_DataFlow, &S.edges_df});
-    if (!S.edges_cdg.empty()) layers.push_back({EL_Cdg, &S.edges_cdg});
+        std::vector<std::pair<uint32_t, const std::vector<std::pair<uint32_t, uint32_t>>*>> layers;
+        if (!S.edges_ast.empty()) layers.push_back({EL_Ast, &S.edges_ast});
+        if (!S.edges_cfg.empty()) layers.push_back({EL_Cfg, &S.edges_cfg});
+        if (!S.edges_call.empty()) layers.push_back({EL_Call, &S.edges_call});
+        if (!S.edges_df.empty()) layers.push_back({EL_DataFlow, &S.edges_df});
+        if (!S.edges_cdg.empty()) layers.push_back({EL_Cdg, &S.edges_cdg});
 
-    write_u32(out, static_cast<uint32_t>(layers.size()));
-    for (auto& kv : layers) {
-        write_u32(out, kv.first);
-        write_u32(out, static_cast<uint32_t>(kv.second->size()));
-        for (const auto& e : *kv.second) {
-            uint32_t pair[2] = {e.first, e.second};
-            out.write(reinterpret_cast<const char*>(pair), 8);
+        if (!write_u32(out, static_cast<uint32_t>(layers.size()))) {
+            std::remove(tmp_path.c_str());
+            return false;
+        }
+        for (auto& kv : layers) {
+            if (kv.second->size() > static_cast<size_t>(std::numeric_limits<uint32_t>::max())) {
+                std::remove(tmp_path.c_str());
+                return false;
+            }
+            write_u32(out, kv.first);
+            write_u32(out, static_cast<uint32_t>(kv.second->size()));
+            for (const auto& e : *kv.second) {
+                uint32_t pair[2] = {e.first, e.second};
+                out.write(reinterpret_cast<const char*>(pair), 8);
+            }
+        }
+
+        if (!write_vec(out, S.init_bindings) ||
+            !write_vec(out, S.call_sites) ||
+            !write_vec(out, S.switch_cases) ||
+            !write_vec(out, S.global_accesses) ||
+            !write_vec(out, S.ptr_constraints) ||
+            !write_vec(out, S.guard_metas) ||
+            !write_vec(out, S.lock_events) ||
+            !write_vec(out, S.type_layouts) ||
+            !write_vec(out, S.field_layouts) ||
+            !write_vec(out, S.raii_dtors) ||
+            !write_vec(out, S.call_args) ||
+            !write_vec(out, S.path_conds) ||
+            !write_vec(out, S.symbol_usrs) ||
+            !out.good()) {
+            std::remove(tmp_path.c_str());
+            return false;
         }
     }
+    if (std::rename(tmp_path.c_str(), out_path.c_str()) != 0) {
+        std::remove(tmp_path.c_str());
+        return false;
+    }
+    return true;
+}
 
-    write_vec(out, S.init_bindings);
-    write_vec(out, S.call_sites);
-    write_vec(out, S.switch_cases);
-    write_vec(out, S.global_accesses);
-    write_vec(out, S.ptr_constraints);
-    write_vec(out, S.guard_metas);
-    write_vec(out, S.lock_events);
-    write_vec(out, S.type_layouts);
-    write_vec(out, S.field_layouts);
-    write_vec(out, S.raii_dtors);
-    write_vec(out, S.call_args);
-    write_vec(out, S.path_conds);
-    write_vec(out, S.symbol_usrs);
-    return out.good();
+static bool parse_u32_noexcept(const std::string& s, uint32_t& out) {
+    if (s.empty()) return false;
+    errno = 0;
+    char* end = nullptr;
+    unsigned long v = std::strtoul(s.c_str(), &end, 10);
+    if (errno != 0 || end == s.c_str() || *end != '\0' ||
+        v > static_cast<unsigned long>(std::numeric_limits<uint32_t>::max())) {
+        return false;
+    }
+    out = static_cast<uint32_t>(v);
+    return true;
+}
+
+static std::string unescape_tsv_field(const std::string& s) {
+    std::string out;
+    out.reserve(s.size());
+    for (size_t i = 0; i < s.size(); ++i) {
+        if (s[i] == '\\' && i + 1 < s.size()) {
+            char next = s[++i];
+            switch (next) {
+                case 't': out.push_back('\t'); break;
+                case 'n': out.push_back('\n'); break;
+                case 'r': out.push_back('\r'); break;
+                case '\\': out.push_back('\\'); break;
+                default:
+                    out.push_back('\\');
+                    out.push_back(next);
+                    break;
+            }
+        } else {
+            out.push_back(s[i]);
+        }
+    }
+    return out;
+}
+
+static std::string detect_clang_resource_dir() {
+    if (const char* env = std::getenv("CPG_CLANG_RESOURCE_DIR")) {
+        if (env[0] != '\0') return std::string(env);
+    }
+    std::error_code ec;
+    // Probe standard LLVM clang resource directories (newest version first)
+    std::string best;
+    const std::vector<std::string> roots = {
+        "/usr/lib/llvm-19/lib/clang",
+        "/usr/lib/llvm-18/lib/clang",
+        "/usr/lib/llvm-17/lib/clang",
+        "/usr/lib/llvm-16/lib/clang",
+        "/usr/lib/llvm-15/lib/clang",
+        "/usr/lib/llvm-14/lib/clang",
+        "/usr/lib/clang",
+    };
+    for (const auto& root : roots) {
+        if (!std::filesystem::is_directory(root, ec)) continue;
+        for (const auto& entry : std::filesystem::directory_iterator(root, ec)) {
+            if (entry.is_directory(ec)) {
+                auto inc = entry.path() / "include";
+                if (std::filesystem::is_directory(inc, ec)) {
+                    best = entry.path().string();
+                    return best;
+                }
+            }
+        }
+    }
+    return best;
 }
 
 } // namespace
@@ -1643,11 +1744,22 @@ static int run_single_tu(
     uint32_t tu_id,
     const std::vector<std::string>& extra_args
 ) {
+    static const std::string detected_resource_dir = detect_clang_resource_dir();
+
     std::vector<std::string> clang_args;
     clang_args.reserve(extra_args.size() + 3);
     clang_args.push_back("-fsyntax-only");
     clang_args.push_back("-Wno-everything");
-    clang_args.push_back("-resource-dir=/usr/lib/llvm-14/lib/clang/14.0.6");
+    bool has_resource_dir = false;
+    for (const auto& a : extra_args) {
+        if (a == "-resource-dir" || a.rfind("-resource-dir=", 0) == 0) {
+            has_resource_dir = true;
+            break;
+        }
+    }
+    if (!has_resource_dir && !detected_resource_dir.empty()) {
+        clang_args.push_back("-resource-dir=" + detected_resource_dir);
+    }
     for (const auto& a : extra_args) clang_args.push_back(a);
 
     std::ifstream ifs(source_file, std::ios::binary);
@@ -1662,7 +1774,13 @@ static int run_single_tu(
     shard.tu_file_id = tu_id;
 
     auto action = std::make_unique<CpgFrontendAction>(shard);
-    tooling::runToolOnCodeWithArgs(std::move(action), code, clang_args, source_file);
+    bool ok = tooling::runToolOnCodeWithArgs(std::move(action), code, clang_args, source_file);
+    if (!ok) {
+        std::cerr << "Warning: Clang reported parse/compile errors for: " << source_file << "\n";
+        if (shard.node_kind.empty()) {
+            return 4;
+        }
+    }
 
     if (!write_tushard_file(out_file, shard)) {
         std::cerr << "Failed to write output shard: " << out_file << "\n";
@@ -1678,6 +1796,8 @@ int main(int argc, const char** argv) {
             std::cerr << "Failed to open batch file: " << argv[2] << "\n";
             return 1;
         }
+        std::error_code cwd_ec;
+        std::filesystem::path orig_cwd = std::filesystem::current_path(cwd_ec);
         std::string line;
         while (std::getline(bf, line)) {
             if (line.empty()) continue;
@@ -1686,16 +1806,34 @@ int main(int argc, const char** argv) {
             while (true) {
                 size_t tab = line.find('\t', start);
                 if (tab == std::string::npos) {
-                    parts.push_back(line.substr(start));
+                    parts.push_back(unescape_tsv_field(line.substr(start)));
                     break;
                 }
-                parts.push_back(line.substr(start, tab - start));
+                parts.push_back(unescape_tsv_field(line.substr(start, tab - start)));
                 start = tab + 1;
             }
-            if (parts.size() < 3) continue;
-            uint32_t tu_id = static_cast<uint32_t>(std::stoul(parts[0]));
-            std::vector<std::string> args(parts.begin() + 3, parts.end());
-            int rc = run_single_tu(parts[1], parts[2], tu_id, args);
+            if (parts.size() < 4) continue;
+            uint32_t tu_id = 0;
+            if (!parse_u32_noexcept(parts[0], tu_id)) {
+                std::cerr << "Invalid tu_id in batch file: " << parts[0] << "\n";
+                return 1;
+            }
+            const std::string& source_file = parts[1];
+            const std::string& out_file = parts[2];
+            const std::string& work_dir = parts[3];
+            if (!work_dir.empty()) {
+                std::error_code ec;
+                std::filesystem::current_path(work_dir, ec);
+            } else if (!cwd_ec) {
+                std::error_code ec;
+                std::filesystem::current_path(orig_cwd, ec);
+            }
+            std::vector<std::string> args(parts.begin() + 4, parts.end());
+            int rc = run_single_tu(source_file, out_file, tu_id, args);
+            if (!cwd_ec) {
+                std::error_code ec;
+                std::filesystem::current_path(orig_cwd, ec);
+            }
             if (rc != 0) return rc;
         }
         return 0;
@@ -1706,12 +1844,13 @@ int main(int argc, const char** argv) {
     }
     std::string source_file = argv[1];
     std::string out_file = argv[2];
-    uint32_t tu_id = static_cast<uint32_t>(std::stoul(argv[3]));
+    uint32_t tu_id = 0;
+    if (!parse_u32_noexcept(argv[3], tu_id)) {
+        std::cerr << "Invalid tu_id: " << argv[3] << "\n";
+        return 1;
+    }
 
-    std::vector<std::string> clang_args;
-    clang_args.push_back("-fsyntax-only");
-    clang_args.push_back("-Wno-everything");
-    clang_args.push_back("-resource-dir=/usr/lib/llvm-14/lib/clang/14.0.6");
+    std::vector<std::string> extra_args;
     bool after_dash = false;
     for (int i = 4; i < argc; ++i) {
         std::string a = argv[i];
@@ -1719,26 +1858,8 @@ int main(int argc, const char** argv) {
             after_dash = true;
             continue;
         }
-        clang_args.push_back(a);
+        extra_args.push_back(a);
     }
 
-    std::ifstream ifs(source_file, std::ios::binary);
-    if (!ifs) {
-        std::cerr << "Failed to open source file: " << source_file << "\n";
-        return 2;
-    }
-    std::string code((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
-
-    ShardData shard;
-    shard.tu_name = source_file;
-    shard.tu_file_id = tu_id;
-
-    auto action = std::make_unique<CpgFrontendAction>(shard);
-    tooling::runToolOnCodeWithArgs(std::move(action), code, clang_args, source_file);
-
-    if (!write_tushard_file(out_file, shard)) {
-        std::cerr << "Failed to write output shard: " << out_file << "\n";
-        return 3;
-    }
-    return 0;
+    return run_single_tu(source_file, out_file, tu_id, extra_args);
 }

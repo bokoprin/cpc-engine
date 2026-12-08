@@ -45,10 +45,11 @@ pub trait IfdsProblem<D: Copy + Eq + Hash> {
 pub struct IfdsSolution<D: Copy + Eq + Hash> {
     /// Node -> set of reachable facts at that node.
     pub reachable_facts: FxHashMap<u32, FxHashSet<D>>,
-    /// Witness parent map: `(node, fact) -> prev_node` for trace reconstruction.
-    parent_node: FxHashMap<(u32, IfdsFact<D>), u32>,
+    /// Witness parent map: `(node, fact) -> (prev_node, prev_fact)` for trace reconstruction.
+    parent_node: FxHashMap<(u32, IfdsFact<D>), (u32, IfdsFact<D>)>,
     pub path_edges_explored: usize,
     pub summary_edges_created: usize,
+    pub truncated: bool,
 }
 
 impl<D: Copy + Eq + Hash> IfdsSolution<D> {
@@ -57,21 +58,32 @@ impl<D: Copy + Eq + Hash> IfdsSolution<D> {
         let mut cur_node = target_node;
         let mut cur_fact = IfdsFact::Fact(fact);
         let mut seen = FxHashSet::default();
-        seen.insert(cur_node);
+        seen.insert((cur_node, cur_fact));
         for _ in 0..max_steps {
-            if let Some(&prev) = self.parent_node.get(&(cur_node, cur_fact)) {
-                if !seen.insert(prev) {
+            if let Some(&(prev_node, prev_fact)) = self.parent_node.get(&(cur_node, cur_fact)) {
+                if !seen.insert((prev_node, prev_fact)) {
                     break;
                 }
-                path.push(prev);
-                cur_node = prev;
-            } else if let Some(&prev) = self.parent_node.get(&(cur_node, IfdsFact::Zero)) {
-                if !seen.insert(prev) {
+                if path.last().copied() != Some(prev_node) {
+                    path.push(prev_node);
+                }
+                cur_node = prev_node;
+                cur_fact = prev_fact;
+            } else if cur_fact != IfdsFact::Zero {
+                if let Some(&(prev_node, prev_fact)) =
+                    self.parent_node.get(&(cur_node, IfdsFact::Zero))
+                {
+                    if !seen.insert((prev_node, prev_fact)) {
+                        break;
+                    }
+                    if path.last().copied() != Some(prev_node) {
+                        path.push(prev_node);
+                    }
+                    cur_node = prev_node;
+                    cur_fact = prev_fact;
+                } else {
                     break;
                 }
-                path.push(prev);
-                cur_node = prev;
-                cur_fact = IfdsFact::Zero;
             } else {
                 break;
             }
@@ -91,23 +103,29 @@ where
 
     let mut path_edges: FxHashSet<PathEdge<D>> = FxHashSet::default();
     let mut worklist: VecDeque<PathEdge<D>> = VecDeque::new();
-    let mut summary_edges: FxHashMap<(u32, IfdsFact<D>), Vec<IfdsFact<D>>> = FxHashMap::default();
-    let mut incoming_calls: FxHashMap<(u32, IfdsFact<D>), Vec<(u32, IfdsFact<D>)>> = FxHashMap::default();
-    let mut end_summaries: FxHashMap<(u32, IfdsFact<D>), Vec<IfdsFact<D>>> = FxHashMap::default();
+    let mut summary_edges: FxHashMap<(u32, IfdsFact<D>), FxHashSet<IfdsFact<D>>> =
+        FxHashMap::default();
+    let mut incoming_calls: FxHashMap<(u32, IfdsFact<D>), FxHashSet<(u32, IfdsFact<D>)>> =
+        FxHashMap::default();
+    let mut end_summaries: FxHashMap<(u32, IfdsFact<D>), FxHashSet<IfdsFact<D>>> =
+        FxHashMap::default();
     let mut reachable_facts: FxHashMap<u32, FxHashSet<D>> = FxHashMap::default();
-    let mut parent_node: FxHashMap<(u32, IfdsFact<D>), u32> = FxHashMap::default();
+    let mut parent_node: FxHashMap<(u32, IfdsFact<D>), (u32, IfdsFact<D>)> = FxHashMap::default();
     let mut summary_edges_created = 0usize;
+    let mut truncated = false;
 
     let propagate = |d1_node: u32,
-                         d1: IfdsFact<D>,
-                         n: u32,
-                         d2: IfdsFact<D>,
-                         prev: Option<u32>,
-                         wl: &mut VecDeque<PathEdge<D>>,
-                         pe: &mut FxHashSet<PathEdge<D>>,
-                         rf: &mut FxHashMap<u32, FxHashSet<D>>,
-                         pn: &mut FxHashMap<(u32, IfdsFact<D>), u32>| {
+                     d1: IfdsFact<D>,
+                     n: u32,
+                     d2: IfdsFact<D>,
+                     prev: Option<(u32, IfdsFact<D>)>,
+                     wl: &mut VecDeque<PathEdge<D>>,
+                     pe: &mut FxHashSet<PathEdge<D>>,
+                     rf: &mut FxHashMap<u32, FxHashSet<D>>,
+                     pn: &mut FxHashMap<(u32, IfdsFact<D>), (u32, IfdsFact<D>)>,
+                     trunc: &mut bool| {
         if pe.len() >= max_edges {
+            *trunc = true;
             return;
         }
         let edge = (d1_node, d1, n, d2);
@@ -134,11 +152,13 @@ where
             &mut path_edges,
             &mut reachable_facts,
             &mut parent_node,
+            &mut truncated,
         );
     }
 
     while let Some((sp_fn, d1, n, d2)) = worklist.pop_front() {
-        if problem.is_call_site(n) {
+        let is_call = problem.is_call_site(n);
+        if is_call {
             let ret_site = problem.return_site(n);
             for callee in problem.callees(n) {
                 let entry = problem.fn_entry_of_callee(callee);
@@ -148,37 +168,55 @@ where
                         d3,
                         entry,
                         d3,
-                        Some(n),
+                        Some((n, d2)),
                         &mut worklist,
                         &mut path_edges,
                         &mut reachable_facts,
                         &mut parent_node,
+                        &mut truncated,
                     );
                     incoming_calls
                         .entry((entry, d3))
                         .or_default()
-                        .push((n, d1));
+                        .insert((n, d1));
 
                     if let Some(rs) = ret_site {
                         if let Some(exits) = end_summaries.get(&(entry, d3)).cloned() {
                             for d4 in exits {
                                 for d5 in problem.return_flow(n, entry, rs, d4) {
-                                    summary_edges
-                                        .entry((n, d2))
-                                        .or_default()
-                                        .push(d5);
-                                    summary_edges_created += 1;
+                                    if summary_edges.entry((n, d2)).or_default().insert(d5) {
+                                        summary_edges_created += 1;
+                                    }
                                     propagate(
                                         sp_fn,
                                         d1,
                                         rs,
                                         d5,
-                                        Some(n),
+                                        Some((n, d2)),
                                         &mut worklist,
                                         &mut path_edges,
                                         &mut reachable_facts,
                                         &mut parent_node,
+                                        &mut truncated,
                                     );
+                                    if rs == n {
+                                        for m in problem.normal_succs(n) {
+                                            for d6 in problem.normal_flow(n, m, d5) {
+                                                propagate(
+                                                    sp_fn,
+                                                    d1,
+                                                    m,
+                                                    d6,
+                                                    Some((n, d5)),
+                                                    &mut worklist,
+                                                    &mut path_edges,
+                                                    &mut reachable_facts,
+                                                    &mut parent_node,
+                                                    &mut truncated,
+                                                );
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -192,12 +230,31 @@ where
                         d1,
                         rs,
                         d3,
-                        Some(n),
+                        Some((n, d2)),
                         &mut worklist,
                         &mut path_edges,
                         &mut reachable_facts,
                         &mut parent_node,
+                        &mut truncated,
                     );
+                    if rs == n {
+                        for m in problem.normal_succs(n) {
+                            for d4 in problem.normal_flow(n, m, d3) {
+                                propagate(
+                                    sp_fn,
+                                    d1,
+                                    m,
+                                    d4,
+                                    Some((n, d3)),
+                                    &mut worklist,
+                                    &mut path_edges,
+                                    &mut reachable_facts,
+                                    &mut parent_node,
+                                    &mut truncated,
+                                );
+                            }
+                        }
+                    }
                 }
                 if let Some(sums) = summary_edges.get(&(n, d2)).cloned() {
                     for d3 in sums {
@@ -206,17 +263,38 @@ where
                             d1,
                             rs,
                             d3,
-                            Some(n),
+                            Some((n, d2)),
                             &mut worklist,
                             &mut path_edges,
                             &mut reachable_facts,
                             &mut parent_node,
+                            &mut truncated,
                         );
+                        if rs == n {
+                            for m in problem.normal_succs(n) {
+                                for d4 in problem.normal_flow(n, m, d3) {
+                                    propagate(
+                                        sp_fn,
+                                        d1,
+                                        m,
+                                        d4,
+                                        Some((n, d3)),
+                                        &mut worklist,
+                                        &mut path_edges,
+                                        &mut reachable_facts,
+                                        &mut parent_node,
+                                        &mut truncated,
+                                    );
+                                }
+                            }
+                        }
                     }
                 }
             }
-        } else if problem.is_exit_node(n) {
-            end_summaries.entry((sp_fn, d1)).or_default().push(d2);
+        }
+
+        if problem.is_exit_node(n) {
+            end_summaries.entry((sp_fn, d1)).or_default().insert(d2);
             if let Some(callers) = incoming_calls.get(&(sp_fn, d1)).cloned() {
                 for (call_n, caller_d1) in callers {
                     let caller_fn = problem.enclosing_fn(call_n).unwrap_or(call_n);
@@ -228,17 +306,38 @@ where
                                 caller_d1,
                                 rs,
                                 d4,
-                                Some(n),
+                                Some((n, d2)),
                                 &mut worklist,
                                 &mut path_edges,
                                 &mut reachable_facts,
                                 &mut parent_node,
+                                &mut truncated,
                             );
+                            if rs == call_n {
+                                for m in problem.normal_succs(rs) {
+                                    for d5 in problem.normal_flow(rs, m, d4) {
+                                        propagate(
+                                            caller_fn,
+                                            caller_d1,
+                                            m,
+                                            d5,
+                                            Some((rs, d4)),
+                                            &mut worklist,
+                                            &mut path_edges,
+                                            &mut reachable_facts,
+                                            &mut parent_node,
+                                            &mut truncated,
+                                        );
+                                    }
+                                }
+                            }
                         }
                     }
                 }
             }
-        } else {
+        }
+
+        if !is_call {
             for m in problem.normal_succs(n) {
                 for d3 in problem.normal_flow(n, m, d2) {
                     propagate(
@@ -246,11 +345,12 @@ where
                         d1,
                         m,
                         d3,
-                        Some(n),
+                        Some((n, d2)),
                         &mut worklist,
                         &mut path_edges,
                         &mut reachable_facts,
                         &mut parent_node,
+                        &mut truncated,
                     );
                 }
             }
@@ -262,6 +362,7 @@ where
         parent_node,
         path_edges_explored: path_edges.len(),
         summary_edges_created,
+        truncated,
     }
 }
 
@@ -277,6 +378,7 @@ pub struct IfdsTaintReport {
     pub traces: Vec<TaintFindingTrace>,
     pub path_edges_explored: usize,
     pub summary_edges_created: usize,
+    pub truncated: bool,
 }
 
 /// Context-sensitive IFDS taint reachability over SVFG + Call-Return pairs.
@@ -443,21 +545,41 @@ pub fn run_ifds_taint(
             vec![d]
         }
         fn call_flow(&self, call: u32, callee: u32, d: IfdsFact<u8>) -> Vec<IfdsFact<u8>> {
-            if let IfdsFact::Fact(1) = d {
-                // Only propagate taint into callee if an actual argument or call itself carries it
-                let _ = (call, callee);
-                vec![d]
-            } else {
-                vec![d]
+            if self.sanitizer_nodes.contains(&call) {
+                return Vec::new();
             }
+            if let IfdsFact::Fact(1) = d {
+                // Only propagate taint into callee if callee takes parameters or has no explicit param metadata.
+                let has_params = self.fn_params.get(&callee).is_none_or(|p| !p.is_empty());
+                let has_args = self.call_args_map.get(&call).is_none_or(|a| !a.is_empty());
+                if has_params && has_args {
+                    return vec![d];
+                }
+                return Vec::new();
+            }
+            vec![d]
         }
-        fn return_flow(&self, _call: u32, _callee_exit: u32, _ret_site: u32, d: IfdsFact<u8>) -> Vec<IfdsFact<u8>> {
+        fn return_flow(&self, call: u32, _callee_exit: u32, _ret_site: u32, d: IfdsFact<u8>) -> Vec<IfdsFact<u8>> {
+            if self.sanitizer_nodes.contains(&call) {
+                return Vec::new();
+            }
             vec![d]
         }
         fn call_to_return_flow(&self, call: u32, _ret_site: u32, d: IfdsFact<u8>) -> Vec<IfdsFact<u8>> {
-            // If a call has a positional param mapping, propagate along summary or directly if internal
-            let _ = (self.call_args_map.get(&call), self.fn_params);
-            vec![d]
+            if self.sanitizer_nodes.contains(&call) {
+                return Vec::new();
+            }
+            // If callee has a known body with return statements, let summary edges carry return taint;
+            // otherwise (void/extern/incomplete body) preserve local taint through call-to-return.
+            let has_internal_return = self
+                .call_targets
+                .get(&call)
+                .is_some_and(|targets| targets.iter().any(|t| self.fn_returns.contains_key(t)));
+            if has_internal_return {
+                Vec::new()
+            } else {
+                vec![d]
+            }
         }
     }
 
@@ -489,6 +611,7 @@ pub fn run_ifds_taint(
         traces,
         path_edges_explored: sol.path_edges_explored,
         summary_edges_created: sol.summary_edges_created,
+        truncated: sol.truncated,
     }
 }
 
@@ -559,5 +682,63 @@ mod tests {
         assert!(sol.reachable_facts.get(&2).is_some_and(|s| s.contains(&1)));
         // Caller B's return site (node 4) is NOT tainted (CFL-reachability prevents A -> helper -> B leak!)
         assert!(!sol.reachable_facts.get(&4).is_some_and(|s| s.contains(&1)));
+    }
+
+    #[test]
+    fn ifds_propagates_past_self_return_site_and_reconstructs_fact_transforming_witness() {
+        struct SelfRetIfds;
+        impl IfdsProblem<u8> for SelfRetIfds {
+            fn seeds(&self) -> Vec<(u32, u8)> {
+                vec![(1, 1)]
+            }
+            fn is_call_site(&self, node: u32) -> bool {
+                node == 1
+            }
+            fn callees(&self, call_node: u32) -> Vec<u32> {
+                if call_node == 1 { vec![10] } else { vec![] }
+            }
+            fn return_site(&self, call_node: u32) -> Option<u32> {
+                Some(call_node)
+            }
+            fn normal_succs(&self, node: u32) -> Vec<u32> {
+                match node {
+                    1 => vec![2],
+                    10 => vec![11],
+                    _ => vec![],
+                }
+            }
+            fn is_exit_node(&self, node: u32) -> bool {
+                node == 11
+            }
+            fn enclosing_fn(&self, node: u32) -> Option<u32> {
+                match node {
+                    1 | 2 => Some(100),
+                    10 | 11 => Some(10),
+                    _ => None,
+                }
+            }
+            fn normal_flow(&self, src: u32, dst: u32, f: IfdsFact<u8>) -> Vec<IfdsFact<u8>> {
+                if src == 1 && dst == 2 && f == IfdsFact::Fact(1) {
+                    vec![IfdsFact::Fact(2)]
+                } else {
+                    vec![f]
+                }
+            }
+            fn call_flow(&self, _c: u32, _callee: u32, f: IfdsFact<u8>) -> Vec<IfdsFact<u8>> {
+                vec![f]
+            }
+            fn return_flow(&self, _c: u32, _e: u32, _r: u32, f: IfdsFact<u8>) -> Vec<IfdsFact<u8>> {
+                vec![f]
+            }
+            fn call_to_return_flow(&self, _c: u32, _r: u32, _f: IfdsFact<u8>) -> Vec<IfdsFact<u8>> {
+                vec![]
+            }
+        }
+
+        let sol = solve_ifds(&SelfRetIfds, 1000);
+        assert!(sol.reachable_facts.get(&2).is_some_and(|s| s.contains(&2)));
+        let witness = sol.reconstruct_witness(2, 2, 16);
+        assert_eq!(witness.first().copied(), Some(1));
+        assert_eq!(witness.last().copied(), Some(2));
     }
 }

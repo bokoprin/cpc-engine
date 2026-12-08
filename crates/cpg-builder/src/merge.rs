@@ -9,7 +9,10 @@ use rayon::prelude::*;
 use std::collections::BTreeSet;
 use std::fs::{self, OpenOptions};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+
+static SLAB_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone)]
 pub struct MergeStats {
@@ -67,11 +70,17 @@ pub fn merge_and_write_slab_with_extras(
     let mut node_bases = Vec::with_capacity(shards.len() + 2);
     let mut total_tu_nodes = 0usize;
     for s in shards {
-        node_bases.push(total_tu_nodes as u32);
-        total_tu_nodes += s.num_nodes();
+        node_bases.push(
+            u32::try_from(total_tu_nodes).context("total_tu_nodes exceeds u32::MAX")?,
+        );
+        total_tu_nodes = total_tu_nodes
+            .checked_add(s.num_nodes())
+            .context("total_tu_nodes overflow")?;
     }
-    node_bases.push(total_tu_nodes as u32);
-    let total_nodes = total_tu_nodes + extra_nodes.len();
+    node_bases.push(u32::try_from(total_tu_nodes).context("total_tu_nodes exceeds u32::MAX")?);
+    let total_nodes = total_tu_nodes
+        .checked_add(extra_nodes.len())
+        .context("total_nodes overflow")?;
     ensure!(
         total_nodes <= u32::MAX as usize,
         "total_nodes {} exceeds u32::MAX",
@@ -117,9 +126,12 @@ pub fn merge_and_write_slab_with_extras(
         let gid = if prev_bytes == Some(bytes) {
             current_global_id.unwrap()
         } else {
-            let new_gid = (global_str_offsets.len() - 1) as u32;
+            let new_gid = u32::try_from(global_str_offsets.len() - 1)
+                .context("global symbol count exceeds u32::MAX")?;
             global_str_bytes.extend_from_slice(bytes);
-            global_str_offsets.push(global_str_bytes.len() as u32);
+            let new_off = u32::try_from(global_str_bytes.len())
+                .context("global string pool exceeds 4GiB (u32::MAX)")?;
+            global_str_offsets.push(new_off);
             prev_bytes = Some(bytes);
             current_global_id = Some(new_gid);
             new_gid
@@ -166,9 +178,10 @@ pub fn merge_and_write_slab_with_extras(
                 .par_iter()
                 .zip(deg_slices.into_par_iter())
                 .for_each(|(s, local_deg)| {
+                    let n_local = local_deg.len();
                     if let Ok(pos) = s.edges.binary_search_by_key(&layer_id, |(lid, _)| *lid) {
-                        for &(src, _dst) in &s.edges[pos].1 {
-                            if (src as usize) < local_deg.len() {
+                        for &(src, dst) in &s.edges[pos].1 {
+                            if (src as usize) < n_local && (dst as usize) < n_local {
                                 local_deg[src as usize] += 1;
                             }
                         }
@@ -286,10 +299,23 @@ pub fn merge_and_write_slab_with_extras(
     };
 
     if let Some(parent) = out_path.parent() {
-        fs::create_dir_all(parent)?;
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
     }
-    let tmp_path = out_path.with_extension("slab.tmp");
-    {
+    let seq = SLAB_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let fname = out_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("cpg");
+    let tmp_path = out_path.with_file_name(format!(
+        "{}.{}.{}.slab.tmp",
+        fname,
+        std::process::id(),
+        seq
+    ));
+
+    let write_res = (|| -> Result<()> {
         let file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -428,16 +454,17 @@ pub fn merge_and_write_slab_with_extras(
                                     .edges
                                     .binary_search_by_key(&plan.layer_id, |(lid, _)| *lid)
                                 {
+                                    let n_local = s.num_nodes();
                                     let n_base = node_bases_ref[t] as usize;
                                     let e_base = plan.offsets[n_base];
                                     let mut local_cur: Vec<u32> = plan.offsets
-                                        [n_base..n_base + s.num_nodes()]
+                                        [n_base..n_base + n_local]
                                         .iter()
                                         .map(|&off| off - e_base)
                                         .collect();
                                     let n_base_u32 = node_bases_ref[t];
                                     for &(src, dst) in &s.edges[pos].1 {
-                                        if (src as usize) < local_cur.len() {
+                                        if (src as usize) < n_local && (dst as usize) < n_local {
                                             let slot = local_cur[src as usize] as usize;
                                             local_cur[src as usize] = (slot + 1) as u32;
                                             local_targets[slot] = NodeId(n_base_u32 + dst);
@@ -450,13 +477,14 @@ pub fn merge_and_write_slab_with_extras(
                         let mut cur = plan.offsets[..total_nodes].to_vec();
                         for (t, s) in shards.iter().enumerate() {
                             let base = node_bases_ref[t];
+                            let n_local = s.num_nodes();
                             if let Ok(pos) = s
                                 .edges
                                 .binary_search_by_key(&plan.layer_id, |(lid, _)| *lid)
                             {
                                 for &(src, dst) in &s.edges[pos].1 {
-                                    let g_src = (base + src) as usize;
-                                    if g_src < total_nodes {
+                                    if (src as usize) < n_local && (dst as usize) < n_local {
+                                        let g_src = (base + src) as usize;
                                         let slot = cur[g_src] as usize;
                                         cur[g_src] = (slot + 1) as u32;
                                         dst_tgt[slot] = NodeId(base + dst);
@@ -482,8 +510,16 @@ pub fn merge_and_write_slab_with_extras(
         });
 
         mmap.flush()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
     }
-    fs::rename(&tmp_path, out_path)?;
+    if let Err(e) = fs::rename(&tmp_path, out_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e.into());
+    }
     let direct_mmap_write_time = t_mmap.elapsed();
 
     Ok(MergeStats {
