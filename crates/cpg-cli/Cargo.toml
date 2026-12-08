@@ -1,0 +1,17 @@
+[package]
+name = "cpg-cli"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+cpg-analysis = { path = "../cpg-analysis" }
+cpg-builder = { path = "../cpg-builder" }
+cpg-clang = { path = "../cpg-clang" }
+cpg-fuzzy = { path = "../cpg-fuzzy" }
+cpg-core = { path = "../cpg-core" }
+cpg-io = { path = "../cpg-io" }
+cpg-query = { path = "../cpg-query" }
+rustc-hash.workspace = true
+serde.workspace = true
+serde_json.workspace = true

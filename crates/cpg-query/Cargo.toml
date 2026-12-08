@@ -1,0 +1,9 @@
+[package]
+name = "cpg-query"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+cpg-core = { path = "../cpg-core" }
+rustc-hash.workspace = true

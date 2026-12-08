@@ -1,0 +1,680 @@
+use crate::config::AnalysisConfig;
+use crate::points_to::AndersenResult;
+use cpg_builder::{
+    CallSiteMeta, GlobalEdgeList, InitBinding, SyntheticNode, TuShard, NO_INT_VAL,
+};
+use cpg_core::{EdgeLayer, NodeFlags, NodeKind, Span};
+use rustc_hash::{FxHashMap, FxHashSet};
+use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, Default)]
+pub struct LinkSummary {
+    pub cross_tu_direct_calls: usize,
+    pub fn_ptr_table_entries: usize,
+    pub indirect_calls_resolved: usize,
+    pub points_to_edges: usize,
+    pub stm_tables_detected: usize,
+    pub stm_states: usize,
+    pub stm_events: usize,
+    pub stm_transitions: usize,
+    pub stm_dead_states: Vec<String>,
+    pub msg_channels: usize,
+    pub msg_flow_edges: usize,
+    pub interproc_df_edges: usize,
+    pub shared_global_races: Vec<SharedGlobalIssue>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SharedGlobalIssue {
+    pub var_name: String,
+    pub writers: Vec<String>,
+    pub readers: Vec<String>,
+    pub unprotected: bool,
+}
+
+pub struct LinkedProgram {
+    pub extra_nodes: Vec<SyntheticNode>,
+    pub extra_edges: Vec<GlobalEdgeList>,
+    pub summary: LinkSummary,
+}
+
+/// Executes all whole-program cross-TU linking passes over extracted `TuShard`s:
+/// 1. Cross-TU Direct Call linking (`EdgeLayer::Call`)
+/// 2. Function Pointer Tables / Ops structs / Dynamic assignments / Callbacks / C++ vtable (`EdgeLayer::IndirectCall` + `PointsTo`)
+/// 3. STM (State Transition Matrix) 1D/2D table extraction & Dead-State check (`EdgeLayer::StateTransition`)
+/// 4. Message Send/Receive & Event Bus matching (`EdgeLayer::MsgFlow`)
+/// 5. Interprocedural DataFlow (`EdgeLayer::DataFlow`) & Shared Global Concurrency check
+pub fn link_whole_program(shards: &[TuShard], cfg: &AnalysisConfig, andersen: &AndersenResult) -> LinkedProgram {
+    let mut node_bases = Vec::with_capacity(shards.len() + 1);
+    let mut total_tu_nodes = 0usize;
+    for s in shards {
+        node_bases.push(total_tu_nodes as u32);
+        total_tu_nodes += s.num_nodes();
+    }
+
+    let mut summary = LinkSummary::default();
+    let mut extra_nodes: Vec<SyntheticNode> = Vec::new();
+    let mut alloc_node = |n: SyntheticNode| -> u32 {
+        let id = (total_tu_nodes + extra_nodes.len()) as u32;
+        extra_nodes.push(n);
+        id
+    };
+
+    let mut call_edges: Vec<(u32, u32)> = Vec::new();
+    let mut indirect_edges: Vec<(u32, u32)> = Vec::new();
+    let mut points_to_edges: Vec<(u32, u32)> = Vec::new();
+    let mut stm_edges: Vec<(u32, u32)> = Vec::new();
+    let mut msg_edges: Vec<(u32, u32)> = Vec::new();
+    let mut df_edges: Vec<(u32, u32)> = Vec::new();
+
+    // -------------------------------------------------------------------------
+    // Pass 1: Global Function Definition Index (name -> global NodeId) & Params/Returns
+    // -------------------------------------------------------------------------
+    let mut fn_defs: FxHashMap<String, u32> = FxHashMap::default();
+    let mut fn_params: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
+    let mut fn_returns: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
+    let mut fn_id_to_name: FxHashMap<u32, String> = FxHashMap::default();
+
+    for (t, s) in shards.iter().enumerate() {
+        let base = node_bases[t];
+        for local_id in 0..s.num_nodes() {
+            let k = s.node_kind[local_id];
+            if k == NodeKind::FunctionDecl.as_u8() || k == NodeKind::MethodDecl.as_u8() {
+                let sym = s.node_sym[local_id];
+                let name = s.symbol_str(sym.0).to_string();
+                if name.is_empty() {
+                    continue;
+                }
+                let gid = base + local_id as u32;
+                fn_id_to_name.insert(gid, name.clone());
+                let is_def = (s.node_flags[local_id] & NodeFlags::IS_DEFINITION) != 0;
+                if is_def || !fn_defs.contains_key(&name) {
+                    fn_defs.insert(name.clone(), gid);
+                }
+                // Also index short name for C++ qualified methods
+                if let Some(short) = name.rsplit("::").next() {
+                    if short != name && (is_def || !fn_defs.contains_key(short)) {
+                        fn_defs.insert(short.to_string(), gid);
+                    }
+                }
+            }
+        }
+
+        // Index direct AST children of functions for ParamDecl and ReturnStmt
+        if let Ok(pos) = s.edges.binary_search_by_key(&EdgeLayer::Ast.as_u32(), |(l, _)| *l) {
+            for &(src, dst) in &s.edges[pos].1 {
+                let sk = s.node_kind[src as usize];
+                let dk = s.node_kind[dst as usize];
+                if sk == NodeKind::FunctionDecl.as_u8() || sk == NodeKind::MethodDecl.as_u8() {
+                    if dk == NodeKind::ParamDecl.as_u8() {
+                        fn_params.entry(base + src).or_default().push(base + dst);
+                    }
+                }
+                if dk == NodeKind::ReturnStmt.as_u8() {
+                    // Attach to enclosing function if known via call_sites or AST parent
+                    if sk == NodeKind::FunctionDecl.as_u8() || sk == NodeKind::MethodDecl.as_u8() {
+                        fn_returns.entry(base + src).or_default().push(base + dst);
+                    }
+                }
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Pass 2: Collect Function Pointer Tables, Ops Structs, vtable Overrides & Dynamic Callbacks
+    // -------------------------------------------------------------------------
+    // Key -> set of resolved target function global NodeIds
+    let mut ptr_key_to_fns: FxHashMap<String, FxHashSet<u32>> = FxHashMap::default();
+    let mut all_table_bindings: BTreeMap<String, Vec<(usize, u32, InitBinding)>> = BTreeMap::new();
+
+    for (t, s) in shards.iter().enumerate() {
+        let base = node_bases[t];
+        for &b in &s.init_bindings {
+            let table_name = s.symbol_str(b.table_sym).to_string();
+            let field_name = s.symbol_str(b.field_sym).to_string();
+            let val_name = s.symbol_str(b.val_sym).to_string();
+
+            if !table_name.is_empty() {
+                all_table_bindings
+                    .entry(table_name.clone())
+                    .or_default()
+                    .push((t, base, b));
+            }
+
+            if b.is_func_ptr == 1 && !val_name.is_empty() {
+                if let Some(&target_fn) = fn_defs.get(&val_name) {
+                    summary.fn_ptr_table_entries += 1;
+                    let tbl_node = base + b.node_id;
+                    points_to_edges.push((tbl_node, target_fn));
+
+                    if !table_name.is_empty() {
+                        ptr_key_to_fns.entry(table_name.clone()).or_default().insert(target_fn);
+                    }
+                    if !field_name.is_empty() {
+                        ptr_key_to_fns.entry(field_name.clone()).or_default().insert(target_fn);
+                        if !table_name.is_empty() {
+                            ptr_key_to_fns
+                                .entry(format!("{}.{}", table_name, field_name))
+                                .or_default()
+                                .insert(target_fn);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Dynamic function pointer assignments (`obj->cb = my_handler`)
+        for &g in &s.global_accesses {
+            if g.rhs_fn_sym != u32::MAX {
+                let lhs = s.symbol_str(g.var_sym).to_string();
+                let rhs_fn = s.symbol_str(g.rhs_fn_sym);
+                if let Some(&target_fn) = fn_defs.get(rhs_fn) {
+                    points_to_edges.push((base + g.access_node, target_fn));
+                    if !lhs.is_empty() {
+                        ptr_key_to_fns.entry(lhs.clone()).or_default().insert(target_fn);
+                        if let Some(field_part) = lhs.rsplit('.').next() {
+                            ptr_key_to_fns
+                                .entry(field_part.to_string())
+                                .or_default()
+                                .insert(target_fn);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Also register callbacks from `register_cb_apis` (e.g. `uv_async_init`, `register_handler`)
+    let mut msg_key_to_callbacks: FxHashMap<String, Vec<u32>> = FxHashMap::default();
+    for (t, s) in shards.iter().enumerate() {
+        let base = node_bases[t];
+        for &cs in &s.call_sites {
+            let cname = s.symbol_str(cs.callee_sym);
+            for rule in &cfg.register_cb_apis {
+                if cname == rule.func_name {
+                    let cb_sym = get_arg_sym(s, &cs, rule.cb_arg);
+                    let key_sym = get_arg_key(s, &cs, rule.key_arg);
+                    if let Some(&target_fn) = fn_defs.get(cb_sym) {
+                        let call_gid = base + cs.call_node;
+                        points_to_edges.push((call_gid, target_fn));
+                        if !key_sym.is_empty() {
+                            ptr_key_to_fns.entry(key_sym.clone()).or_default().insert(target_fn);
+                            msg_key_to_callbacks.entry(key_sym).or_default().push(target_fn);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Pass 3: Cross-TU Direct Call Linking + Indirect Call Resolution + Interproc DataFlow
+    // -------------------------------------------------------------------------
+    for (t, s) in shards.iter().enumerate() {
+        let base = node_bases[t];
+        for &cs in &s.call_sites {
+            let call_gid = base + cs.call_node;
+            let callee_name = s.symbol_str(cs.callee_sym);
+            if callee_name.is_empty() {
+                continue;
+            }
+
+            if cs.is_indirect == 0 {
+                if let Some(&target_fn) = fn_defs.get(callee_name) {
+                    // Add cross-TU call edge (if target is in another TU or wasn't linked intra-TU)
+                    call_edges.push((call_gid, target_fn));
+                    summary.cross_tu_direct_calls += 1;
+
+                    // Interprocedural DataFlow: CallExpr -> Callee ParamDecls, Callee Return -> CallExpr
+                    if let Some(params) = fn_params.get(&target_fn) {
+                        for &p in params {
+                            df_edges.push((call_gid, p));
+                            summary.interproc_df_edges += 1;
+                        }
+                    }
+                    if let Some(rets) = fn_returns.get(&target_fn) {
+                        for &r in rets {
+                            df_edges.push((r, call_gid));
+                            summary.interproc_df_edges += 1;
+                        }
+                    }
+                }
+            } else {
+                // Indirect call resolution via table name, `base.field`, or `field` suffix
+                let mut targets: FxHashSet<u32> = FxHashSet::default();
+                if let Some(set) = ptr_key_to_fns.get(callee_name) {
+                    targets.extend(set.iter().copied());
+                }
+                if let Some(field_only) = callee_name.rsplit('.').next() {
+                    if let Some(set) = ptr_key_to_fns.get(field_only) {
+                        targets.extend(set.iter().copied());
+                    }
+                }
+                if let Some(field_only) = callee_name.rsplit("::").next() {
+                    if let Some(set) = ptr_key_to_fns.get(field_only) {
+                        targets.extend(set.iter().copied());
+                    }
+                }
+                // Resolve via Andersen transitive points-to sets (including param->field->call chains!)
+                for key in [callee_name, callee_name.rsplit("::").next().unwrap_or(""), callee_name.rsplit('.').next().unwrap_or("")] {
+                    if let Some(pts_set) = andersen.pts.get(key) {
+                        for target_name in pts_set {
+                            if let Some(&target_fn) = fn_defs.get(target_name) {
+                                targets.insert(target_fn);
+                            }
+                        }
+                    }
+                }
+                for target_fn in targets {
+                    indirect_edges.push((call_gid, target_fn));
+                    summary.indirect_calls_resolved += 1;
+                }
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Pass 4: STM (State Transition Matrix) Table Extraction & Dead-State Analysis
+    // -------------------------------------------------------------------------
+    let mut stm_event_nodes: FxHashMap<String, u32> = FxHashMap::default();
+
+    for (table_name, bindings) in &all_table_bindings {
+        let lower_name = table_name.to_ascii_lowercase();
+        let matched_rule = cfg
+            .stm_tables
+            .iter()
+            .find(|r| lower_name.contains(&r.table_name_contains.to_ascii_lowercase()));
+
+        // Auto-detect 2D STM table: has >=2 entries with row_idx >= 0 && col_idx >= 0 and function pointers
+        let has_2d_fn_ptrs = bindings
+            .iter()
+            .filter(|(_, _, b)| b.row_idx >= 0 && b.col_idx >= 0 && b.is_func_ptr == 1)
+            .count()
+            >= 2;
+
+        if matched_rule.is_none() && !has_2d_fn_ptrs {
+            continue;
+        }
+
+        summary.stm_tables_detected += 1;
+
+        // Group bindings by `(row_idx, col_idx)` -> one transition cell
+        let mut cells: BTreeMap<(i64, i64), Vec<(usize, u32, InitBinding)>> = BTreeMap::new();
+        for &(t, base, b) in bindings {
+            if b.row_idx >= 0 {
+                cells.entry((b.row_idx, b.col_idx)).or_default().push((t, base, b));
+            }
+        }
+
+        let mut state_nodes: FxHashMap<String, u32> = FxHashMap::default();
+        let mut outgoing_states: FxHashMap<String, Vec<String>> = FxHashMap::default();
+        let mut initial_state: Option<String> = None;
+
+        for ((row, col), cell_bindings) in cells {
+            let mut cur_state = if col >= 0 {
+                format!("{}::S{}", table_name, row)
+            } else {
+                String::new()
+            };
+            let mut event_name = if col >= 0 {
+                format!("{}::E{}", table_name, col)
+            } else {
+                String::new()
+            };
+            let mut next_state = String::new();
+            let mut action_fn: Option<String> = None;
+            let mut guard_fn: Option<String> = None;
+
+            for &(t, _, b) in &cell_bindings {
+                let s = &shards[t];
+                let fname = s.symbol_str(b.field_sym);
+                let vname = s.symbol_str(b.val_sym);
+                let vstr = if !vname.is_empty() {
+                    vname.to_string()
+                } else if b.val_int != NO_INT_VAL {
+                    b.val_int.to_string()
+                } else {
+                    String::new()
+                };
+
+                if let Some(rule) = matched_rule {
+                    if rule.cur_state_field.as_deref() == Some(fname) && !vstr.is_empty() {
+                        cur_state = vstr.clone();
+                    } else if rule.event_field.as_deref() == Some(fname) && !vstr.is_empty() {
+                        event_name = vstr.clone();
+                    } else if rule.next_state_field.as_deref() == Some(fname) && !vstr.is_empty() {
+                        next_state = vstr.clone();
+                    } else if rule.action_field.as_deref() == Some(fname) && b.is_func_ptr == 1 {
+                        action_fn = Some(vname.to_string());
+                    } else if rule.guard_field.as_deref() == Some(fname) && b.is_func_ptr == 1 {
+                        guard_fn = Some(vname.to_string());
+                    } else if b.is_func_ptr == 1 && action_fn.is_none() {
+                        action_fn = Some(vname.to_string());
+                    }
+                } else if b.is_func_ptr == 1 && action_fn.is_none() {
+                    action_fn = Some(vname.to_string());
+                } else if fname.contains("next") && !vstr.is_empty() {
+                    next_state = vstr.clone();
+                } else if fname.contains("event") && !vstr.is_empty() {
+                    event_name = vstr.clone();
+                } else if fname.contains("state") && cur_state.is_empty() && !vstr.is_empty() {
+                    cur_state = vstr.clone();
+                }
+            }
+
+            if cur_state.is_empty() || (next_state.is_empty() && action_fn.is_none()) {
+                continue;
+            }
+            if next_state.is_empty() {
+                next_state = cur_state.clone();
+            }
+            if event_name.is_empty() {
+                event_name = format!("EV_{}", row);
+            }
+            if initial_state.is_none() {
+                initial_state = Some(cur_state.clone());
+            }
+
+            let cur_nid = *state_nodes.entry(cur_state.clone()).or_insert_with(|| {
+                summary.stm_states += 1;
+                alloc_node(SyntheticNode {
+                    kind: NodeKind::State,
+                    flags: NodeFlags::NONE,
+                    sym: cur_state.clone(),
+                    ty: table_name.clone(),
+                    span: Span::default(),
+                })
+            });
+
+            let next_nid = *state_nodes.entry(next_state.clone()).or_insert_with(|| {
+                summary.stm_states += 1;
+                alloc_node(SyntheticNode {
+                    kind: NodeKind::State,
+                    flags: NodeFlags::NONE,
+                    sym: next_state.clone(),
+                    ty: table_name.clone(),
+                    span: Span::default(),
+                })
+            });
+
+            let ev_nid = *stm_event_nodes.entry(event_name.clone()).or_insert_with(|| {
+                summary.stm_events += 1;
+                alloc_node(SyntheticNode {
+                    kind: NodeKind::Event,
+                    flags: NodeFlags::NONE,
+                    sym: event_name.clone(),
+                    ty: table_name.clone(),
+                    span: Span::default(),
+                })
+            });
+
+            let trans_label = format!("{} --[{}]--> {}", cur_state, event_name, next_state);
+            let trans_nid = alloc_node(SyntheticNode {
+                kind: NodeKind::StmTransition,
+                flags: NodeFlags::NONE,
+                sym: trans_label,
+                ty: table_name.clone(),
+                span: Span::default(),
+            });
+            summary.stm_transitions += 1;
+
+            stm_edges.push((cur_nid, trans_nid));
+            stm_edges.push((ev_nid, trans_nid));
+            stm_edges.push((trans_nid, next_nid));
+            outgoing_states
+                .entry(cur_state)
+                .or_default()
+                .push(next_state);
+
+            if let Some(afn) = action_fn {
+                if let Some(&fn_gid) = fn_defs.get(&afn) {
+                    indirect_edges.push((trans_nid, fn_gid));
+                    summary.indirect_calls_resolved += 1;
+                }
+            }
+            if let Some(gfn) = guard_fn {
+                if let Some(&fn_gid) = fn_defs.get(&gfn) {
+                    indirect_edges.push((trans_nid, fn_gid));
+                    summary.indirect_calls_resolved += 1;
+                }
+            }
+        }
+
+        // Dead-state reachability check from initial state
+        if let Some(init) = initial_state {
+            let mut visited: FxHashSet<String> = FxHashSet::default();
+            let mut stack = vec![init];
+            while let Some(st) = stack.pop() {
+                if visited.insert(st.clone()) {
+                    if let Some(nexts) = outgoing_states.get(&st) {
+                        for n in nexts {
+                            if !visited.contains(n) {
+                                stack.push(n.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            for st in state_nodes.keys() {
+                if !visited.contains(st) {
+                    summary.stm_dead_states.push(st.clone());
+                }
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Pass 5: Message Send/Receive & Async Event Bus Linking (`EdgeLayer::MsgFlow`)
+    // -------------------------------------------------------------------------
+    // Collect switch cases by `(case_sym)` and `(case_int)` for message dispatchers
+    let mut case_by_key: FxHashMap<String, Vec<u32>> = FxHashMap::default();
+    let mut recv_fns: FxHashSet<u32> = FxHashSet::default();
+    for (t, s) in shards.iter().enumerate() {
+        let base = node_bases[t];
+        for &cs in &s.call_sites {
+            let cname = s.symbol_str(cs.callee_sym);
+            if cfg.recv_apis.iter().any(|r| r.func_name == cname) && cs.enclosing_fn != u32::MAX {
+                recv_fns.insert(base + cs.enclosing_fn);
+            }
+        }
+        for &sc in &s.switch_cases {
+            let csym = s.symbol_str(sc.case_sym);
+            if !csym.is_empty() {
+                case_by_key.entry(csym.to_string()).or_default().push(base + sc.case_node);
+            }
+            if sc.case_int != NO_INT_VAL {
+                case_by_key
+                    .entry(format!("INT:{}", sc.case_int))
+                    .or_default()
+                    .push(base + sc.case_node);
+            }
+        }
+    }
+
+    let mut msg_channel_nodes: FxHashMap<String, u32> = FxHashMap::default();
+    for (t, s) in shards.iter().enumerate() {
+        let base = node_bases[t];
+        for &cs in &s.call_sites {
+            let cname = s.symbol_str(cs.callee_sym);
+            for rule in &cfg.send_apis {
+                if cname != rule.func_name {
+                    continue;
+                }
+                let primary_key = if let Some(mid_arg) = rule.msg_id_arg {
+                    get_arg_key(s, &cs, mid_arg)
+                } else {
+                    get_arg_key(s, &cs, rule.channel_arg)
+                };
+                let int_key = rule
+                    .msg_id_arg
+                    .or(Some(rule.channel_arg))
+                    .and_then(|idx| get_arg_int(&cs, idx))
+                    .map(|v| format!("INT:{}", v));
+                let chan_key = get_arg_key(s, &cs, rule.channel_arg);
+
+                let mut receivers: Vec<u32> = Vec::new();
+                if !primary_key.is_empty() {
+                    if let Some(cases) = case_by_key.get(&primary_key) {
+                        receivers.extend(cases.iter().copied());
+                    }
+                    if let Some(cbs) = msg_key_to_callbacks.get(&primary_key) {
+                        receivers.extend(cbs.iter().copied());
+                    }
+                    if let Some(&ev_nid) = stm_event_nodes.get(&primary_key) {
+                        receivers.push(ev_nid);
+                    }
+                }
+                if receivers.is_empty() {
+                    if let Some(ref ik) = int_key {
+                        if let Some(cases) = case_by_key.get(ik) {
+                            receivers.extend(cases.iter().copied());
+                        }
+                    }
+                }
+                if !chan_key.is_empty() && chan_key != primary_key {
+                    if let Some(cbs) = msg_key_to_callbacks.get(&chan_key) {
+                        receivers.extend(cbs.iter().copied());
+                    }
+                }
+
+                if !receivers.is_empty() {
+                    let hub_key = if !primary_key.is_empty() {
+                        primary_key
+                    } else if let Some(ik) = int_key {
+                        ik
+                    } else {
+                        chan_key
+                    };
+                    let hub_nid = *msg_channel_nodes.entry(hub_key.clone()).or_insert_with(|| {
+                        summary.msg_channels += 1;
+                        alloc_node(SyntheticNode {
+                            kind: NodeKind::MsgChannel,
+                            flags: NodeFlags::NONE,
+                            sym: hub_key.clone(),
+                            ty: cname.to_string(),
+                            span: Span::default(),
+                        })
+                    });
+
+                    let sender_gid = base + cs.call_node;
+                    msg_edges.push((sender_gid, hub_nid));
+                    summary.msg_flow_edges += 1;
+                    for r_gid in receivers {
+                        msg_edges.push((hub_nid, r_gid));
+                        summary.msg_flow_edges += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Pass 6: Concurrency / Shared Mutable Global Access Check
+    // -------------------------------------------------------------------------
+    let lock_set: FxHashSet<&str> = cfg.lock_apis.iter().map(|s| s.as_str()).collect();
+    let mut locked_fns: FxHashSet<u32> = FxHashSet::default();
+    for (t, s) in shards.iter().enumerate() {
+        let base = node_bases[t];
+        for &cs in &s.call_sites {
+            if cs.enclosing_fn != u32::MAX && lock_set.contains(s.symbol_str(cs.callee_sym)) {
+                locked_fns.insert(base + cs.enclosing_fn);
+            }
+        }
+    }
+
+    let mut global_writers: FxHashMap<String, FxHashSet<u32>> = FxHashMap::default();
+    let mut global_readers: FxHashMap<String, FxHashSet<u32>> = FxHashMap::default();
+    for (t, s) in shards.iter().enumerate() {
+        let base = node_bases[t];
+        for &g in &s.global_accesses {
+            if g.is_global == 1 && g.enclosing_fn != u32::MAX {
+                let vname = s.symbol_str(g.var_sym).to_string();
+                if vname.is_empty() {
+                    continue;
+                }
+                let fn_gid = base + g.enclosing_fn;
+                if g.is_write == 1 {
+                    global_writers.entry(vname).or_default().insert(fn_gid);
+                } else {
+                    global_readers.entry(vname).or_default().insert(fn_gid);
+                }
+            }
+        }
+    }
+
+    for (var_name, writers) in &global_writers {
+        let readers = global_readers.get(var_name);
+        let mut all_fns: FxHashSet<u32> = writers.clone();
+        if let Some(r) = readers {
+            all_fns.extend(r.iter().copied());
+        }
+        if all_fns.len() >= 2 {
+            let unprotected = writers.iter().any(|fn_id| !locked_fns.contains(fn_id));
+            let w_names: Vec<String> = writers
+                .iter()
+                .filter_map(|id| fn_id_to_name.get(id).cloned())
+                .collect();
+            let r_names: Vec<String> = readers
+                .map(|rs| {
+                    rs.iter()
+                        .filter_map(|id| fn_id_to_name.get(id).cloned())
+                        .collect()
+                })
+                .unwrap_or_default();
+            summary.shared_global_races.push(SharedGlobalIssue {
+                var_name: var_name.clone(),
+                writers: w_names,
+                readers: r_names,
+                unprotected,
+            });
+        }
+    }
+
+    summary.points_to_edges = points_to_edges.len();
+
+    let extra_edges = vec![
+        GlobalEdgeList { layer_id: EdgeLayer::Call.as_u32(), edges: call_edges },
+        GlobalEdgeList { layer_id: EdgeLayer::IndirectCall.as_u32(), edges: indirect_edges },
+        GlobalEdgeList { layer_id: EdgeLayer::PointsTo.as_u32(), edges: points_to_edges },
+        GlobalEdgeList { layer_id: EdgeLayer::StateTransition.as_u32(), edges: stm_edges },
+        GlobalEdgeList { layer_id: EdgeLayer::MsgFlow.as_u32(), edges: msg_edges },
+        GlobalEdgeList { layer_id: EdgeLayer::DataFlow.as_u32(), edges: df_edges },
+    ];
+
+    LinkedProgram {
+        extra_nodes,
+        extra_edges,
+        summary,
+    }
+}
+
+fn get_arg_sym<'a>(s: &'a TuShard, cs: &CallSiteMeta, idx: usize) -> &'a str {
+    let raw = match idx {
+        0 => cs.arg0_sym,
+        1 => cs.arg1_sym,
+        2 => cs.arg2_sym,
+        _ => u32::MAX,
+    };
+    s.symbol_str(raw)
+}
+
+fn get_arg_int(cs: &CallSiteMeta, idx: usize) -> Option<i64> {
+    let v = match idx {
+        0 => cs.arg0_int,
+        1 => cs.arg1_int,
+        2 => cs.arg2_int,
+        _ => NO_INT_VAL,
+    };
+    if v == NO_INT_VAL { None } else { Some(v) }
+}
+
+fn get_arg_key(s: &TuShard, cs: &CallSiteMeta, idx: usize) -> String {
+    let sym = get_arg_sym(s, cs, idx);
+    if !sym.is_empty() {
+        return sym.to_string();
+    }
+    if let Some(v) = get_arg_int(cs, idx) {
+        return format!("INT:{}", v);
+    }
+    String::new()
+}

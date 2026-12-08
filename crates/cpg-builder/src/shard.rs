@@ -1,0 +1,330 @@
+use bumpalo::Bump;
+use bytemuck::{Pod, Zeroable};
+use cpg_core::{EdgeLayer, NodeId, NodeKind, Span, SymbolId};
+use rustc_hash::FxHashMap;
+
+pub const NO_INT_VAL: i64 = i64::MIN;
+
+/// Static initializer binding extracted from C/C++ `InitListExpr` / `DesignatedInitExpr`.
+/// 48 bytes exact.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, Pod, Zeroable)]
+pub struct InitBinding {
+    pub row_idx: i64,
+    pub col_idx: i64,
+    pub val_int: i64,
+    pub table_sym: u32,
+    pub field_sym: u32,
+    pub val_sym: u32,
+    pub node_id: u32,
+    pub is_func_ptr: u8,
+    pub _pad: [u8; 7],
+}
+
+/// Semantic metadata for every direct or indirect `CallExpr` / `CXXMemberCallExpr`.
+/// 56 bytes exact.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, Pod, Zeroable)]
+pub struct CallSiteMeta {
+    pub arg0_int: i64,
+    pub arg1_int: i64,
+    pub arg2_int: i64,
+    pub call_node: u32,
+    pub enclosing_fn: u32,
+    pub callee_sym: u32,
+    pub arg0_sym: u32,
+    pub arg1_sym: u32,
+    pub arg2_sym: u32,
+    pub is_indirect: u8,
+    pub _pad: [u8; 7],
+}
+
+/// Semantic metadata for every `CaseStmt` inside a `SwitchStmt`.
+/// 24 bytes exact.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, Pod, Zeroable)]
+pub struct SwitchCaseMeta {
+    pub case_int: i64,
+    pub case_node: u32,
+    pub enclosing_fn: u32,
+    pub cond_sym: u32,
+    pub case_sym: u32,
+}
+
+/// Global / field access metadata (concurrency shared-state + dynamic callback assignment).
+/// 24 bytes exact.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, Pod, Zeroable)]
+pub struct GlobalAccessMeta {
+    pub access_node: u32,
+    pub enclosing_fn: u32,
+    pub var_sym: u32,
+    pub rhs_fn_sym: u32,
+    pub is_write: u8,
+    pub is_global: u8,
+    pub _pad: [u8; 6],
+}
+
+/// Pointer constraint for Field-Sensitive Andersen Points-To analysis.
+/// `kind`: 0 = AddrOf (`lhs = &rhs`), 1 = Copy (`lhs = rhs`), 2 = Load (`lhs = *rhs`),
+///         3 = Store (`*lhs = rhs`), 4 = Alloc (`lhs = malloc(size)`), 5 = Field (`lhs = rhs.field`).
+/// 24 bytes exact.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, Pod, Zeroable)]
+pub struct PtrConstraint {
+    pub node_id: u32,
+    pub enclosing_fn: u32,
+    pub lhs_sym: u32,
+    pub rhs_sym: u32,
+    pub field_sym: u32,
+    pub kind: u8,
+    pub _pad: [u8; 3],
+}
+
+/// Path-sensitive guard / arithmetic / memory-safety metadata extracted from Clang AST.
+/// `kind`: 0 = NullGuard (`if (x != NULL)` / `if (!x)`), 1 = BoundsGuard (`if (x < N)`),
+///         2 = Deref (`*x` / `x->f`), 3 = DivOp (`a / x`), 4 = FreeCall (`free(x)`),
+///         5 = FixedArrayDecl (`T x[N]`), 6 = MemCopySize (`memcpy(dst, src, N)`).
+/// 32 bytes exact.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, Pod, Zeroable)]
+pub struct GuardMeta {
+    pub const_val: i64,
+    pub node_id: u32,
+    pub enclosing_fn: u32,
+    pub var_sym: u32,
+    pub aux_sym: u32,
+    pub kind: u8,
+    pub is_guarded: u8,
+    pub _pad: [u8; 6],
+}
+
+/// Lock acquisition / release event inside a function (for Lockset & AB-BA Deadlock detection).
+/// `is_unlock`: 0 = lock acquire, 1 = lock release.
+/// 24 bytes exact.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, Pod, Zeroable)]
+pub struct LockEventMeta {
+    pub node_id: u32,
+    pub enclosing_fn: u32,
+    pub lock_sym: u32,
+    pub api_sym: u32,
+    pub seq_order: u32,
+    pub is_unlock: u8,
+    pub _pad: [u8; 3],
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<InitBinding>() == 48);
+    assert!(std::mem::size_of::<CallSiteMeta>() == 56);
+    assert!(std::mem::size_of::<SwitchCaseMeta>() == 24);
+    assert!(std::mem::size_of::<GlobalAccessMeta>() == 24);
+    assert!(std::mem::size_of::<PtrConstraint>() == 24);
+    assert!(std::mem::size_of::<GuardMeta>() == 32);
+    assert!(std::mem::size_of::<LockEventMeta>() == 24);
+};
+
+/// Immutable per-TU binary shard ready to be sent across threads or cached on disk.
+#[derive(Debug)]
+pub struct TuShard {
+    pub tu_name: String,
+    pub str_offsets: Vec<u32>,
+    pub str_bytes: Vec<u8>,
+    pub node_kind: Vec<u8>,
+    pub node_flags: Vec<u8>,
+    pub node_sym: Vec<SymbolId>,
+    pub node_type: Vec<SymbolId>,
+    pub node_span: Vec<Span>,
+    pub edges: Vec<(u32, Vec<(u32, u32)>)>,
+    pub init_bindings: Vec<InitBinding>,
+    pub call_sites: Vec<CallSiteMeta>,
+    pub switch_cases: Vec<SwitchCaseMeta>,
+    pub global_accesses: Vec<GlobalAccessMeta>,
+    pub ptr_constraints: Vec<PtrConstraint>,
+    pub guard_metas: Vec<GuardMeta>,
+    pub lock_events: Vec<LockEventMeta>,
+}
+
+impl TuShard {
+    #[inline(always)]
+    pub fn num_nodes(&self) -> usize {
+        self.node_kind.len()
+    }
+
+    #[inline(always)]
+    pub fn num_symbols(&self) -> usize {
+        self.str_offsets.len().saturating_sub(1)
+    }
+
+    #[inline(always)]
+    pub fn symbol_bytes(&self, local_id: u32) -> &[u8] {
+        let i = local_id as usize;
+        &self.str_bytes[self.str_offsets[i] as usize..self.str_offsets[i + 1] as usize]
+    }
+
+    #[inline(always)]
+    pub fn symbol_str(&self, local_id: u32) -> &str {
+        if local_id == u32::MAX || (local_id as usize) >= self.num_symbols() {
+            return "";
+        }
+        std::str::from_utf8(self.symbol_bytes(local_id)).unwrap_or("")
+    }
+}
+
+/// Lock-free, thread-local builder for a single Translation Unit (TU).
+pub struct TuShardBuilder {
+    tu_name: String,
+    arena: Bump,
+    intern_map: FxHashMap<&'static str, u32>,
+    str_offsets: Vec<u32>,
+    str_bytes: Vec<u8>,
+
+    node_kind: Vec<u8>,
+    node_flags: Vec<u8>,
+    node_sym: Vec<SymbolId>,
+    node_type: Vec<SymbolId>,
+    node_span: Vec<Span>,
+
+    edges: FxHashMap<u32, Vec<(u32, u32)>>,
+    init_bindings: Vec<InitBinding>,
+    call_sites: Vec<CallSiteMeta>,
+    switch_cases: Vec<SwitchCaseMeta>,
+    global_accesses: Vec<GlobalAccessMeta>,
+    ptr_constraints: Vec<PtrConstraint>,
+    guard_metas: Vec<GuardMeta>,
+    lock_events: Vec<LockEventMeta>,
+}
+
+impl TuShardBuilder {
+    pub fn with_capacity(tu_name: impl Into<String>, est_nodes: usize, est_edges: usize) -> Self {
+        let mut str_offsets = Vec::with_capacity(est_nodes / 4 + 16);
+        str_offsets.push(0);
+
+        let mut edges = FxHashMap::default();
+        edges.insert(EdgeLayer::Ast.as_u32(), Vec::with_capacity(est_edges / 2));
+        edges.insert(EdgeLayer::Cfg.as_u32(), Vec::with_capacity(est_edges / 2));
+
+        Self {
+            tu_name: tu_name.into(),
+            arena: Bump::with_capacity(est_nodes * 8),
+            intern_map: FxHashMap::with_capacity_and_hasher(est_nodes / 4 + 16, Default::default()),
+            str_offsets,
+            str_bytes: Vec::with_capacity(est_nodes * 8),
+            node_kind: Vec::with_capacity(est_nodes),
+            node_flags: Vec::with_capacity(est_nodes),
+            node_sym: Vec::with_capacity(est_nodes),
+            node_type: Vec::with_capacity(est_nodes),
+            node_span: Vec::with_capacity(est_nodes),
+            edges,
+            init_bindings: Vec::new(),
+            call_sites: Vec::new(),
+            switch_cases: Vec::new(),
+            global_accesses: Vec::new(),
+            ptr_constraints: Vec::new(),
+            guard_metas: Vec::new(),
+            lock_events: Vec::new(),
+        }
+    }
+
+    #[inline]
+    pub fn intern(&mut self, s: &str) -> SymbolId {
+        if let Some(&id) = self.intern_map.get(s) {
+            return SymbolId(id);
+        }
+        let id = (self.str_offsets.len() - 1) as u32;
+        let allocated: &str = self.arena.alloc_str(s);
+        let static_ref: &'static str =
+            unsafe { std::mem::transmute::<&str, &'static str>(allocated) };
+        self.intern_map.insert(static_ref, id);
+        self.str_bytes.extend_from_slice(s.as_bytes());
+        self.str_offsets.push(self.str_bytes.len() as u32);
+        SymbolId(id)
+    }
+
+    #[inline]
+    pub fn add_node(
+        &mut self,
+        kind: NodeKind,
+        flags: u8,
+        sym: SymbolId,
+        ty: SymbolId,
+        span: Span,
+    ) -> NodeId {
+        let id = self.node_kind.len() as u32;
+        self.node_kind.push(kind.as_u8());
+        self.node_flags.push(flags);
+        self.node_sym.push(sym);
+        self.node_type.push(ty);
+        self.node_span.push(span);
+        NodeId(id)
+    }
+
+    #[inline]
+    pub fn add_edge(&mut self, layer: EdgeLayer, src: NodeId, dst: NodeId) {
+        self.add_edge_raw(layer.as_u32(), src, dst);
+    }
+
+    #[inline]
+    pub fn add_edge_raw(&mut self, layer_id: u32, src: NodeId, dst: NodeId) {
+        self.edges.entry(layer_id).or_default().push((src.0, dst.0));
+    }
+
+    pub fn add_init_binding(&mut self, b: InitBinding) {
+        self.init_bindings.push(b);
+    }
+
+    pub fn add_call_site(&mut self, c: CallSiteMeta) {
+        self.call_sites.push(c);
+    }
+
+    pub fn add_switch_case(&mut self, c: SwitchCaseMeta) {
+        self.switch_cases.push(c);
+    }
+
+    pub fn add_global_access(&mut self, g: GlobalAccessMeta) {
+        self.global_accesses.push(g);
+    }
+
+    pub fn add_ptr_constraint(&mut self, p: PtrConstraint) {
+        self.ptr_constraints.push(p);
+    }
+
+    pub fn add_guard_meta(&mut self, g: GuardMeta) {
+        self.guard_metas.push(g);
+    }
+
+    pub fn add_lock_event(&mut self, l: LockEventMeta) {
+        self.lock_events.push(l);
+    }
+
+    pub fn finish(self) -> TuShard {
+        let mut edges_vec: Vec<(u32, Vec<(u32, u32)>)> = self
+            .edges
+            .into_iter()
+            .filter(|(_, v)| !v.is_empty())
+            .collect();
+        edges_vec.sort_unstable_by_key(|(layer_id, _)| *layer_id);
+
+        drop(self.intern_map);
+        drop(self.arena);
+
+        TuShard {
+            tu_name: self.tu_name,
+            str_offsets: self.str_offsets,
+            str_bytes: self.str_bytes,
+            node_kind: self.node_kind,
+            node_flags: self.node_flags,
+            node_sym: self.node_sym,
+            node_type: self.node_type,
+            node_span: self.node_span,
+            edges: edges_vec,
+            init_bindings: self.init_bindings,
+            call_sites: self.call_sites,
+            switch_cases: self.switch_cases,
+            global_accesses: self.global_accesses,
+            ptr_constraints: self.ptr_constraints,
+            guard_metas: self.guard_metas,
+            lock_events: self.lock_events,
+        }
+    }
+}

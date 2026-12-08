@@ -1,0 +1,542 @@
+mod lsp;
+
+use anyhow::{ensure, Result};
+use cpg_analysis::{
+    analyze_llvm_ssa,
+    compute_function_summaries, compute_impact, diff_against_baseline, link_whole_program, run_audit, run_concurrency_analysis,
+    run_misra_cert_rules, run_path_sensitive_checks, solve_andersen_points_to, AnalysisConfig,
+};
+use cpg_builder::{
+    merge_and_write_slab_with_extras, parse_compile_commands, CompileCommand, IncrementalRunner,
+};
+use cpg_clang::{intercept_build, ClangNativeExtractor, CompilerDialect};
+use cpg_fuzzy::FuzzyExtractor;
+use cpg_core::algo::{count_nodes_by_kind, filter_nodes_by_kind};
+use cpg_core::{EdgeLayer, MmapGraph, NodeFlags, NodeKind, SimdLevel};
+use cpg_io::{
+    export_dot, export_findings_sarif_parallel, export_flatgraph_v4, export_interactive_webui,
+    export_mermaid, export_neo4j_csv_parallel, export_nodes_ndjson_parallel, export_nodes_tsv_parallel, generate_libfuzzer_harness, verify_flatgraph_v4,
+};
+use cpg_query::{execute_datalog, execute_query};
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+fn collect_sources_recursive(
+    dir: &Path,
+    excludes: &[String],
+    out: &mut Vec<PathBuf>,
+) -> Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let p = entry?.path();
+        let p_str = p.to_string_lossy();
+        if excludes.iter().any(|ex| p_str.contains(ex.as_str())) {
+            continue;
+        }
+        if p.is_dir() {
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if matches!(
+                name,
+                ".git" | "build" | "test" | "tests" | "doc" | "docs" | "examples" | "bench" | "win"
+            ) {
+                continue;
+            }
+            collect_sources_recursive(&p, excludes, out)?;
+        } else if p.is_file() {
+            if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
+                if matches!(ext, "c" | "cc" | "cpp" | "cxx") {
+                    out.push(p);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn main() -> Result<()> {
+    let args: Vec<String> = env::args().collect();
+    ensure!(
+        args.len() >= 2,
+        "Usage:\n  cpg-cli <project_dir> [--out <dir>] [--dialect auto|iar|keil|renesas|ghs|gnu] [--baseline <prev.sarif>] [--impact <sym>] ...\n  cpg-cli query <graph.cpgslab> \"<query>\"\n  cpg-cli intercept <work_dir> <out_compile_commands.json> -- <build_cmd...>\n  cpg-cli lsp <findings.sarif>"
+    );
+
+    match args[1].as_str() {
+        "query" => {
+            ensure!(args.len() >= 4, "Usage: cpg-cli query <graph.cpgslab> \"<query>\"");
+            let t0 = Instant::now();
+            let graph = MmapGraph::open(&args[2])?;
+            let res = execute_query(&graph, &args[3])?;
+            println!(
+                "Query matched {} nodes in {:.3} ms (showing {}):",
+                res.total_matched,
+                t0.elapsed().as_secs_f64() * 1e3,
+                res.rows.len()
+            );
+            for r in &res.rows {
+                println!(
+                    "  [N{:>6}] {:<16} sym=`{}` ty=`{}` (file={} off={})",
+                    r.node_id, r.kind, r.symbol, r.ty, r.file_id, r.offset
+                );
+            }
+            return Ok(());
+        }
+        "datalog" => {
+            ensure!(args.len() >= 4, "Usage: cpg-cli datalog <graph.cpgslab> \"<rules>\"");
+            let t0 = Instant::now();
+            let graph = MmapGraph::open(&args[2])?;
+            let res = execute_datalog(&graph, &args[3])?;
+            println!(
+                "Datalog `{}` derived {} tuples in {} iterations ({:.3} ms)",
+                res.query_pred,
+                res.tuples.len(),
+                res.iterations,
+                t0.elapsed().as_secs_f64() * 1e3
+            );
+            let syms = graph.node_syms();
+            for &(u, v) in res.tuples.iter().take(15) {
+                println!(
+                    "  ({}, {})  [`{}` -> `{}`]",
+                    u,
+                    v,
+                    graph.symbol_str(syms[u as usize]),
+                    graph.symbol_str(syms[v as usize])
+                );
+            }
+            return Ok(());
+        }
+        "fuzz-gen" => {
+            ensure!(args.len() >= 4, "Usage: cpg-cli fuzz-gen <graph.cpgslab> <out_fuzz.c>");
+            let graph = MmapGraph::open(&args[2])?;
+            let cnt = generate_libfuzzer_harness("target", &graph, &args[3])?;
+            println!("Generated libFuzzer harness ({} entry points) -> {}", cnt, args[3]);
+            return Ok(());
+        }
+        "intercept" => {
+            ensure!(
+                args.len() >= 6,
+                "Usage: cpg-cli intercept <work_dir> <out_compile_commands.json> -- <build_cmd...>"
+            );
+            let work_dir = fs::canonicalize(&args[2])?;
+            let out_cc = PathBuf::from(&args[3]);
+            let dash = args.iter().position(|a| a == "--").unwrap_or(4);
+            let build_cmd = &args[dash + 1..];
+            let count = intercept_build(&work_dir, build_cmd, &out_cc)?;
+            println!(
+                "Intercepted {} compilation commands -> {}",
+                count,
+                out_cc.display()
+            );
+            return Ok(());
+        }
+        "lsp" => {
+            ensure!(args.len() >= 3, "Usage: cpg-cli lsp <findings.sarif>");
+            return lsp::run_lsp_server(Path::new(&args[2]));
+        }
+        _ => {}
+    }
+
+    let project_arg = if args[1] == "analyze" {
+        ensure!(args.len() >= 3, "missing <project_dir>");
+        &args[2]
+    } else {
+        &args[1]
+    };
+    let start_idx = if args[1] == "analyze" { 3 } else { 2 };
+
+    let project_dir = fs::canonicalize(project_arg)?;
+    let mut out_dir = PathBuf::from("/tmp/cpg-oss-out");
+    let mut cache_dir: Option<PathBuf> = None;
+    let mut config_path: Option<PathBuf> = None;
+    let mut baseline_path: Option<PathBuf> = None;
+    let mut extractor_bin: Option<PathBuf> = None;
+    let mut dialect = CompilerDialect::Auto;
+    let mut extra_flags: Vec<String> = Vec::new();
+    let mut excludes: Vec<String> = Vec::new();
+    let mut impact_sym: Option<String> = None;
+    let mut recursive = true;
+    let mut enable_llvm_ir = false;
+    let mut fuzzy_mode = false;
+
+    let mut i = start_idx;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--out" if i + 1 < args.len() => {
+                out_dir = PathBuf::from(&args[i + 1]);
+                i += 2;
+            }
+            "--cache" if i + 1 < args.len() => {
+                cache_dir = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--config" if i + 1 < args.len() => {
+                config_path = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--baseline" if i + 1 < args.len() => {
+                baseline_path = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--dialect" if i + 1 < args.len() => {
+                dialect = CompilerDialect::parse(&args[i + 1]);
+                i += 2;
+            }
+            "--extractor" if i + 1 < args.len() => {
+                extractor_bin = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "-I" if i + 1 < args.len() => {
+                extra_flags.push(format!("-I{}", args[i + 1]));
+                i += 2;
+            }
+            "-D" if i + 1 < args.len() => {
+                extra_flags.push(format!("-D{}", args[i + 1]));
+                i += 2;
+            }
+            "--std" if i + 1 < args.len() => {
+                extra_flags.push(format!("-std={}", args[i + 1]));
+                i += 2;
+            }
+            "--exclude" if i + 1 < args.len() => {
+                excludes.push(args[i + 1].clone());
+                i += 2;
+            }
+            "--impact" if i + 1 < args.len() => {
+                impact_sym = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--fuzzy" => {
+                fuzzy_mode = true;
+                i += 1;
+            }
+            "--llvm-ir" => {
+                enable_llvm_ir = true;
+                i += 1;
+            }
+            "--no-recursive" => {
+                recursive = false;
+                i += 1;
+            }
+            other
+                if other.starts_with("-I")
+                    || other.starts_with("-D")
+                    || other.starts_with("-std=") =>
+            {
+                extra_flags.push(other.to_string());
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+
+    let cache_dir = cache_dir.unwrap_or_else(|| out_dir.join(".cpg-cache"));
+    fs::create_dir_all(&out_dir)?;
+
+    let analysis_cfg = AnalysisConfig::load_or_default(config_path.as_deref())?;
+    let dialect_flags = dialect.compat_flags();
+
+    let cc_path = project_dir.join("compile_commands.json");
+    let mut commands: Vec<CompileCommand> = if cc_path.exists() {
+        let text = fs::read_to_string(&cc_path)?;
+        parse_compile_commands(&text)?
+    } else {
+        let mut sources = Vec::new();
+        if recursive {
+            collect_sources_recursive(&project_dir, &excludes, &mut sources)?;
+        } else {
+            for entry in fs::read_dir(&project_dir)? {
+                let p = entry?.path();
+                if p.is_file() {
+                    if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
+                        if matches!(ext, "c" | "cc" | "cpp" | "cxx") {
+                            let ps = p.to_string_lossy();
+                            if !excludes.iter().any(|ex| ps.contains(ex.as_str())) {
+                                sources.push(p);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        sources.sort();
+        ensure!(
+            !sources.is_empty(),
+            "no C/C++ source files found in {}",
+            project_dir.display()
+        );
+        sources
+            .into_iter()
+            .map(|file| {
+                let mut cmd_args = vec![
+                    "clang".to_string(),
+                    format!("-I{}", project_dir.display()),
+                ];
+                let inc_dir = project_dir.join("include");
+                if inc_dir.is_dir() {
+                    cmd_args.push(format!("-I{}", inc_dir.display()));
+                }
+                let src_dir = project_dir.join("src");
+                if src_dir.is_dir() {
+                    cmd_args.push(format!("-I{}", src_dir.display()));
+                }
+                cmd_args.extend(extra_flags.iter().cloned());
+                CompileCommand {
+                    directory: project_dir.clone(),
+                    file,
+                    arguments: cmd_args,
+                }
+            })
+            .collect()
+    };
+
+    // Inject embedded compiler dialect compatibility macros cleanly
+    for cmd in &mut commands {
+        cmd.arguments.extend(dialect_flags.iter().cloned());
+    }
+
+    let tu_file_names: Vec<String> = commands
+        .iter()
+        .map(|c| {
+            c.file
+                .file_name()
+                .map(|f| f.to_string_lossy().to_string())
+                .unwrap_or_else(|| c.file.display().to_string())
+        })
+        .collect();
+
+    println!("=== CPG-Engine v0.7 Full Analysis ===");
+    println!(
+        "Project: {} | TUs: {} | SIMD: {} | Dialect: {:?}",
+        project_dir.display(),
+        commands.len(),
+        SimdLevel::detect().name(),
+        dialect
+    );
+
+    // 1. Native Clang LibTooling Extraction + BLAKE3 Disk Cache
+    let _ = IncrementalRunner::new(&cache_dir)?;
+    let extractor = match extractor_bin {
+        Some(bin) => ClangNativeExtractor::new(bin),
+        None => ClangNativeExtractor::default(),
+    };
+    let (shards, hits, misses, extract_dt) = if fuzzy_mode || !extractor.extractor_bin.exists() {
+        let mode_lbl = if fuzzy_mode { "Fuzzy (Embedded Tree-sitter + Preproc)" } else { "Auto-Fallback Fuzzy (Clang not found)" };
+        println!("[Frontend] {}", mode_lbl);
+        let fuzzy = FuzzyExtractor::new(&project_dir, &commands);
+        fuzzy.extract_all_parallel(&commands, &cache_dir)?
+    } else {
+        match extractor.extract_all_batched(&commands, &cache_dir) {
+            Ok(ok) => ok,
+            Err(err) => {
+                eprintln!("[Frontend] Clang failed ({}); auto-falling back to Embedded Fuzzy mode", err);
+                let fuzzy = FuzzyExtractor::new(&project_dir, &commands);
+                fuzzy.extract_all_parallel(&commands, &cache_dir)?
+            }
+        }
+    };
+
+    // 2. Whole-Program Cross-TU Linker + Andersen Points-To + Path-Sensitive + Concurrency
+    let t_deep = Instant::now();
+    let summaries = compute_function_summaries(&shards);
+    let andersen = solve_andersen_points_to(&shards);
+    let linked = link_whole_program(&shards, &analysis_cfg, &andersen);
+    let path_rep = run_path_sensitive_checks(&shards, &andersen, &summaries, &tu_file_names);
+    let deep_dt = t_deep.elapsed();
+
+    // 3. Direct-to-MmapMut Slab Write (drops shards immediately to minimize peak RSS)
+    let slab_path = out_dir.join("graph.cpgslab");
+    let merge_stats = merge_and_write_slab_with_extras(
+        &shards,
+        &linked.extra_nodes,
+        &linked.extra_edges,
+        &slab_path,
+    )?;
+
+    println!(
+        "[Build] TUs: {} (cache hits: {}, misses: {}) | extract/load: {:.1} ms | deep-analysis: {:.1} ms | merge+mmap: {:.1} ms",
+        commands.len(),
+        hits,
+        misses,
+        extract_dt.as_secs_f64() * 1e3,
+        deep_dt.as_secs_f64() * 1e3,
+        merge_stats.total_time.as_secs_f64() * 1e3,
+    );
+
+    // 4. Zero-copy MmapGraph::open + MISRA/CERT Rules + Audit
+    let t_open = Instant::now();
+    let graph = MmapGraph::open(&slab_path)?;
+    let conc_rep = run_concurrency_analysis(&shards, &graph, &summaries, &tu_file_names);
+    drop(shards);
+    let open_ms = t_open.elapsed().as_secs_f64() * 1e3;
+
+    let count_edges = |l: EdgeLayer| graph.edge_layer(l).map_or(0, |c| c.num_edges());
+    println!(
+        "[Graph] open: {:.3} ms | slab: {:.2} MiB | nodes: {} | symbols: {}",
+        open_ms,
+        graph.file_size_bytes() as f64 / (1024.0 * 1024.0),
+        graph.num_nodes(),
+        graph.num_symbols(),
+    );
+    println!(
+        "[Edges] AST: {} | CFG: {} | CDG: {} | Call: {} | IndirectCall: {} | PointsTo: {} | DataFlow: {} | STM: {} | MsgFlow: {}",
+        count_edges(EdgeLayer::Ast),
+        count_edges(EdgeLayer::Cfg),
+        count_edges(EdgeLayer::Cdg),
+        count_edges(EdgeLayer::Call),
+        count_edges(EdgeLayer::IndirectCall),
+        count_edges(EdgeLayer::PointsTo),
+        count_edges(EdgeLayer::DataFlow),
+        count_edges(EdgeLayer::StateTransition),
+        count_edges(EdgeLayer::MsgFlow),
+    );
+    println!(
+        "[Links] fn_ptr_entries: {} | indirect_calls: {} | stm: {} (states={}, ev={}, trans={}, dead={}) | msg_channels: {} (edges={})",
+        linked.summary.fn_ptr_table_entries,
+        linked.summary.indirect_calls_resolved,
+        linked.summary.stm_tables_detected,
+        linked.summary.stm_states,
+        linked.summary.stm_events,
+        linked.summary.stm_transitions,
+        linked.summary.stm_dead_states.len(),
+        linked.summary.msg_channels,
+        linked.summary.msg_flow_edges,
+    );
+    println!(
+        "[Deep] Andersen: constraints={}, heap_sites={}, alias_vars={}, iters={} | PathCheck: OOB={}, UAF/DF={}, DivZero={}, NullDeref={} (guarded_suppressed={}, z3_smt_verified={}) | Concurrency: lock_edges={}, deadlocks={}, mhp_races={}",
+        andersen.total_constraints,
+        andersen.heap_alloc_sites,
+        andersen.resolved_alias_vars,
+        andersen.iterations,
+        path_rep.oob_findings,
+        path_rep.uaf_double_free_findings,
+        path_rep.div_zero_findings,
+        path_rep.null_deref_findings,
+        path_rep.guarded_false_positives_suppressed,
+        path_rep.z3_smt_verified,
+        conc_rep.lock_edges,
+        conc_rep.deadlocks_detected,
+        conc_rep.mhp_races_detected,
+    );
+
+    if enable_llvm_ir {
+        let t_ir = Instant::now();
+        let ir_sum = analyze_llvm_ssa(&commands)?;
+        println!(
+            "[LLVM IR/SSA] {:.1} ms | TUs={}, ssa_fns={}, phi={}, gep_fields={}, indirect_calls={}, param_to_ret={}",
+            t_ir.elapsed().as_secs_f64() * 1e3,
+            ir_sum.tus_analyzed,
+            ir_sum.ssa_functions,
+            ir_sum.phi_nodes,
+            ir_sum.gep_field_ops,
+            ir_sum.indirect_call_insts,
+            ir_sum.param_to_ret_flows,
+        );
+    }
+    let misra_rep = run_misra_cert_rules(&graph, &tu_file_names);
+    let audit = run_audit(&graph, &analysis_cfg, &linked.summary, &tu_file_names);
+    println!(
+        "[MISRA/CERT] recursion_cycles(17.2)={}, heap_alloc(21.3)={}, unsafe_str(STR31-C)={} | Audit sinks={}, taint_paths={}",
+        misra_rep.recursive_cycles,
+        misra_rep.dynamic_alloc_violations,
+        misra_rep.unsafe_string_violations,
+        audit.sink_calls_found,
+        audit.taint_paths_found,
+    );
+
+    // Combine all findings into unified SARIF 2.1.0 list
+    let mut all_findings = audit.findings;
+    all_findings.extend(path_rep.findings);
+    all_findings.extend(conc_rep.findings);
+    all_findings.extend(misra_rep.findings);
+
+    if let Some(ref bpath) = baseline_path {
+        let diff = diff_against_baseline(bpath, &all_findings)?;
+        println!(
+            "[Baseline Diff] new={}, persisting={}, resolved={}",
+            diff.new_findings.len(),
+            diff.persisting_count,
+            diff.resolved_count
+        );
+        let _ = export_findings_sarif_parallel(
+            "cpg-engine",
+            &diff.new_findings,
+            out_dir.join("new_findings.sarif"),
+        )?;
+    }
+
+    // 5. Joern v4 FlatGraph (.fg) Export + Full Round-Trip Verification
+    let fg_path = out_dir.join("graph.fg");
+    let fg_stats = export_flatgraph_v4(&graph, &fg_path)?;
+    let fg_verify = verify_flatgraph_v4(&fg_path)?;
+    println!(
+        "[FlatGraph v4] wrote {:.2} MiB in {:.1} ms | verified OK (version={}, kinds={}, nodes={}, edge_blocks={}, refs_checked={}, strings={})",
+        fg_stats.file_bytes as f64 / (1024.0 * 1024.0),
+        fg_stats.elapsed.as_secs_f64() * 1e3,
+        fg_verify.version,
+        fg_verify.node_kinds,
+        fg_verify.total_nodes,
+        fg_verify.edge_blocks_verified,
+        fg_verify.total_refs_checked,
+        fg_verify.string_pool_count,
+    );
+
+    if let Some(ref sym) = impact_sym {
+        let imp = compute_impact(&graph, sym, 8);
+        println!(
+            "[Impact] symbol=`{}` | seeds: {} | forward_impact: {} nodes | backward_deps: {} nodes",
+            imp.symbol, imp.seed_nodes, imp.forward_impact_nodes, imp.backward_dependency_nodes
+        );
+    }
+
+    // 6. Parallel Exports (SARIF 2.1.0, TSV, NDJSON, Mermaid, DOT, Interactive Web UI)
+    let fn_nodes = filter_nodes_by_kind(&graph, NodeKind::FunctionDecl);
+    let call_nodes = filter_nodes_by_kind(&graph, NodeKind::CallExpr);
+    let fn_defs = fn_nodes
+        .iter()
+        .filter(|&&n| (graph.node_flags()[n.0 as usize] & NodeFlags::IS_DEFINITION) != 0)
+        .count();
+    let struct_cnt = count_nodes_by_kind(&graph, NodeKind::RecordDecl);
+
+    let proj_name = project_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("project");
+    let t_exp = Instant::now();
+    let _ = export_nodes_tsv_parallel(&graph, &fn_nodes, out_dir.join("functions.tsv"))?;
+    let _ = export_nodes_ndjson_parallel(&graph, &call_nodes, out_dir.join("calls.ndjson"))?;
+    let _ = export_findings_sarif_parallel("cpg-engine", &all_findings, out_dir.join("findings.sarif"))?;
+    let mmd_edges = export_mermaid(&graph, out_dir.join("graph.mmd"), 200)?;
+    let dot_edges = export_dot(&graph, out_dir.join("graph.dot"), 500)?;
+    let neo4j_stats = export_neo4j_csv_parallel(&graph, out_dir.join("neo4j"))?;
+    let ui_bytes = export_interactive_webui(
+        proj_name,
+        &graph,
+        &all_findings,
+        out_dir.join("graph_explorer.html"),
+    )?;
+    let exp_ms = t_exp.elapsed().as_secs_f64() * 1e3;
+
+    println!(
+        "[Export] {:.2} ms | findings={} | FunctionDecl={} (defs={}), RecordDecl={}, CallExpr={} | Mermaid={}, DOT={}, WebUI={:.1} KiB",
+        exp_ms,
+        all_findings.len(),
+        fn_nodes.len(),
+        fn_defs,
+        struct_cnt,
+        call_nodes.len(),
+        mmd_edges,
+        dot_edges,
+        ui_bytes as f64 / 1024.0,
+    );
+    println!(
+        "[Neo4j CSV] {:.2} ms | {:.2} MiB ({:.1} MiB/s) | nodes={}, edges={} -> {}/neo4j/",
+        neo4j_stats.elapsed.as_secs_f64() * 1e3,
+        neo4j_stats.total_bytes as f64 / (1024.0 * 1024.0),
+        (neo4j_stats.total_bytes as f64 / (1024.0 * 1024.0)) / neo4j_stats.elapsed.as_secs_f64().max(1e-6),
+        neo4j_stats.num_nodes,
+        neo4j_stats.num_edges,
+        out_dir.display(),
+    );
+
+    Ok(())
+}

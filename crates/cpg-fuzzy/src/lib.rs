@@ -1,0 +1,1350 @@
+//! Compiler-Free High-Precision C/C++ Extractor (`cpg-fuzzy`).
+//! Embeds Tree-sitter C/C++ + Project-Wide Header/Enum/Macro Preprocessor (`ProjectKnowledge`)
+//! directly in-process in Rust — zero external compiler, zero subprocess spawns, 100% parallel.
+
+pub mod preproc;
+pub use preproc::ProjectKnowledge;
+
+use anyhow::{Context, Result};
+use cpg_builder::{
+    CallSiteMeta, CompileCommand, GlobalAccessMeta, GuardMeta, InitBinding, LockEventMeta,
+    PtrConstraint, SwitchCaseMeta, TuCache, TuDiskCache, TuExtractor, TuShard, TuShardBuilder,
+    NO_INT_VAL,
+};
+use cpg_core::{EdgeLayer, NodeFlags, NodeId, NodeKind, Span, SymbolId};
+use rayon::prelude::*;
+use rustc_hash::{FxHashMap, FxHashSet};
+use std::fs;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tree_sitter::{Node, Parser};
+
+pub struct FuzzyExtractor {
+    pub knowledge: Arc<ProjectKnowledge>,
+}
+
+impl FuzzyExtractor {
+    pub fn new(root: &Path, commands: &[CompileCommand]) -> Self {
+        let files: Vec<_> = commands.iter().map(|c| c.file.clone()).collect();
+        let mut pk = ProjectKnowledge::scan_project(root, &files);
+        // Quick pass to collect function definition names across all TUs for accurate fn-ptr detection
+        let fn_sets: Vec<FxHashSet<String>> = files
+            .par_iter()
+            .filter_map(|f| fs::read_to_string(f).ok())
+            .map(|src| quick_scan_fn_names(&src))
+            .collect();
+        for set in fn_sets {
+            pk.known_funcs.extend(set);
+        }
+        Self {
+            knowledge: Arc::new(pk),
+        }
+    }
+
+    /// Parallel in-process extraction with BLAKE3 disk cache (zero subprocess spawns!).
+    pub fn extract_all_parallel(
+        &self,
+        commands: &[CompileCommand],
+        cache_dir: &Path,
+    ) -> Result<(Vec<TuShard>, usize, usize, Duration)> {
+        let t0 = Instant::now();
+        let cache = TuDiskCache::open(cache_dir)?;
+
+        let out: Vec<(TuShard, bool)> = commands
+            .par_iter()
+            .enumerate()
+            .map(|(idx, cmd)| -> Result<(TuShard, bool)> {
+                let mut fcmd = cmd.clone();
+                fcmd.arguments.push("__cpg_fuzzy_v1__".to_string());
+                let digest = TuCache::hash_tu(&fcmd)?;
+                if let Some(cached) = cache.load(&digest)? {
+                    return Ok((cached, true));
+                }
+                let shard = self.extract(cmd, idx)?;
+                cache.save(&digest, &shard)?;
+                Ok((shard, false))
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        let mut hits = 0usize;
+        let mut misses = 0usize;
+        let mut shards = Vec::with_capacity(out.len());
+        for (sh, hit) in out {
+            if hit {
+                hits += 1;
+            } else {
+                misses += 1;
+            }
+            shards.push(sh);
+        }
+        Ok((shards, hits, misses, t0.elapsed()))
+    }
+}
+
+impl TuExtractor for FuzzyExtractor {
+    fn extract(&self, cmd: &CompileCommand, tu_index: usize) -> Result<TuShard> {
+        let src_bytes = fs::read(&cmd.file)
+            .with_context(|| format!("failed to read {}", cmd.file.display()))?;
+        let is_cpp = cmd
+            .file
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| matches!(e, "cc" | "cpp" | "cxx" | "hpp"));
+
+        let mut parser = Parser::new();
+        if is_cpp {
+            parser.set_language(&tree_sitter_cpp::LANGUAGE.into())?;
+        } else {
+            parser.set_language(&tree_sitter_c::LANGUAGE.into())?;
+        }
+
+        let tree = parser
+            .parse(&src_bytes, None)
+            .with_context(|| format!("tree-sitter failed to parse {}", cmd.file.display()))?;
+
+        let tu_name = cmd.file.to_string_lossy().to_string();
+        let est_nodes = (src_bytes.len() / 24).max(256);
+        let mut builder = TuShardBuilder::with_capacity(tu_name.clone(), est_nodes, est_nodes * 2);
+
+        let mut ctx = FuzzyLowerCtx {
+            src: &src_bytes,
+            tu_file_id: tu_index as u32,
+            knowledge: &self.knowledge,
+            b: &mut builder,
+            current_fn: u32::MAX,
+            current_switch_cond: SymbolId::NONE,
+            lock_seq: 0,
+            local_decls: FxHashMap::default(),
+            var_types: FxHashMap::default(),
+            global_vars: FxHashSet::default(),
+            func_nodes: FxHashMap::default(),
+            active_null_guards: FxHashSet::default(),
+            active_bounds_guards: FxHashSet::default(),
+            pending_calls: Vec::new(),
+        };
+
+        let tu_sym = ctx.b.intern(&tu_name);
+        let tu_nid = ctx.b.add_node(
+            NodeKind::TranslationUnit,
+            NodeFlags::IS_DEFINITION,
+            tu_sym,
+            SymbolId::NONE,
+            Span {
+                file_id: tu_index as u32,
+                start_byte: 0,
+                len: src_bytes.len() as u32,
+            },
+        );
+
+        let root = tree.root_node();
+        let mut cursor = root.walk();
+        for child in root.named_children(&mut cursor) {
+            ctx.visit_top_level(child, tu_nid);
+        }
+
+        // Wire intra-TU direct calls
+        for (call_nid, cname) in &ctx.pending_calls {
+            if let Some(&fn_nid) = ctx.func_nodes.get(cname) {
+                ctx.b.add_edge(EdgeLayer::Call, *call_nid, fn_nid);
+            }
+        }
+
+        Ok(builder.finish())
+    }
+}
+
+struct FuzzyLowerCtx<'a> {
+    src: &'a [u8],
+    tu_file_id: u32,
+    knowledge: &'a ProjectKnowledge,
+    b: &'a mut TuShardBuilder,
+    current_fn: u32,
+    current_switch_cond: SymbolId,
+    lock_seq: u32,
+    local_decls: FxHashMap<String, NodeId>,
+    var_types: FxHashMap<String, String>,
+    global_vars: FxHashSet<String>,
+    func_nodes: FxHashMap<String, NodeId>,
+    active_null_guards: FxHashSet<String>,
+    active_bounds_guards: FxHashSet<String>,
+    pending_calls: Vec<(NodeId, String)>,
+}
+
+impl<'a> FuzzyLowerCtx<'a> {
+    #[inline]
+    fn text(&self, n: Node<'_>) -> &'a str {
+        std::str::from_utf8(&self.src[n.start_byte()..n.end_byte()]).unwrap_or("")
+    }
+
+    #[inline]
+    fn span(&self, n: Node<'_>) -> Span {
+        Span {
+            file_id: self.tu_file_id,
+            start_byte: n.start_byte() as u32,
+            len: (n.end_byte().saturating_sub(n.start_byte())) as u32,
+        }
+    }
+
+    fn connect_cfg(&mut self, preds: &[NodeId], dst: NodeId) {
+        for &p in preds {
+            self.b.add_edge(EdgeLayer::Cfg, p, dst);
+        }
+    }
+
+    fn visit_top_level(&mut self, n: Node<'_>, parent: NodeId) {
+        match n.kind() {
+            "function_definition" => {
+                self.visit_function_def(n, parent);
+            }
+            "declaration" => {
+                self.visit_declaration(n, parent, true);
+            }
+            "struct_specifier" | "class_specifier" | "union_specifier" => {
+                self.visit_record(n, parent);
+            }
+            "type_definition" => {
+                let mut c = n.walk();
+                for ch in n.named_children(&mut c) {
+                    if matches!(ch.kind(), "struct_specifier" | "class_specifier" | "union_specifier") {
+                        self.visit_record(ch, parent);
+                    }
+                }
+            }
+            "namespace_definition" | "linkage_specification" | "preproc_ifdef" | "preproc_if"
+            | "preproc_else" | "preproc_elif" => {
+                let mut c = n.walk();
+                for ch in n.named_children(&mut c) {
+                    self.visit_top_level(ch, parent);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn visit_record(&mut self, n: Node<'_>, parent: NodeId) {
+        let name = n
+            .child_by_field_name("name")
+            .map(|x| self.text(x))
+            .unwrap_or("");
+        let sym = if name.is_empty() {
+            SymbolId::NONE
+        } else {
+            self.b.intern(name)
+        };
+        let nid = self.b.add_node(
+            NodeKind::RecordDecl,
+            NodeFlags::IS_DEFINITION,
+            sym,
+            SymbolId::NONE,
+            self.span(n),
+        );
+        self.b.add_edge(EdgeLayer::Ast, parent, nid);
+
+        if let Some(body) = n.child_by_field_name("body") {
+            let mut c = body.walk();
+            for ch in body.named_children(&mut c) {
+                if ch.kind() == "field_declaration" {
+                    let fname = extract_declarator_name(ch, self.src);
+                    let fty = ch
+                        .child_by_field_name("type")
+                        .map(|t| self.text(t))
+                        .unwrap_or("");
+                    if !fname.is_empty() {
+                        let fsym = self.b.intern(&fname);
+                        let ftysym = if fty.is_empty() {
+                            SymbolId::NONE
+                        } else {
+                            self.b.intern(fty)
+                        };
+                        let fnid = self.b.add_node(
+                            NodeKind::FieldDecl,
+                            NodeFlags::NONE,
+                            fsym,
+                            ftysym,
+                            self.span(ch),
+                        );
+                        self.b.add_edge(EdgeLayer::Ast, nid, fnid);
+                    }
+                } else if ch.kind() == "function_definition" {
+                    self.visit_function_def(ch, nid);
+                }
+            }
+        }
+    }
+
+    fn visit_function_def(&mut self, n: Node<'_>, parent: NodeId) {
+        let decl = match n.child_by_field_name("declarator") {
+            Some(d) => d,
+            None => return,
+        };
+        let fn_name = extract_declarator_name(decl, self.src);
+        let ret_ty = n
+            .child_by_field_name("type")
+            .map(|t| self.text(t))
+            .unwrap_or("");
+        let raw_text = self.text(n);
+        let mut flags = NodeFlags::IS_DEFINITION;
+        if raw_text.starts_with("static ") {
+            flags |= NodeFlags::IS_STATIC;
+        }
+        let sym = if fn_name.is_empty() {
+            SymbolId::NONE
+        } else {
+            self.b.intern(&fn_name)
+        };
+        let ty = if ret_ty.is_empty() {
+            SymbolId::NONE
+        } else {
+            self.b.intern(ret_ty)
+        };
+        let fn_nid = self
+            .b
+            .add_node(NodeKind::FunctionDecl, flags, sym, ty, self.span(n));
+        self.b.add_edge(EdgeLayer::Ast, parent, fn_nid);
+        if !fn_name.is_empty() {
+            self.func_nodes.insert(fn_name, fn_nid);
+        }
+
+        let saved_fn = self.current_fn;
+        let saved_locals = std::mem::take(&mut self.local_decls);
+        let saved_null = std::mem::take(&mut self.active_null_guards);
+        let saved_bounds = std::mem::take(&mut self.active_bounds_guards);
+        self.current_fn = fn_nid.0;
+
+        // Extract parameters
+        if let Some(params) = find_child_kind(decl, "parameter_list") {
+            let mut c = params.walk();
+            for p in params.named_children(&mut c) {
+                if p.kind() == "parameter_declaration" {
+                    let pname = extract_declarator_name(p, self.src);
+                    let pty = p
+                        .child_by_field_name("type")
+                        .map(|t| self.text(t))
+                        .unwrap_or("");
+                    if !pname.is_empty() {
+                        let psym = self.b.intern(&pname);
+                        let ptysym = if pty.is_empty() {
+                            SymbolId::NONE
+                        } else {
+                            self.b.intern(pty)
+                        };
+                        let pnid = self.b.add_node(
+                            NodeKind::ParamDecl,
+                            NodeFlags::NONE,
+                            psym,
+                            ptysym,
+                            self.span(p),
+                        );
+                        self.b.add_edge(EdgeLayer::Ast, fn_nid, pnid);
+                        self.local_decls.insert(pname.clone(), pnid);
+                        if !pty.is_empty() {
+                            self.var_types.insert(pname, clean_type_name(pty));
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(body) = n.child_by_field_name("body") {
+            self.visit_stmt(body, fn_nid, &[fn_nid], None);
+        }
+
+        self.current_fn = saved_fn;
+        self.local_decls = saved_locals;
+        self.active_null_guards = saved_null;
+        self.active_bounds_guards = saved_bounds;
+    }
+
+    fn visit_declaration(&mut self, n: Node<'_>, parent: NodeId, is_global: bool) -> Option<NodeId> {
+        let ty_str = n
+            .child_by_field_name("type")
+            .map(|t| self.text(t))
+            .unwrap_or("");
+        let clean_ty = clean_type_name(ty_str);
+        let raw = self.text(n);
+        let mut flags = NodeFlags::NONE;
+        if is_global {
+            flags |= NodeFlags::IS_GLOBAL;
+        }
+        if raw.contains("static ") {
+            flags |= NodeFlags::IS_STATIC;
+        }
+        if raw.contains("const ") {
+            flags |= NodeFlags::IS_CONST;
+        }
+
+        let mut last_nid = None;
+        let mut c = n.walk();
+        for ch in n.named_children(&mut c) {
+            if matches!(
+                ch.kind(),
+                "init_declarator"
+                    | "identifier"
+                    | "pointer_declarator"
+                    | "array_declarator"
+                    | "function_declarator"
+            ) {
+                if ch.kind() == "function_declarator" {
+                    let fname = extract_declarator_name(ch, self.src);
+                    if !fname.is_empty() {
+                        let fsym = self.b.intern(&fname);
+                        let ftysym = if ty_str.is_empty() {
+                            SymbolId::NONE
+                        } else {
+                            self.b.intern(ty_str)
+                        };
+                        let fnid = self.b.add_node(
+                            NodeKind::FunctionDecl,
+                            flags,
+                            fsym,
+                            ftysym,
+                            self.span(ch),
+                        );
+                        self.b.add_edge(EdgeLayer::Ast, parent, fnid);
+                        self.func_nodes.entry(fname).or_insert(fnid);
+                        last_nid = Some(fnid);
+                    }
+                    continue;
+                }
+
+                let vname = extract_declarator_name(ch, self.src);
+                if vname.is_empty() {
+                    continue;
+                }
+                let vsym = self.b.intern(&vname);
+                let tysym = if ty_str.is_empty() {
+                    SymbolId::NONE
+                } else {
+                    self.b.intern(ty_str)
+                };
+                let vnid = self
+                    .b
+                    .add_node(NodeKind::VarDecl, flags, vsym, tysym, self.span(ch));
+                self.b.add_edge(EdgeLayer::Ast, parent, vnid);
+                if is_global && (flags & NodeFlags::IS_CONST) == 0 {
+                    self.global_vars.insert(vname.clone());
+                } else {
+                    self.local_decls.insert(vname.clone(), vnid);
+                }
+                if !clean_ty.is_empty() {
+                    self.var_types.insert(vname.clone(), clean_ty.clone());
+                }
+
+                // Fixed array size detection (`char buf[8]`)
+                if let Some(arr_decl) = find_child_kind_or_self(ch, "array_declarator") {
+                    if let Some(sz_node) = arr_decl.child_by_field_name("size") {
+                        if let Some(cnt) = self.knowledge.eval_const(self.text(sz_node)) {
+                            let elem_sz = estimate_type_size(&clean_ty);
+                            self.b.add_guard_meta(GuardMeta {
+                                const_val: cnt * elem_sz,
+                                node_id: vnid.0,
+                                enclosing_fn: self.current_fn,
+                                var_sym: vsym.0,
+                                aux_sym: u32::MAX,
+                                kind: 5,
+                                is_guarded: 0,
+                                _pad: [0; 6],
+                            });
+                        }
+                    }
+                }
+
+                if ch.kind() == "init_declarator" {
+                    if let Some(val) = ch.child_by_field_name("value") {
+                        if val.kind() == "initializer_list" {
+                            self.extract_init_list(vsym.0, vnid.0, &clean_ty, val, -1, -1, 0);
+                        } else {
+                            // Check direct heap alloc (`int *p = malloc(...)`)
+                            let vtxt = self.text(val);
+                            if vtxt.contains("malloc(")
+                                || vtxt.contains("calloc(")
+                                || vtxt.contains("realloc(")
+                            {
+                                let hsym = self.b.intern(&format!(
+                                    "heap@{}:{}",
+                                    self.tu_file_id,
+                                    vnid.0
+                                ));
+                                self.b.add_ptr_constraint(PtrConstraint {
+                                    node_id: vnid.0,
+                                    enclosing_fn: self.current_fn,
+                                    lhs_sym: vsym.0,
+                                    rhs_sym: hsym.0,
+                                    field_sym: u32::MAX,
+                                    kind: 4,
+                                    _pad: [0; 3],
+                                });
+                            }
+                            if let Some(init_nid) = self.visit_expr(val, vnid, false) {
+                                self.b.add_edge(EdgeLayer::DataFlow, init_nid, vnid);
+                            }
+                        }
+                    }
+                }
+                last_nid = Some(vnid);
+            }
+        }
+        last_nid
+    }
+
+    fn extract_init_list(
+        &mut self,
+        table_sym: u32,
+        var_node: u32,
+        struct_ty: &str,
+        ile: Node<'_>,
+        row_idx: i64,
+        col_idx: i64,
+        depth: usize,
+    ) {
+        if depth > 4 {
+            return;
+        }
+        let mut c = ile.walk();
+        for (i, ch) in ile.named_children(&mut c).enumerate() {
+            if ch.kind() == "initializer_list" {
+                if row_idx < 0 {
+                    self.extract_init_list(table_sym, var_node, struct_ty, ch, i as i64, -1, depth + 1);
+                } else {
+                    self.extract_init_list(table_sym, var_node, struct_ty, ch, row_idx, i as i64, depth + 1);
+                }
+                continue;
+            }
+            let (field_name, val_node) = if ch.kind() == "initializer_pair" {
+                let desig = ch.child_by_field_name("designator").map(|d| self.text(d).trim_start_matches('.').to_string()).unwrap_or_default();
+                let v = ch.child_by_field_name("value").unwrap_or(ch);
+                (desig, v)
+            } else {
+                let pos_field = self
+                    .knowledge
+                    .struct_fields
+                    .get(struct_ty)
+                    .and_then(|fs| fs.get(i))
+                    .cloned()
+                    .unwrap_or_default();
+                (pos_field, ch)
+            };
+
+            let raw_val = self.text(val_node).trim().trim_start_matches('&').trim();
+            let int_val = self.knowledge.eval_const(raw_val).unwrap_or(NO_INT_VAL);
+            let is_fn = self.knowledge.known_funcs.contains(raw_val)
+                || self.func_nodes.contains_key(raw_val);
+
+            if is_fn || !raw_val.is_empty() || int_val != NO_INT_VAL {
+                let fsym = if field_name.is_empty() {
+                    u32::MAX
+                } else {
+                    self.b.intern(&field_name).0
+                };
+                let vsym = if raw_val.is_empty() {
+                    u32::MAX
+                } else {
+                    self.b.intern(raw_val).0
+                };
+                let r = if row_idx >= 0 { row_idx } else { i as i64 };
+                self.b.add_init_binding(InitBinding {
+                    row_idx: r,
+                    col_idx,
+                    val_int: int_val,
+                    table_sym,
+                    field_sym: fsym,
+                    val_sym: vsym,
+                    node_id: var_node,
+                    is_func_ptr: if is_fn { 1 } else { 0 },
+                    _pad: [0; 7],
+                });
+                if is_fn && !field_name.is_empty() && !struct_ty.is_empty() {
+                    let canon = self.b.intern(&format!("{}::{}", struct_ty, field_name)).0;
+                    self.b.add_init_binding(InitBinding {
+                        row_idx: r,
+                        col_idx,
+                        val_int: int_val,
+                        table_sym: canon,
+                        field_sym: fsym,
+                        val_sym: vsym,
+                        node_id: var_node,
+                        is_func_ptr: 1,
+                        _pad: [0; 7],
+                    });
+                }
+            }
+        }
+    }
+
+    fn visit_stmt(
+        &mut self,
+        st: Node<'_>,
+        parent: NodeId,
+        prev_cfg: &[NodeId],
+        cdg_ctrl: Option<NodeId>,
+    ) -> Vec<NodeId> {
+        match st.kind() {
+            "compound_statement" => {
+                let nid = self.b.add_node(
+                    NodeKind::BlockStmt,
+                    NodeFlags::NONE,
+                    SymbolId::NONE,
+                    SymbolId::NONE,
+                    self.span(st),
+                );
+                self.b.add_edge(EdgeLayer::Ast, parent, nid);
+                self.connect_cfg(prev_cfg, nid);
+                if let Some(c) = cdg_ctrl {
+                    self.b.add_edge(EdgeLayer::Cdg, c, nid);
+                }
+                let saved_null = self.active_null_guards.clone();
+                let saved_bounds = self.active_bounds_guards.clone();
+                let mut cur = vec![nid];
+                let mut c = st.walk();
+                for ch in st.named_children(&mut c) {
+                    cur = self.visit_stmt(ch, nid, &cur, cdg_ctrl);
+                }
+                self.active_null_guards = saved_null;
+                self.active_bounds_guards = saved_bounds;
+                cur
+            }
+            "if_statement" => {
+                let nid = self.b.add_node(
+                    NodeKind::IfStmt,
+                    NodeFlags::NONE,
+                    SymbolId::NONE,
+                    SymbolId::NONE,
+                    self.span(st),
+                );
+                self.b.add_edge(EdgeLayer::Ast, parent, nid);
+                self.connect_cfg(prev_cfg, nid);
+                if let Some(c) = cdg_ctrl {
+                    self.b.add_edge(EdgeLayer::Cdg, c, nid);
+                }
+                let mut then_null = Vec::new();
+                let mut else_null = Vec::new();
+                if let Some(cond) = st.child_by_field_name("condition") {
+                    self.extract_fuzzy_guards(cond, nid.0, &mut then_null, &mut else_null);
+                    self.visit_expr(cond, nid, false);
+                }
+                let base_null = self.active_null_guards.clone();
+                for g in &then_null {
+                    self.active_null_guards.insert(g.clone());
+                }
+                let then_node = st.child_by_field_name("consequence");
+                let then_exits = then_node
+                    .map(|t| self.visit_stmt(t, nid, &[nid], Some(nid)))
+                    .unwrap_or_else(|| vec![nid]);
+                let then_exited = then_exits.is_empty();
+
+                self.active_null_guards = base_null.clone();
+                for g in &else_null {
+                    self.active_null_guards.insert(g.clone());
+                }
+                let else_node = st.child_by_field_name("alternative");
+                let else_exits = else_node
+                    .map(|e| self.visit_stmt(e, nid, &[nid], Some(nid)))
+                    .unwrap_or_else(|| vec![nid]);
+                let else_exited = else_node.is_some() && else_exits.is_empty();
+
+                self.active_null_guards = base_null;
+                if then_exited && !else_exited {
+                    for g in else_null {
+                        self.active_null_guards.insert(g);
+                    }
+                } else if else_exited && !then_exited {
+                    for g in then_null {
+                        self.active_null_guards.insert(g);
+                    }
+                }
+                let mut merged = Vec::new();
+                if !then_exited {
+                    merged.extend(then_exits);
+                }
+                if !else_exited {
+                    merged.extend(else_exits);
+                }
+                merged
+            }
+            "switch_statement" => {
+                let cond_sym = st
+                    .child_by_field_name("condition")
+                    .map(|c| self.b.intern(self.text(c).trim_matches('(').trim_matches(')')))
+                    .unwrap_or(SymbolId::NONE);
+                let nid = self.b.add_node(
+                    NodeKind::SwitchStmt,
+                    NodeFlags::NONE,
+                    cond_sym,
+                    SymbolId::NONE,
+                    self.span(st),
+                );
+                self.b.add_edge(EdgeLayer::Ast, parent, nid);
+                self.connect_cfg(prev_cfg, nid);
+                if let Some(c) = cdg_ctrl {
+                    self.b.add_edge(EdgeLayer::Cdg, c, nid);
+                }
+                let saved = self.current_switch_cond;
+                self.current_switch_cond = cond_sym;
+                let mut exits = st
+                    .child_by_field_name("body")
+                    .map(|b| self.visit_stmt(b, nid, &[nid], Some(nid)))
+                    .unwrap_or_default();
+                self.current_switch_cond = saved;
+                exits.push(nid);
+                exits
+            }
+            "case_statement" => {
+                let val_txt = st
+                    .child_by_field_name("value")
+                    .map(|v| self.text(v).trim())
+                    .unwrap_or("");
+                let csym = if val_txt.is_empty() {
+                    SymbolId::NONE
+                } else {
+                    self.b.intern(val_txt)
+                };
+                let cint = self.knowledge.eval_const(val_txt).unwrap_or(NO_INT_VAL);
+                let nid = self.b.add_node(
+                    NodeKind::CaseStmt,
+                    NodeFlags::NONE,
+                    csym,
+                    SymbolId::NONE,
+                    self.span(st),
+                );
+                self.b.add_edge(EdgeLayer::Ast, parent, nid);
+                self.connect_cfg(prev_cfg, nid);
+                self.b.add_switch_case(SwitchCaseMeta {
+                    case_int: cint,
+                    case_node: nid.0,
+                    enclosing_fn: self.current_fn,
+                    cond_sym: self.current_switch_cond.0,
+                    case_sym: csym.0,
+                });
+                let mut cur = vec![nid];
+                let mut c = st.walk();
+                for ch in st.named_children(&mut c) {
+                    if Some(ch) != st.child_by_field_name("value") {
+                        cur = self.visit_stmt(ch, nid, &cur, Some(nid));
+                    }
+                }
+                cur
+            }
+            "for_statement" | "while_statement" | "do_statement" | "for_range_loop" => {
+                let nid = self.b.add_node(
+                    NodeKind::LoopStmt,
+                    NodeFlags::NONE,
+                    SymbolId::NONE,
+                    SymbolId::NONE,
+                    self.span(st),
+                );
+                self.b.add_edge(EdgeLayer::Ast, parent, nid);
+                self.connect_cfg(prev_cfg, nid);
+                if let Some(c) = cdg_ctrl {
+                    self.b.add_edge(EdgeLayer::Cdg, c, nid);
+                }
+                if let Some(body) = st.child_by_field_name("body") {
+                    let exits = self.visit_stmt(body, nid, &[nid], Some(nid));
+                    for e in exits {
+                        self.b.add_edge(EdgeLayer::Cfg, e, nid);
+                    }
+                }
+                vec![nid]
+            }
+            "return_statement" => {
+                let nid = self.b.add_node(
+                    NodeKind::ReturnStmt,
+                    NodeFlags::NONE,
+                    SymbolId::NONE,
+                    SymbolId::NONE,
+                    self.span(st),
+                );
+                self.b.add_edge(EdgeLayer::Ast, parent, nid);
+                self.connect_cfg(prev_cfg, nid);
+                if let Some(c) = cdg_ctrl {
+                    self.b.add_edge(EdgeLayer::Cdg, c, nid);
+                }
+                let mut c = st.walk();
+                for ch in st.named_children(&mut c) {
+                    if let Some(rv) = self.visit_expr(ch, nid, false) {
+                        self.b.add_edge(EdgeLayer::DataFlow, rv, nid);
+                    }
+                }
+                Vec::new() // Terminates CFG!
+            }
+            "break_statement" | "continue_statement" | "goto_statement" => Vec::new(),
+            "declaration" => {
+                if let Some(nid) = self.visit_declaration(st, parent, false) {
+                    self.connect_cfg(prev_cfg, nid);
+                    if let Some(c) = cdg_ctrl {
+                        self.b.add_edge(EdgeLayer::Cdg, c, nid);
+                    }
+                    vec![nid]
+                } else {
+                    prev_cfg.to_vec()
+                }
+            }
+            "expression_statement" => {
+                let mut c = st.walk();
+                let mut cur = prev_cfg.to_vec();
+                for ch in st.named_children(&mut c) {
+                    if let Some(nid) = self.visit_expr(ch, parent, false) {
+                        self.connect_cfg(&cur, nid);
+                        if let Some(ctrl) = cdg_ctrl {
+                            self.b.add_edge(EdgeLayer::Cdg, ctrl, nid);
+                        }
+                        cur = vec![nid];
+                    }
+                }
+                cur
+            }
+            "else_clause" | "labeled_statement" => {
+                let mut c = st.walk();
+                let mut cur = prev_cfg.to_vec();
+                for ch in st.named_children(&mut c) {
+                    if ch.kind() != "statement_identifier" {
+                        cur = self.visit_stmt(ch, parent, &cur, cdg_ctrl);
+                    }
+                }
+                cur
+            }
+            _ => prev_cfg.to_vec(),
+        }
+    }
+
+    fn extract_fuzzy_guards(
+        &mut self,
+        cond: Node<'_>,
+        if_nid: u32,
+        then_null: &mut Vec<String>,
+        else_null: &mut Vec<String>,
+    ) {
+        let raw = self.text(cond).trim().trim_matches('(').trim_matches(')').trim();
+        if let Some(var) = raw.strip_prefix('!') {
+            let v = var.trim();
+            if !v.is_empty() && v.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                else_null.push(v.to_string());
+                let vsym = self.b.intern(v).0;
+                self.b.add_guard_meta(GuardMeta {
+                    const_val: 0,
+                    node_id: if_nid,
+                    enclosing_fn: self.current_fn,
+                    var_sym: vsym,
+                    aux_sym: u32::MAX,
+                    kind: 0,
+                    is_guarded: 1,
+                    _pad: [0; 6],
+                });
+            }
+        } else if let Some((l, r)) = raw.split_once("!=") {
+            let (l, r) = (l.trim(), r.trim());
+            if r == "NULL" || r == "0" || r == "nullptr" {
+                then_null.push(l.to_string());
+            }
+        } else if let Some((l, r)) = raw.split_once("==") {
+            let (l, r) = (l.trim(), r.trim());
+            if r == "NULL" || r == "0" || r == "nullptr" {
+                else_null.push(l.to_string());
+            }
+        }
+    }
+
+    fn visit_expr(&mut self, e: Node<'_>, parent: NodeId, is_write: bool) -> Option<NodeId> {
+        match e.kind() {
+            "parenthesized_expression" => {
+                let mut c = e.walk();
+                for ch in e.named_children(&mut c) {
+                    return self.visit_expr(ch, parent, is_write);
+                }
+                None
+            }
+            "call_expression" => {
+                let func_node = e.child_by_field_name("function")?;
+                let raw_callee = self.text(func_node).trim();
+                let is_indirect = raw_callee.contains("->")
+                    || raw_callee.contains('.')
+                    || raw_callee.contains('[')
+                    || raw_callee.starts_with("(*");
+                let callee_clean = clean_callee_name(raw_callee, &self.var_types);
+                let csym = self.b.intern(&callee_clean);
+                let flags = if is_indirect {
+                    NodeFlags::IS_INDIRECT
+                } else {
+                    NodeFlags::NONE
+                };
+                let nid = self
+                    .b
+                    .add_node(NodeKind::CallExpr, flags, csym, SymbolId::NONE, self.span(e));
+                self.b.add_edge(EdgeLayer::Ast, parent, nid);
+
+                let mut meta = CallSiteMeta {
+                    arg0_int: NO_INT_VAL,
+                    arg1_int: NO_INT_VAL,
+                    arg2_int: NO_INT_VAL,
+                    call_node: nid.0,
+                    enclosing_fn: self.current_fn,
+                    callee_sym: csym.0,
+                    arg0_sym: u32::MAX,
+                    arg1_sym: u32::MAX,
+                    arg2_sym: u32::MAX,
+                    is_indirect: if is_indirect { 1 } else { 0 },
+                    _pad: [0; 7],
+                };
+
+                let is_input_src = matches!(
+                    callee_clean.as_str(),
+                    "read" | "recv" | "recvfrom" | "fread" | "fgets" | "recv_msg" | "xQueueReceive"
+                );
+
+                if let Some(args) = e.child_by_field_name("arguments") {
+                    let mut c = args.walk();
+                    for (idx, a) in args.named_children(&mut c).enumerate() {
+                        let atxt = self.text(a).trim().trim_start_matches('&').trim();
+                        if idx < 3 {
+                            let asym = if atxt.is_empty() {
+                                u32::MAX
+                            } else {
+                                self.b.intern(atxt).0
+                            };
+                            let aint = self.knowledge.eval_const(atxt).unwrap_or(NO_INT_VAL);
+                            if idx == 0 {
+                                meta.arg0_sym = asym;
+                                meta.arg0_int = aint;
+                            } else if idx == 1 {
+                                meta.arg1_sym = asym;
+                                meta.arg1_int = aint;
+                            } else if idx == 2 {
+                                meta.arg2_sym = asym;
+                                meta.arg2_int = aint;
+                            }
+                        }
+                        if let Some(anid) = self.visit_expr(a, nid, false) {
+                            self.b.add_edge(EdgeLayer::DataFlow, anid, nid);
+                        }
+                        if is_input_src {
+                            if let Some(&decl_nid) = self.local_decls.get(atxt) {
+                                self.b.add_edge(EdgeLayer::DataFlow, nid, decl_nid);
+                            }
+                        }
+                    }
+                }
+                self.b.add_call_site(meta);
+
+                if !is_indirect {
+                    self.pending_calls.push((nid, callee_clean.clone()));
+                    if matches!(callee_clean.as_str(), "free" | "cJSON_free") {
+                        self.b.add_guard_meta(GuardMeta {
+                            const_val: 0,
+                            node_id: nid.0,
+                            enclosing_fn: self.current_fn,
+                            var_sym: meta.arg0_sym,
+                            aux_sym: csym.0,
+                            kind: 4,
+                            is_guarded: 0,
+                            _pad: [0; 6],
+                        });
+                    } else if matches!(callee_clean.as_str(), "memcpy" | "memmove" | "memset") {
+                        self.b.add_guard_meta(GuardMeta {
+                            const_val: meta.arg2_int,
+                            node_id: nid.0,
+                            enclosing_fn: self.current_fn,
+                            var_sym: meta.arg0_sym,
+                            aux_sym: meta.arg1_sym,
+                            kind: 6,
+                            is_guarded: 0,
+                            _pad: [0; 6],
+                        });
+                    } else if callee_clean.contains("mutex_lock")
+                        || callee_clean.contains("spin_lock")
+                        || callee_clean == "xSemaphoreTake"
+                    {
+                        let seq = self.lock_seq;
+                        self.lock_seq += 1;
+                        self.b.add_lock_event(LockEventMeta {
+                            node_id: nid.0,
+                            enclosing_fn: self.current_fn,
+                            lock_sym: meta.arg0_sym,
+                            api_sym: csym.0,
+                            seq_order: seq,
+                            is_unlock: 0,
+                            _pad: [0; 3],
+                        });
+                    } else if callee_clean.contains("mutex_unlock")
+                        || callee_clean.contains("spin_unlock")
+                        || callee_clean == "xSemaphoreGive"
+                    {
+                        let seq = self.lock_seq;
+                        self.lock_seq += 1;
+                        self.b.add_lock_event(LockEventMeta {
+                            node_id: nid.0,
+                            enclosing_fn: self.current_fn,
+                            lock_sym: meta.arg0_sym,
+                            api_sym: csym.0,
+                            seq_order: seq,
+                            is_unlock: 1,
+                            _pad: [0; 3],
+                        });
+                    }
+                }
+                Some(nid)
+            }
+            "assignment_expression" => {
+                let op_sym = self.b.intern("=");
+                let nid = self.b.add_node(
+                    NodeKind::BinaryOp,
+                    NodeFlags::NONE,
+                    op_sym,
+                    SymbolId::NONE,
+                    self.span(e),
+                );
+                self.b.add_edge(EdgeLayer::Ast, parent, nid);
+                let lhs = e.child_by_field_name("left")?;
+                let rhs = e.child_by_field_name("right")?;
+                let lhs_txt = self.text(lhs).trim();
+                let rhs_txt = self.text(rhs).trim().trim_start_matches('&').trim();
+
+                let lhs_nid = self.visit_expr(lhs, nid, true);
+                let rhs_nid = self.visit_expr(rhs, nid, false);
+                if let Some(rn) = rhs_nid {
+                    if let Some(&dn) = self.local_decls.get(lhs_txt) {
+                        self.b.add_edge(EdgeLayer::DataFlow, rn, dn);
+                    }
+                    if let Some(ln) = lhs_nid {
+                        self.b.add_edge(EdgeLayer::DataFlow, rn, ln);
+                    }
+                }
+
+                if !lhs_txt.starts_with('*') && !lhs_txt.is_empty() {
+                    let lsym = self.b.intern(lhs_txt).0;
+                    self.b.add_guard_meta(GuardMeta {
+                        const_val: 0,
+                        node_id: nid.0,
+                        enclosing_fn: self.current_fn,
+                        var_sym: lsym,
+                        aux_sym: u32::MAX,
+                        kind: 7,
+                        is_guarded: 0,
+                        _pad: [0; 6],
+                    });
+                    self.active_null_guards.remove(lhs_txt);
+                }
+
+                // Dynamic function pointer assignment (`ops->write = uart_write`)
+                if self.knowledge.known_funcs.contains(rhs_txt)
+                    || self.func_nodes.contains_key(rhs_txt)
+                {
+                    let canon_lhs = clean_callee_name(lhs_txt, &self.var_types);
+                    let lsym = self.b.intern(&canon_lhs).0;
+                    let rsym = self.b.intern(rhs_txt).0;
+                    self.b.add_global_access(GlobalAccessMeta {
+                        access_node: nid.0,
+                        enclosing_fn: self.current_fn,
+                        var_sym: lsym,
+                        rhs_fn_sym: rsym,
+                        is_write: 1,
+                        is_global: 0,
+                        _pad: [0; 6],
+                    });
+                    self.b.add_ptr_constraint(PtrConstraint {
+                        node_id: nid.0,
+                        enclosing_fn: self.current_fn,
+                        lhs_sym: lsym,
+                        rhs_sym: rsym,
+                        field_sym: u32::MAX,
+                        kind: 0,
+                        _pad: [0; 3],
+                    });
+                }
+                Some(nid)
+            }
+            "binary_expression" => {
+                let op = e
+                    .child_by_field_name("operator")
+                    .map(|o| self.text(o))
+                    .unwrap_or("");
+                let op_sym = self.b.intern(op);
+                let nid = self.b.add_node(
+                    NodeKind::BinaryOp,
+                    NodeFlags::NONE,
+                    op_sym,
+                    SymbolId::NONE,
+                    self.span(e),
+                );
+                self.b.add_edge(EdgeLayer::Ast, parent, nid);
+                if let Some(l) = e.child_by_field_name("left") {
+                    self.visit_expr(l, nid, false);
+                }
+                if let Some(r) = e.child_by_field_name("right") {
+                    if matches!(op, "/" | "%") {
+                        let rtxt = self.text(r).trim();
+                        let rv = self.knowledge.eval_const(rtxt).unwrap_or(NO_INT_VAL);
+                        let guarded = if self.active_null_guards.contains(rtxt)
+                            || self.active_bounds_guards.contains(rtxt)
+                        {
+                            1
+                        } else {
+                            0
+                        };
+                        let rsym = self.b.intern(rtxt).0;
+                        self.b.add_guard_meta(GuardMeta {
+                            const_val: rv,
+                            node_id: nid.0,
+                            enclosing_fn: self.current_fn,
+                            var_sym: rsym,
+                            aux_sym: u32::MAX,
+                            kind: 3,
+                            is_guarded: guarded,
+                            _pad: [0; 6],
+                        });
+                    }
+                    self.visit_expr(r, nid, false);
+                }
+                Some(nid)
+            }
+            "pointer_expression" => {
+                let op = e
+                    .child_by_field_name("operator")
+                    .map(|o| self.text(o))
+                    .unwrap_or("");
+                let op_sym = self.b.intern(op);
+                let nid = self.b.add_node(
+                    NodeKind::UnaryOp,
+                    NodeFlags::NONE,
+                    op_sym,
+                    SymbolId::NONE,
+                    self.span(e),
+                );
+                self.b.add_edge(EdgeLayer::Ast, parent, nid);
+                if let Some(arg) = e.child_by_field_name("argument") {
+                    if op == "*" {
+                        let tgt = self.text(arg).trim();
+                        if !tgt.is_empty() {
+                            let guarded = if self.active_null_guards.contains(tgt) { 1 } else { 0 };
+                            let tsym = self.b.intern(tgt).0;
+                            self.b.add_guard_meta(GuardMeta {
+                                const_val: 0,
+                                node_id: nid.0,
+                                enclosing_fn: self.current_fn,
+                                var_sym: tsym,
+                                aux_sym: u32::MAX,
+                                kind: 2,
+                                is_guarded: guarded,
+                                _pad: [0; 6],
+                            });
+                        }
+                    }
+                    if let Some(sn) = self.visit_expr(arg, nid, false) {
+                        self.b.add_edge(EdgeLayer::DataFlow, sn, nid);
+                    }
+                }
+                Some(nid)
+            }
+            "identifier" => {
+                let name = self.text(e);
+                let sym = self.b.intern(name);
+                let nid = self.b.add_node(
+                    NodeKind::Identifier,
+                    NodeFlags::NONE,
+                    sym,
+                    SymbolId::NONE,
+                    self.span(e),
+                );
+                self.b.add_edge(EdgeLayer::Ast, parent, nid);
+                if let Some(&dn) = self.local_decls.get(name) {
+                    self.b.add_edge(EdgeLayer::DataFlow, dn, nid);
+                }
+                if self.global_vars.contains(name) {
+                    self.b.add_global_access(GlobalAccessMeta {
+                        access_node: nid.0,
+                        enclosing_fn: self.current_fn,
+                        var_sym: sym.0,
+                        rhs_fn_sym: u32::MAX,
+                        is_write: if is_write { 1 } else { 0 },
+                        is_global: 1,
+                        _pad: [0; 6],
+                    });
+                }
+                Some(nid)
+            }
+            "field_expression" => {
+                let txt = self.text(e);
+                let sym = self.b.intern(txt);
+                let nid = self.b.add_node(
+                    NodeKind::MemberExpr,
+                    NodeFlags::NONE,
+                    sym,
+                    SymbolId::NONE,
+                    self.span(e),
+                );
+                self.b.add_edge(EdgeLayer::Ast, parent, nid);
+                if let Some(arg) = e.child_by_field_name("argument") {
+                    if txt.contains("->") {
+                        let base_s = self.text(arg).trim();
+                        let guarded = if self.active_null_guards.contains(base_s) { 1 } else { 0 };
+                        let bsym = self.b.intern(base_s).0;
+                        self.b.add_guard_meta(GuardMeta {
+                            const_val: 0,
+                            node_id: nid.0,
+                            enclosing_fn: self.current_fn,
+                            var_sym: bsym,
+                            aux_sym: sym.0,
+                            kind: 2,
+                            is_guarded: guarded,
+                            _pad: [0; 6],
+                        });
+                    }
+                    if let Some(bn) = self.visit_expr(arg, nid, is_write) {
+                        self.b.add_edge(EdgeLayer::DataFlow, bn, nid);
+                    }
+                }
+                Some(nid)
+            }
+            "cast_expression" => {
+                if let Some(v) = e.child_by_field_name("value") {
+                    self.visit_expr(v, parent, is_write)
+                } else {
+                    None
+                }
+            }
+            "number_literal" | "string_literal" | "char_literal" => {
+                let sym = if e.kind() == "string_literal" {
+                    self.b.intern(self.text(e).trim_matches('"'))
+                } else {
+                    SymbolId::NONE
+                };
+                let nid = self.b.add_node(
+                    NodeKind::Literal,
+                    NodeFlags::NONE,
+                    sym,
+                    SymbolId::NONE,
+                    self.span(e),
+                );
+                self.b.add_edge(EdgeLayer::Ast, parent, nid);
+                Some(nid)
+            }
+            _ => {
+                let mut c = e.walk();
+                let mut last = None;
+                for ch in e.named_children(&mut c) {
+                    if let Some(n) = self.visit_expr(ch, parent, false) {
+                        last = Some(n);
+                    }
+                }
+                last
+            }
+        }
+    }
+}
+
+fn find_child_kind<'a>(n: Node<'a>, target: &str) -> Option<Node<'a>> {
+    let mut c = n.walk();
+    for ch in n.named_children(&mut c) {
+        if ch.kind() == target {
+            return Some(ch);
+        }
+        if let Some(found) = find_child_kind(ch, target) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn find_child_kind_or_self<'a>(n: Node<'a>, target: &str) -> Option<Node<'a>> {
+    if n.kind() == target {
+        return Some(n);
+    }
+    find_child_kind(n, target)
+}
+
+fn extract_declarator_name(n: Node<'_>, src: &[u8]) -> String {
+    if matches!(n.kind(), "identifier" | "field_identifier" | "qualified_identifier") {
+        return std::str::from_utf8(&src[n.start_byte()..n.end_byte()])
+            .unwrap_or("")
+            .to_string();
+    }
+    if let Some(d) = n.child_by_field_name("declarator") {
+        let s = extract_declarator_name(d, src);
+        if !s.is_empty() {
+            return s;
+        }
+    }
+    let mut c = n.walk();
+    for ch in n.named_children(&mut c) {
+        if matches!(
+            ch.kind(),
+            "identifier"
+                | "field_identifier"
+                | "qualified_identifier"
+                | "pointer_declarator"
+                | "array_declarator"
+                | "function_declarator"
+                | "init_declarator"
+        ) {
+            let s = extract_declarator_name(ch, src);
+            if !s.is_empty() {
+                return s;
+            }
+        }
+    }
+    String::new()
+}
+
+fn clean_type_name(ty: &str) -> String {
+    ty.replace("const ", "")
+        .replace("static ", "")
+        .replace("struct ", "")
+        .replace("union ", "")
+        .replace('*', "")
+        .trim()
+        .to_string()
+}
+
+fn clean_callee_name(raw: &str, var_types: &FxHashMap<String, String>) -> String {
+    let s = raw
+        .trim()
+        .trim_start_matches("(*")
+        .trim_end_matches(')')
+        .trim();
+    if let Some((base, field)) = s.rsplit_once("->").or_else(|| s.rsplit_once('.')) {
+        let base_clean = base.trim().trim_matches('(').trim_matches(')');
+        let field_clean = field.trim();
+        if let Some(ty) = var_types.get(base_clean) {
+            return format!("{}::{}", ty, field_clean);
+        }
+        return format!("{}.{}", base_clean, field_clean);
+    }
+    if let Some((base, _)) = s.split_once('[') {
+        return base.trim().to_string();
+    }
+    s.to_string()
+}
+
+fn estimate_type_size(ty: &str) -> i64 {
+    match ty {
+        "char" | "uint8_t" | "int8_t" | "unsigned char" | "signed char" => 1,
+        "short" | "uint16_t" | "int16_t" => 2,
+        "int" | "uint32_t" | "int32_t" | "float" | "unsigned int" => 4,
+        "long" | "uint64_t" | "int64_t" | "double" | "size_t" => 8,
+        _ => 1,
+    }
+}
+
+fn quick_scan_fn_names(src: &str) -> FxHashSet<String> {
+    let mut out = FxHashSet::default();
+    for line in src.lines() {
+        let t = line.trim();
+        if t.starts_with('#') || t.starts_with("//") || t.starts_with('*') {
+            continue;
+        }
+        if let Some(lp) = t.find('(') {
+            let before = t[..lp].trim();
+            if let Some(name) = before.split_whitespace().last() {
+                let clean = name.trim_start_matches('*');
+                if !clean.is_empty()
+                    && !matches!(clean, "if" | "for" | "while" | "switch" | "return" | "sizeof")
+                    && clean
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_')
+                {
+                    out.insert(clean.to_string());
+                }
+            }
+        }
+    }
+    out
+}

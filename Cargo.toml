@@ -1,0 +1,38 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/cpg-core",
+    "crates/cpg-builder",
+    "crates/cpg-io",
+    "crates/cpg-clang",
+    "crates/cpg-fuzzy",
+    "crates/cpg-analysis",
+    "crates/cpg-query",
+    "crates/cpg-cli",
+    "crates/cpg-bench",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+
+[workspace.dependencies]
+anyhow = "1.0"
+blake3 = "1.5"
+bumpalo = "3.16"
+bytemuck = { version = "1.18", features = ["derive"] }
+itoa = "1.0"
+memmap2 = "0.9"
+rayon = "1.10"
+rustc-hash = "2.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+toml = "0.8"
+zstd = "0.13"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = false

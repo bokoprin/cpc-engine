@@ -1,0 +1,14 @@
+[package]
+name = "cpg-io"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+cpg-core = { path = "../cpg-core" }
+itoa.workspace = true
+rayon.workspace = true
+rustc-hash.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+zstd.workspace = true

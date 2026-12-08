@@ -1,0 +1,15 @@
+[package]
+name = "cpg-analysis"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+cpg-builder = { path = "../cpg-builder" }
+cpg-core = { path = "../cpg-core" }
+cpg-io = { path = "../cpg-io" }
+rustc-hash.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+rayon.workspace = true

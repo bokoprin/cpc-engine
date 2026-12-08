@@ -1,0 +1,14 @@
+[package]
+name = "cpg-fuzzy"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+cpg-builder = { path = "../cpg-builder" }
+cpg-core = { path = "../cpg-core" }
+rayon.workspace = true
+rustc-hash.workspace = true
+tree-sitter = "0.24"
+tree-sitter-c = "0.23"
+tree-sitter-cpp = "0.23"

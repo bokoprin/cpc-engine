@@ -1,0 +1,9 @@
+[package]
+name = "cpg-clang"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+cpg-builder = { path = "../cpg-builder" }
+rayon.workspace = true
