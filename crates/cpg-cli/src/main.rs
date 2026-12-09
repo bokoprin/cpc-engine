@@ -26,6 +26,73 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum OutputProfile {
+    All,
+    BugOnly,
+    Misra,
+}
+
+impl OutputProfile {
+    fn parse(s: &str) -> Result<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "all" => Ok(Self::All),
+            "bug-only" | "bugs" | "bug" => Ok(Self::BugOnly),
+            "misra" | "audit" => Ok(Self::Misra),
+            _ => bail!("unknown --profile `{}` (expected: all|bug-only|misra)", s),
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::BugOnly => "bug-only",
+            Self::Misra => "misra",
+        }
+    }
+}
+
+fn finding_matches_profile(rule_id: &str, profile: OutputProfile) -> bool {
+    match profile {
+        OutputProfile::All => true,
+        OutputProfile::BugOnly => {
+            rule_id.starts_with("CWE-")
+                || rule_id == "CPP-TAINT-FLOW"
+                || rule_id == "CPP-STM-DEAD-STATE"
+        }
+        OutputProfile::Misra => rule_id.starts_with("MISRA-") || rule_id.starts_with("CERT-"),
+    }
+}
+
+fn is_test_like_path(path: &str) -> bool {
+    let norm = path.replace('\\', "/").to_ascii_lowercase();
+    let mut parts = norm.split('/').filter(|p| !p.is_empty()).peekable();
+    while let Some(part) = parts.next() {
+        let is_file = parts.peek().is_none();
+        if !is_file {
+            if matches!(
+                part,
+                "test" | "tests" | "fuzz" | "fuzzing" | "example" | "examples" | "bench" | "benchmark"
+            ) {
+                return true;
+            }
+        } else {
+            let stem = part.rsplit_once('.').map(|(s, _)| s).unwrap_or(part);
+            if part == "test.c"
+                || part == "test.cpp"
+                || stem == "test"
+                || stem.starts_with("test_")
+                || stem.ends_with("_test")
+                || stem.starts_with("fuzz_")
+                || stem.ends_with("_fuzz")
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn is_excluded(root: &Path, path: &Path, excludes: &[String]) -> bool {
     if excludes.is_empty() {
         return false;
@@ -147,7 +214,7 @@ fn main() -> Result<()> {
     let args: Vec<String> = env::args().collect();
     ensure!(
         args.len() >= 2,
-        "Usage:\n  cpg-cli <project_dir> [--out <dir>] [--dialect auto|iar|keil|renesas|ghs|gnu] [--baseline <prev.sarif>] [--impact <sym>] ...\n  cpg-cli query <graph.cpgslab> \"<query>\"\n  cpg-cli intercept <work_dir> <out_compile_commands.json> -- <build_cmd...>\n  cpg-cli lsp <findings.sarif>"
+        "Usage:\n  cpg-cli <project_dir> [--out <dir>] [--dialect auto|iar|keil|renesas|ghs|gnu] [--profile all|bug-only|misra] [--exclude-tests] [--baseline <prev.sarif>] [--impact <sym>] ...\n  cpg-cli query <graph.cpgslab> \"<query>\"\n  cpg-cli intercept <work_dir> <out_compile_commands.json> -- <build_cmd...>\n  cpg-cli lsp <findings.sarif>"
     );
 
     match args[1].as_str() {
@@ -250,6 +317,8 @@ fn main() -> Result<()> {
     let mut recursive = true;
     let mut enable_llvm_ir = false;
     let mut fuzzy_mode = false;
+    let mut profile = OutputProfile::All;
+    let mut exclude_tests = false;
 
     let mut i = start_idx;
     while i < args.len() {
@@ -297,6 +366,14 @@ fn main() -> Result<()> {
             "--impact" if i + 1 < args.len() => {
                 impact_sym = Some(args[i + 1].clone());
                 i += 2;
+            }
+            "--profile" if i + 1 < args.len() => {
+                profile = OutputProfile::parse(&args[i + 1])?;
+                i += 2;
+            }
+            "--exclude-tests" => {
+                exclude_tests = true;
+                i += 1;
             }
             "--fuzzy" => {
                 fuzzy_mode = true;
@@ -383,6 +460,15 @@ fn main() -> Result<()> {
             .collect()
     };
 
+    if exclude_tests {
+        commands.retain(|c| !is_test_like_path(&c.file.to_string_lossy()));
+        ensure!(
+            !commands.is_empty(),
+            "no non-test C/C++ source files remain in {} after --exclude-tests",
+            project_dir.display()
+        );
+    }
+
     // Inject embedded compiler dialect compatibility macros cleanly
     for cmd in &mut commands {
         cmd.arguments.extend(dialect_flags.iter().cloned());
@@ -424,6 +510,9 @@ fn main() -> Result<()> {
         def_headers.sort();
         let existing: HashSet<PathBuf> = commands.iter().map(|c| c.file.clone()).collect();
         for h in def_headers {
+            if exclude_tests && is_test_like_path(&h.to_string_lossy()) {
+                continue;
+            }
             if !existing.contains(&h) {
                 let mut h_args = vec![
                     "clang".to_string(),
@@ -591,6 +680,10 @@ fn main() -> Result<()> {
     all_findings.extend(conc_rep.findings);
     all_findings.extend(misra_rep.findings);
     all_findings = dedup_findings(all_findings);
+    all_findings.retain(|f| {
+        finding_matches_profile(&f.rule_id, profile)
+            && (!exclude_tests || !is_test_like_path(&f.file_uri))
+    });
 
     if let Some(ref bpath) = baseline_path {
         let diff = diff_against_baseline(bpath, &all_findings)?;
@@ -661,8 +754,9 @@ fn main() -> Result<()> {
     let exp_ms = t_exp.elapsed().as_secs_f64() * 1e3;
 
     println!(
-        "[Export] {:.2} ms | findings={} | FunctionDecl={} (defs={}), RecordDecl={}, CallExpr={} | Mermaid={}, DOT={}, WebUI={:.1} KiB",
+        "[Export] {:.2} ms | profile={} | findings={} | FunctionDecl={} (defs={}), RecordDecl={}, CallExpr={} | Mermaid={}, DOT={}, WebUI={:.1} KiB",
         exp_ms,
+        profile.as_str(),
         all_findings.len(),
         fn_nodes.len(),
         fn_defs,
@@ -683,4 +777,43 @@ fn main() -> Result<()> {
     );
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn profile_filtering_separates_bugs_from_misra_and_audit() {
+        assert!(finding_matches_profile("CWE-120-OOB", OutputProfile::All));
+        assert!(finding_matches_profile("MISRA-C-17.2-RECURSION", OutputProfile::All));
+        assert!(finding_matches_profile("CPP-MEM-001", OutputProfile::All));
+
+        assert!(finding_matches_profile("CWE-416-UAF", OutputProfile::BugOnly));
+        assert!(finding_matches_profile("CPP-TAINT-FLOW", OutputProfile::BugOnly));
+        assert!(finding_matches_profile("CPP-STM-DEAD-STATE", OutputProfile::BugOnly));
+        assert!(!finding_matches_profile("MISRA-C-21.3", OutputProfile::BugOnly));
+        assert!(!finding_matches_profile("CERT-STR31-C", OutputProfile::BugOnly));
+        assert!(!finding_matches_profile("CPP-ALLOC-001", OutputProfile::BugOnly));
+
+        assert!(finding_matches_profile("MISRA-C-21.3", OutputProfile::Misra));
+        assert!(finding_matches_profile("CERT-STR31-C", OutputProfile::Misra));
+        assert!(!finding_matches_profile("CWE-476-NULL-DEREF", OutputProfile::Misra));
+        assert!(!finding_matches_profile("CPP-TAINT-FLOW", OutputProfile::Misra));
+    }
+
+    #[test]
+    fn test_like_path_detection_handles_dirs_and_filenames() {
+        assert!(is_test_like_path("tests/unity_test.c"));
+        assert!(is_test_like_path("fuzzing/fuzz_main.c"));
+        assert!(is_test_like_path("src/test.c"));
+        assert!(is_test_like_path("src\\examples\\demo.cpp"));
+        assert!(is_test_like_path("parser_test.cc"));
+        assert!(is_test_like_path("bench/run.c"));
+
+        assert!(!is_test_like_path("cJSON.c"));
+        assert!(!is_test_like_path("src/inflate.c"));
+        assert!(!is_test_like_path("src/attestation.c"));
+        assert!(!is_test_like_path("include/testing_util.h"));
+    }
 }

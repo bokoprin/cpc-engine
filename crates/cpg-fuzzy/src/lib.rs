@@ -940,6 +940,55 @@ impl<'a> FuzzyLowerCtx<'a> {
         last_nid
     }
 
+    fn is_simple_c_ident(s: &str) -> bool {
+        let mut chars = s.chars();
+        let Some(first) = chars.next() else {
+            return false;
+        };
+        (first.is_ascii_alphabetic() || first == '_')
+            && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+    }
+
+    fn strip_init_fn_expr(mut s: &str) -> &str {
+        loop {
+            s = s.trim();
+            if let Some(rest) = s.strip_prefix('&') {
+                s = rest;
+                continue;
+            }
+            if s.starts_with('(') {
+                let mut depth = 0i32;
+                let mut close_idx = None;
+                for (i, ch) in s.char_indices() {
+                    match ch {
+                        '(' => depth += 1,
+                        ')' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                close_idx = Some(i);
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some(ci) = close_idx {
+                    let after = s[ci + 1..].trim();
+                    if !after.is_empty() {
+                        s = after;
+                        continue;
+                    }
+                    if s.ends_with(')') {
+                        s = &s[1..ci];
+                        continue;
+                    }
+                }
+            }
+            break;
+        }
+        s.trim()
+    }
+
     fn extract_init_list(
         &mut self,
         table_sym: u32,
@@ -988,10 +1037,45 @@ impl<'a> FuzzyLowerCtx<'a> {
                 (pos_field, ch)
             };
 
-            let raw_val = self.text(val_node).trim().trim_start_matches('&').trim();
+            let raw_cand = Self::strip_init_fn_expr(self.text(val_node));
+            let mut resolved_buf = raw_cand.to_string();
+            if Self::is_simple_c_ident(raw_cand) {
+                let mut cur = raw_cand.to_string();
+                let mut seen = [String::new(), String::new(), String::new(), String::new()];
+                for step in 0..4 {
+                    if let Some(exp) = self.knowledge.macros.get(&cur) {
+                        let next = Self::strip_init_fn_expr(exp);
+                        if !Self::is_simple_c_ident(next) || next == cur || seen[..step].iter().any(|s| s == next) {
+                            break;
+                        }
+                        seen[step] = cur;
+                        cur = next.to_string();
+                    } else {
+                        break;
+                    }
+                }
+                resolved_buf = cur;
+            }
+            let raw_val = resolved_buf.as_str();
             let int_val = self.knowledge.eval_const(raw_val).unwrap_or(NO_INT_VAL);
+            let is_std_fn = matches!(
+                raw_val,
+                "malloc"
+                    | "calloc"
+                    | "realloc"
+                    | "free"
+                    | "memcpy"
+                    | "memmove"
+                    | "memset"
+                    | "strcmp"
+                    | "strncmp"
+                    | "strlen"
+                    | "qsort"
+                    | "bsearch"
+            );
             let is_fn = self.knowledge.known_funcs.contains(raw_val)
-                || self.func_nodes.contains_key(raw_val);
+                || self.func_nodes.contains_key(raw_val)
+                || is_std_fn;
 
             if is_fn || !raw_val.is_empty() || int_val != NO_INT_VAL {
                 let fsym = if field_name.is_empty() {
@@ -2844,6 +2928,69 @@ void f(size_t nitems, size_t size, int cond) {
             .iter()
             .any(|cs| shard.symbol_str(cs.callee_sym) == "memset");
         assert!(has_memset, "CLEAR_HASH -> zmemzero -> memset multi-pass macro expansion must succeed");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extracts_macro_and_cast_fn_ptr_init_bindings() {
+        let dir = std::env::temp_dir().join("cpg_fuzzy_init_fnptr_test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let src = r#"
+#include <stdlib.h>
+#define internal_malloc malloc
+#define internal_free free
+#define internal_realloc realloc
+
+typedef struct internal_hooks {
+    void *(*allocate)(size_t size);
+    void (*deallocate)(void *pointer);
+    void *(*reallocate)(void *pointer, size_t size);
+} internal_hooks;
+
+static internal_hooks global_hooks = {
+    (void *(*)(size_t))internal_malloc,
+    internal_free,
+    internal_realloc
+};
+
+void *make_buf(size_t n) {
+    return global_hooks.allocate(n);
+}
+"#;
+        let fpath = dir.join("hooks.c");
+        fs::write(&fpath, src).unwrap();
+        let cmd = CompileCommand {
+            directory: dir.clone(),
+            file: fpath.clone(),
+            arguments: vec!["clang".into()],
+        };
+        let ext = FuzzyExtractor::new(&dir, &[cmd.clone()]);
+        let shard = ext.extract(&cmd, 0).unwrap();
+
+        let fn_bindings: Vec<(String, String, String)> = shard
+            .init_bindings
+            .iter()
+            .filter(|b| b.is_func_ptr == 1)
+            .map(|b| {
+                (
+                    shard.symbol_str(b.table_sym).to_string(),
+                    shard.symbol_str(b.field_sym).to_string(),
+                    shard.symbol_str(b.val_sym).to_string(),
+                )
+            })
+            .collect();
+
+        assert!(
+            fn_bindings.iter().any(|(t, f, v)| t == "global_hooks" && f == "allocate" && v == "malloc"),
+            "expected global_hooks.allocate -> malloc InitBinding, got {:?}",
+            fn_bindings
+        );
+        assert!(
+            fn_bindings.iter().any(|(t, f, v)| t == "global_hooks" && f == "deallocate" && v == "free"),
+            "expected global_hooks.deallocate -> free InitBinding, got {:?}",
+            fn_bindings
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

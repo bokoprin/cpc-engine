@@ -408,11 +408,35 @@ static int64_t eval_const_int(const Expr* E, const ASTContext& Ctx) {
     Expr::EvalResult res;
     if (E->EvaluateAsInt(res, Ctx)) {
         const llvm::APSInt& iv = res.Val.getInt();
-        if (iv.getMinSignedBits() <= 64) {
+        if (iv.isRepresentableByInt64()) {
             return iv.getExtValue();
         }
     }
     return NO_INT_VAL;
+}
+
+static bool is_alloc_expr(const Expr* E) {
+    E = strip_expr(E);
+    if (!E) return false;
+    if (isa<CXXNewExpr>(E)) return true;
+    if (const auto* ce = dyn_cast<CallExpr>(E)) {
+        if (const auto* dc = ce->getDirectCallee()) {
+            std::string cn = dc->getNameAsString();
+            return cn == "malloc" || cn == "calloc" || cn == "realloc" ||
+                   cn == "strdup" || cn == "strndup" || cn == "aligned_alloc" ||
+                   cn == "valloc" || cn == "pvalloc" || cn == "memalign" ||
+                   cn == "xmalloc" || cn == "xcalloc" || cn == "xrealloc" ||
+                   cn == "cJSON_malloc";
+        }
+        if (const auto* me = dyn_cast_or_null<MemberExpr>(strip_expr(ce->getCallee()))) {
+            if (me->getMemberDecl()) {
+                std::string mn = me->getMemberDecl()->getNameAsString();
+                return mn == "allocate" || mn == "reallocate" || mn == "alloc" ||
+                       mn == "malloc_fn" || mn == "realloc_fn";
+            }
+        }
+    }
+    return false;
 }
 
 static bool is_func_ref(const Expr* E, std::string& out_name) {
@@ -1235,15 +1259,10 @@ class CpgExtractorVisitor {
                             pc.rhs_sym = S.intern(extract_expr_symbol(uo_r->getSubExpr()));
                             S.ptr_constraints.push_back(pc);
                         }
-                    } else if (const auto* ce_r = dyn_cast<CallExpr>(rhs_raw)) {
-                        if (const auto* dc = ce_r->getDirectCallee()) {
-                            std::string cn = dc->getNameAsString();
-                            if (cn == "malloc" || cn == "calloc" || cn == "realloc") {
-                                pc.kind = 4;
-                                pc.rhs_sym = S.intern("heap@" + std::to_string(S.tu_file_id) + ":" + std::to_string(sp.start_byte));
-                                S.ptr_constraints.push_back(pc);
-                            }
-                        }
+                    } else if (is_alloc_expr(bo->getRHS())) {
+                        pc.kind = 4;
+                        pc.rhs_sym = S.intern("heap@" + std::to_string(S.tu_file_id) + ":" + std::to_string(sp.start_byte));
+                        S.ptr_constraints.push_back(pc);
                     } else if (const auto* uo_l = dyn_cast<UnaryOperator>(bo->getLHS()->IgnoreParenImpCasts())) {
                         if (uo_l->getOpcode() == UO_Deref) {
                             pc.kind = 3;
@@ -1585,18 +1604,12 @@ class CpgExtractorVisitor {
                         b.is_func_ptr = 1;
                         S.init_bindings.push_back(b);
                     }
-                    // Also record Alloc PtrConstraint on `int* p = malloc(...)`
-                    const Expr* init_s = strip_expr(init);
-                    if (const auto* ce_r = dyn_cast_or_null<CallExpr>(init_s)) {
-                        if (const auto* dc = ce_r->getDirectCallee()) {
-                            std::string cn = dc->getNameAsString();
-                            if (cn == "malloc" || cn == "calloc" || cn == "realloc") {
-                                PtrConstraint pc{nid, current_fn, sym,
-                                    S.intern("heap@" + std::to_string(S.tu_file_id) + ":" + std::to_string(sp.start_byte)),
-                                    SYM_NONE, 4, {}};
-                                S.ptr_constraints.push_back(pc);
-                            }
-                        }
+                    // Also record Alloc PtrConstraint on `int* p = malloc(...)` / `(T*)malloc(...)`
+                    if (is_alloc_expr(init)) {
+                        PtrConstraint pc{nid, current_fn, sym,
+                            S.intern("heap@" + std::to_string(S.tu_file_id) + ":" + std::to_string(sp.start_byte)),
+                            SYM_NONE, 4, {}};
+                        S.ptr_constraints.push_back(pc);
                     }
                     uint32_t init_nid = visit_expr(init, nid, false);
                     if (init_nid != SYM_NONE) S.edges_df.emplace_back(init_nid, nid);
