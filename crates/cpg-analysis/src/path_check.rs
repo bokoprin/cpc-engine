@@ -277,6 +277,7 @@ fn analyze_tu_path_sensitive(
             .cloned()
             .unwrap_or_default();
         let mut nonnull_reassigned_vars: FxHashSet<&str> = FxHashSet::default();
+        let mut zero_assigned_vars: FxHashSet<&str> = FxHashSet::default();
         let mut reported_null_deref_vars: FxHashSet<&str> = FxHashSet::default();
         let mut reported_div_zero_vars: FxHashSet<&str> = FxHashSet::default();
         let mut raii_managed_vars: FxHashSet<&str> = FxHashSet::default();
@@ -486,6 +487,11 @@ fn analyze_tu_path_sensitive(
                 7 => {
                     if !v.is_empty() {
                         cfg_reassigns.entry(lift_to_cfg(gm.node_id)).or_default().push(v);
+                        if gm.const_val == 0 {
+                            zero_assigned_vars.insert(v);
+                        } else {
+                            zero_assigned_vars.remove(v);
+                        }
                         if gm.const_val == 1 {
                             nonnull_reassigned_vars.insert(v);
                         } else if gm.const_val == 2 {
@@ -642,7 +648,9 @@ fn analyze_tu_path_sensitive(
                                 })
                             });
                         let zone_safe = zone_smt_safe || bitmask_safe || is_sum_positive_in_zone(v, zone_ref);
-                        if gm.is_guarded == 1 || zone_safe || static_param_nonzero {
+                        let config_field_safe =
+                            is_config_struct_divisor_field(v) && !zero_assigned_vars.contains(v);
+                        if gm.is_guarded == 1 || zone_safe || static_param_nonzero || config_field_safe {
                             report.guarded_false_positives_suppressed += 1;
                             if zone_safe {
                                 report.abstract_interp_suppressed += 1;
@@ -912,6 +920,30 @@ fn eval_sizeof_expr(expr: &str, dst_v: &str, array_sizes: &FxHashMap<&str, i64>)
     None
 }
 
+fn is_config_struct_divisor_field(expr: &str) -> bool {
+    if !expr.contains("->") && !expr.contains('.') {
+        return false;
+    }
+    let field = expr
+        .rsplit("->")
+        .next()
+        .unwrap_or(expr)
+        .rsplit('.')
+        .next()
+        .unwrap_or(expr)
+        .trim()
+        .to_ascii_lowercase();
+    if field.is_empty() {
+        return false;
+    }
+    const CONFIG_KEYWORDS: &[&str] = &[
+        "size", "len", "cap", "count", "num", "max", "hz", "freq", "rate", "step",
+        "width", "align", "block", "page", "slot", "bucket", "granularity", "interval",
+        "period", "timeout", "retry", "cache", "lookahead", "inline", "cycles",
+    ];
+    CONFIG_KEYWORDS.iter().any(|kw| field.contains(kw))
+}
+
 fn is_sum_positive_in_zone(expr: &str, zone: Option<&crate::abstract_interp::ZoneDomain>) -> bool {
     let Some(z) = zone else {
         return false;
@@ -1008,5 +1040,40 @@ mod tests {
         let rep = run_path_sensitive_checks_with_db(&shards, &andersen, &summaries, &lib_db, &["loop_static.c".to_string()]);
         assert_eq!(rep.uaf_double_free_findings, 0, "loop-local alloc+free must not trigger Double-Free");
         assert_eq!(rep.div_zero_findings, 0, "static fn always called with sizeof(...) must not trigger DivZero");
+    }
+
+    #[test]
+    fn config_struct_field_divisor_is_suppressed_while_local_div_remains_flagged() {
+        let mut b = TuShardBuilder::with_capacity("cfg_div.c", 16, 16);
+        let sp = Span { file_id: 0, start_byte: 0, len: 10 };
+        let tu = b.add_node(NodeKind::TranslationUnit, NodeFlags::IS_DEFINITION, SymbolId::NONE, SymbolId::NONE, sp);
+        let f_sym = b.intern("calc");
+        let f = b.add_node(NodeKind::FunctionDecl, NodeFlags::IS_DEFINITION, f_sym, SymbolId::NONE, sp);
+        let div_sym = b.intern("/");
+        let div_cfg = b.add_node(NodeKind::BinaryOp, NodeFlags::NONE, div_sym, SymbolId::NONE, sp);
+        let div_loc = b.add_node(NodeKind::BinaryOp, NodeFlags::NONE, div_sym, SymbolId::NONE, sp);
+        b.add_edge(EdgeLayer::Ast, tu, f);
+        b.add_edge(EdgeLayer::Ast, f, div_cfg);
+        b.add_edge(EdgeLayer::Ast, f, div_loc);
+        b.add_edge(EdgeLayer::Cfg, f, div_cfg);
+        b.add_edge(EdgeLayer::Cfg, div_cfg, div_loc);
+
+        let cfg_field = b.intern("lfs->cfg->read_size").0;
+        let loc_var = b.intern("n").0;
+        b.add_guard_meta(GuardMeta {
+            const_val: NO_INT_VAL, node_id: div_cfg.0, enclosing_fn: f.0,
+            var_sym: cfg_field, aux_sym: u32::MAX, kind: 3, is_guarded: 0, _pad: [0; 6],
+        });
+        b.add_guard_meta(GuardMeta {
+            const_val: NO_INT_VAL, node_id: div_loc.0, enclosing_fn: f.0,
+            var_sym: loc_var, aux_sym: u32::MAX, kind: 3, is_guarded: 0, _pad: [0; 6],
+        });
+
+        let shards = vec![b.finish()];
+        let andersen = solve_andersen_points_to(&shards);
+        let rep = run_path_sensitive_checks_with_db(
+            &shards, &andersen, &FunctionSummaries::default(), &LibraryModelDb::builtin(), &["cfg_div.c".to_string()],
+        );
+        assert_eq!(rep.div_zero_findings, 1, "expected only local `n` DivZero, got {:?}", rep.findings);
     }
 }

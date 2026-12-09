@@ -2774,6 +2774,7 @@ fn extract_declarator_name(n: Node<'_>, src: &[u8]) -> String {
                 | "pointer_declarator"
                 | "array_declarator"
                 | "function_declarator"
+                | "parenthesized_declarator"
                 | "init_declarator"
         ) {
             let s = extract_declarator_name(ch, src);
@@ -3329,6 +3330,38 @@ int run_cb(writer_fn cb, DumpState *D, int v) {
             shard.ptr_constraints.iter().any(|pc| pc.kind == 6 && shard.symbol_str(pc.field_sym) == "writer" && shard.symbol_str(pc.rhs_sym) == "cb"),
             "`D->writer = cb` must emit FieldStore PtrConstraint"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extracts_direct_fn_ptr_param_declarator_and_marks_indirect() {
+        let dir = std::env::temp_dir().join("cpg_fuzzy_paren_decl_test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let src = r#"
+static int traverse(int (*cb)(void *, int), void *d) {
+    return cb(d, 1);
+}
+"#;
+        let fpath = dir.join("trav.c");
+        fs::write(&fpath, src).unwrap();
+        let cmd = CompileCommand {
+            directory: dir.clone(),
+            file: fpath.clone(),
+            arguments: vec!["clang".into()],
+        };
+        let ext = FuzzyExtractor::new(&dir, &[cmd.clone()]);
+        let shard = ext.extract(&cmd, 0).unwrap();
+
+        let has_cb_param = (0..shard.num_nodes()).any(|i| {
+            shard.node_kind[i] == NodeKind::ParamDecl.as_u8()
+                && shard.symbol_str(shard.node_sym[i].0) == "cb"
+        });
+        assert!(has_cb_param, "ParamDecl `cb` must be extracted from `int (*cb)(void *, int)`");
+        let has_indirect_cb = shard.call_sites.iter().any(|cs| {
+            cs.is_indirect == 1 && shard.symbol_str(cs.callee_sym) == "cb"
+        });
+        assert!(has_indirect_cb, "`cb(d, 1)` must be marked indirect");
         let _ = fs::remove_dir_all(&dir);
     }
 }

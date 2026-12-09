@@ -604,23 +604,27 @@ pub fn run_concurrency_analysis(
     }
 
     // For each concurrent task instance, BFS forward over `fn_call_adj` to compute `fn_tasks[fn]`
+    const MAX_TASK_CALL_DEPTH: usize = 6;
     let mut fn_tasks: FxHashMap<String, FxHashSet<String>> = FxHashMap::default();
     for (task_label, entry_fn) in &concurrent_tasks {
         if !fn_name_to_ids.contains_key(entry_fn.as_str()) {
             continue;
         }
         let mut visited: FxHashSet<String> = FxHashSet::default();
-        let mut stack = vec![entry_fn.clone()];
-        while let Some(cur) = stack.pop() {
+        let mut queue: std::collections::VecDeque<(String, usize)> = std::collections::VecDeque::new();
+        queue.push_back((entry_fn.clone(), 0));
+        while let Some((cur, depth)) = queue.pop_front() {
             if visited.insert(cur.clone()) {
                 fn_tasks
                     .entry(cur.clone())
                     .or_default()
                     .insert(task_label.clone());
-                if let Some(nbrs) = fn_call_adj.get(&cur) {
-                    for next in nbrs {
-                        if !visited.contains(next) {
-                            stack.push(next.clone());
+                if depth < MAX_TASK_CALL_DEPTH {
+                    if let Some(nbrs) = fn_call_adj.get(&cur) {
+                        for next in nbrs {
+                            if !visited.contains(next) {
+                                queue.push_back((next.clone(), depth + 1));
+                            }
                         }
                     }
                 }
@@ -768,6 +772,18 @@ pub fn run_concurrency_analysis(
             let same_target_pair = dir_to_tasks.values().any(|ts| ts.len() >= 2);
             if !same_target_pair {
                 continue;
+            }
+            if var.contains("::") {
+                let acc_tus: FxHashSet<usize> = accs.iter().map(|a| a.5).collect();
+                if acc_tus.len() == 1 {
+                    let only_tu = *acc_tus.iter().next().unwrap();
+                    let tu_has_task = non_main_tasks
+                        .iter()
+                        .any(|nt| task_tus.get(*nt).is_some_and(|tus| tus.contains(&only_tu)));
+                    if !tu_has_task {
+                        continue;
+                    }
+                }
             }
         }
 
