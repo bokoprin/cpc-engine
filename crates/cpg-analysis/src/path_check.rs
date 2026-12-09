@@ -398,6 +398,11 @@ fn analyze_tu_path_sensitive(
                                         }
                                         _ => {
                                             let iv = z.interval_of(sz_v);
+                                            let has_concrete_bound =
+                                                iv.lo > i64::MIN / 4 || iv.hi < i64::MAX / 4;
+                                            if !has_concrete_bound {
+                                                continue;
+                                            }
                                             let mut rels = vec![RelConstraint::VarGtConst(sz_v.to_string(), arr_sz)];
                                             if iv.lo > i64::MIN / 4 {
                                                 rels.push(RelConstraint::VarGeConst(sz_v.to_string(), iv.lo));

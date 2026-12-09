@@ -911,10 +911,7 @@ impl<'a> FuzzyLowerCtx<'a> {
                                     self.raw_var_types.insert(vname.clone(), inferred);
                                 }
                             }
-                            if vtxt.contains("malloc(")
-                                || vtxt.contains("calloc(")
-                                || vtxt.contains("realloc(")
-                            {
+                            if Self::has_std_alloc_call(vtxt) {
                                 let hsym = self.b.intern(&format!(
                                     "heap@{}:{}",
                                     self.tu_file_id,
@@ -957,6 +954,26 @@ impl<'a> FuzzyLowerCtx<'a> {
             }
         }
         last_nid
+    }
+
+    fn has_std_alloc_call(expr: &str) -> bool {
+        let rb = expr.as_bytes();
+        ["malloc(", "calloc(", "realloc("].iter().any(|pat| {
+            let mut st_idx = 0;
+            while let Some(pos) = expr[st_idx..].find(pat) {
+                let abs = st_idx + pos;
+                let prev_ok = abs == 0
+                    || !(rb[abs - 1].is_ascii_alphanumeric()
+                        || rb[abs - 1] == b'_'
+                        || rb[abs - 1] == b'.'
+                        || rb[abs - 1] == b'>');
+                if prev_ok {
+                    return true;
+                }
+                st_idx = abs + 1;
+            }
+            false
+        })
     }
 
     fn is_simple_c_ident(s: &str) -> bool {
@@ -1242,10 +1259,6 @@ impl<'a> FuzzyLowerCtx<'a> {
                 let then_exits = then_node
                     .map(|t| self.visit_stmt(t, nid, &[nid], Some(nid)))
                     .unwrap_or_else(|| vec![nid]);
-                if let Some(cond) = cond_opt {
-                    // Use branch node `nid` as wildcard target so `cond_by_branch` matches all outgoing CFG edges of `IfStmt` into Then/Else
-                    self.emit_fuzzy_path_conds(cond, nid.0, nid.0, true);
-                }
                 let then_exited = then_exits.is_empty();
                 let then_out_guards = self.active_null_guards.clone();
 
@@ -1257,12 +1270,20 @@ impl<'a> FuzzyLowerCtx<'a> {
                 let else_exits = else_node
                     .map(|e| self.visit_stmt(e, nid, &[nid], Some(nid)))
                     .unwrap_or_else(|| vec![nid]);
+                let else_exited = else_node.is_some() && else_exits.is_empty();
                 if let Some(cond) = cond_opt {
-                    if else_node.is_some() {
+                    if then_exited && else_node.is_none() {
+                        // Early-exit `if (cond) return;`: fallthrough path takes `!cond`
                         self.emit_fuzzy_path_conds(cond, nid.0, nid.0, false);
+                    } else {
+                        if !then_exited {
+                            self.emit_fuzzy_path_conds(cond, nid.0, nid.0, true);
+                        }
+                        if else_node.is_some() && !else_exited {
+                            self.emit_fuzzy_path_conds(cond, nid.0, nid.0, false);
+                        }
                     }
                 }
-                let else_exited = else_node.is_some() && else_exits.is_empty();
                 let else_out_guards = self.active_null_guards.clone();
 
                 if then_exited && !else_exited {
@@ -2137,23 +2158,7 @@ impl<'a> FuzzyLowerCtx<'a> {
                         0 // assigned NULL
                     } else if rhs_raw_str.starts_with('&') || rhs_raw_str.starts_with('"') {
                         1 // proven non-null
-                    } else if ["malloc(", "calloc(", "realloc("].iter().any(|pat| {
-                        let rb = rhs_raw_str.as_bytes();
-                        let mut st_idx = 0;
-                        while let Some(pos) = rhs_raw_str[st_idx..].find(pat) {
-                            let abs = st_idx + pos;
-                            let prev_ok = abs == 0
-                                || !(rb[abs - 1].is_ascii_alphanumeric()
-                                    || rb[abs - 1] == b'_'
-                                    || rb[abs - 1] == b'.'
-                                    || rb[abs - 1] == b'>');
-                            if prev_ok {
-                                return true;
-                            }
-                            st_idx = abs + 1;
-                        }
-                        false
-                    }) {
+                    } else if Self::has_std_alloc_call(rhs_raw_str) {
                         2 // freshly heap-allocated (nullable)
                     } else {
                         3 // general reassignment (revives freed pointer)
@@ -2296,7 +2301,14 @@ impl<'a> FuzzyLowerCtx<'a> {
                         let rtxt_no_arrow = rtxt.replace("->", ".");
                         let is_complex_div_expr = rtxt.is_empty()
                             || rtxt_no_arrow.contains(['+', '-', '*', '/', '%', '&', '|', '^', '?', ':', ' ']);
-                        if !is_float_div && !is_complex_div_expr {
+                        let is_stmt_fragment = rtxt.starts_with("if(")
+                            || rtxt.starts_with("if ")
+                            || rtxt.starts_with("while(")
+                            || rtxt.starts_with("for(")
+                            || rtxt.starts_with("switch(")
+                            || rtxt.starts_with("return")
+                            || rtxt.contains('\n');
+                        if !is_float_div && !is_complex_div_expr && !is_stmt_fragment {
                             let rv = self.knowledge.eval_const(rtxt).unwrap_or(NO_INT_VAL);
                             let is_nonzero_const = rv != NO_INT_VAL && rv != 0;
                             let is_unsigned_plus_pos = self.is_expr_proven_positive(rtxt)
@@ -3151,6 +3163,78 @@ int wrap_div(int m, int n) {
             .iter()
             .find(|g| g.kind == 3 && shard.symbol_str(g.var_sym) == "n");
         assert!(div_n.is_some_and(|g| g.is_guarded == 1), "l_unlikely(l_castS2U(n) + 1u <= 1u) must guard m / n");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn custom_zmalloc_does_not_match_std_malloc_heap_constraint() {
+        let dir = std::env::temp_dir().join("cpg_fuzzy_zmalloc_test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let src = r#"
+void *zmalloc(unsigned long size);
+void *malloc(unsigned long size);
+void test_allocs(void) {
+    char *a = (char*)zmalloc(16);
+    char *b = (char*)malloc(16);
+    a[0] = 1;
+    b[0] = 1;
+}
+"#;
+        let fpath = dir.join("alloc.c");
+        fs::write(&fpath, src).unwrap();
+        let cmd = CompileCommand {
+            directory: dir.clone(),
+            file: fpath.clone(),
+            arguments: vec!["clang".into()],
+        };
+        let ext = FuzzyExtractor::new(&dir, &[cmd.clone()]);
+        let shard = ext.extract(&cmd, 0).unwrap();
+        let heap_vars: Vec<String> = shard
+            .ptr_constraints
+            .iter()
+            .filter(|pc| pc.kind == 4)
+            .map(|pc| shard.symbol_str(pc.lhs_sym).to_string())
+            .collect();
+        assert!(!heap_vars.iter().any(|v| v == "a"), "zmalloc must not produce nullable heap@ constraint");
+        assert!(heap_vars.iter().any(|v| v == "b"), "malloc must produce heap@ constraint");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn early_return_if_emits_negated_path_cond_for_fallthrough() {
+        let dir = std::env::temp_dir().join("cpg_fuzzy_early_ret_pathcond_test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let src = r#"
+#include <string.h>
+int copy_bounded(const char *src, unsigned long explen) {
+    char dbuf[18];
+    if (explen > 17)
+        return -1;
+    memcpy(dbuf, src, explen);
+    return 0;
+}
+"#;
+        let fpath = dir.join("hsts_like.c");
+        fs::write(&fpath, src).unwrap();
+        let cmd = CompileCommand {
+            directory: dir.clone(),
+            file: fpath.clone(),
+            arguments: vec!["clang".into()],
+        };
+        let ext = FuzzyExtractor::new(&dir, &[cmd.clone()]);
+        let shard = ext.extract(&cmd, 0).unwrap();
+
+        // op: 0=LT, 1=LE, 2=GT, 3=GE; fallthrough must have LE (op=1) const_val=17, NOT GT/GE
+        let has_le_17 = shard.path_conds.iter().any(|pc| {
+            shard.symbol_str(pc.lhs_sym) == "explen" && pc.op == 1 && pc.const_val == 17 && pc.is_true_branch == 0
+        });
+        let has_gt_17 = shard.path_conds.iter().any(|pc| {
+            shard.symbol_str(pc.lhs_sym) == "explen" && pc.op == 2 && pc.const_val == 17
+        });
+        assert!(has_le_17, "early-return `if (explen > 17) return;` must emit `explen <= 17` for fallthrough");
+        assert!(!has_gt_17, "early-return `if (explen > 17) return;` must not leak `explen > 17` onto fallthrough");
         let _ = fs::remove_dir_all(&dir);
     }
 }

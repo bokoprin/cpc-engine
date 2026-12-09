@@ -1058,11 +1058,31 @@ pub fn preprocess_source_for_tu_with_includes(
     let mut pruned_lines = 0usize;
     let mut macros_expanded = 0usize;
     let mut in_block_comment = false;
+    let mut in_directive_block_comment = false;
 
     let mut i = 0usize;
     while i < raw_lines.len() {
         let cur_active = cond_stack.last().map_or(true, |f| f.branch_active);
         let line = raw_lines[i];
+        if in_directive_block_comment {
+            if let Some(end_pos) = line.find("*/") {
+                in_directive_block_comment = false;
+                let rest = &line[end_pos + 2..];
+                if rest.trim().is_empty() || !cur_active {
+                    out_lines.push(String::new());
+                } else {
+                    let (expanded, n_exp, next_comment) = expand_code_line(rest, in_block_comment, &env);
+                    in_block_comment = next_comment;
+                    macros_expanded += n_exp;
+                    out_lines.push(expanded);
+                }
+            } else {
+                out_lines.push(String::new());
+            }
+            pruned_lines += 1;
+            i += 1;
+            continue;
+        }
         let trimmed = line.trim_start();
 
         if !in_block_comment && trimmed.starts_with('#') {
@@ -1084,17 +1104,26 @@ pub fn preprocess_source_for_tu_with_includes(
                     let sym = rest.split_whitespace().next().unwrap_or("");
                     let take = cur_active && env.is_defined(sym);
                     cond_stack.push(CondFrame { parent_active: cur_active, branch_active: take, any_taken: take });
+                    if has_unclosed_block_comment(&joined) {
+                        in_directive_block_comment = true;
+                    }
                     emit_blank_lines(&mut out_lines, 1 + extra_lines);
                 }
                 "ifndef" => {
                     let sym = rest.split_whitespace().next().unwrap_or("");
                     let take = cur_active && !env.is_defined(sym);
                     cond_stack.push(CondFrame { parent_active: cur_active, branch_active: take, any_taken: take });
+                    if has_unclosed_block_comment(&joined) {
+                        in_directive_block_comment = true;
+                    }
                     emit_blank_lines(&mut out_lines, 1 + extra_lines);
                 }
                 "if" => {
                     let take = cur_active && eval_pp_if_expr(rest, &env);
                     cond_stack.push(CondFrame { parent_active: cur_active, branch_active: take, any_taken: take });
+                    if has_unclosed_block_comment(&joined) {
+                        in_directive_block_comment = true;
+                    }
                     emit_blank_lines(&mut out_lines, 1 + extra_lines);
                 }
                 "elif" => {
@@ -1107,6 +1136,9 @@ pub fn preprocess_source_for_tu_with_includes(
                             top.branch_active = false;
                         }
                     }
+                    if has_unclosed_block_comment(&joined) {
+                        in_directive_block_comment = true;
+                    }
                     emit_blank_lines(&mut out_lines, 1 + extra_lines);
                 }
                 "else" => {
@@ -1114,10 +1146,16 @@ pub fn preprocess_source_for_tu_with_includes(
                         top.branch_active = top.parent_active && !top.any_taken;
                         if top.branch_active { top.any_taken = true; }
                     }
+                    if has_unclosed_block_comment(&joined) {
+                        in_directive_block_comment = true;
+                    }
                     emit_blank_lines(&mut out_lines, 1 + extra_lines);
                 }
                 "endif" => {
                     cond_stack.pop();
+                    if has_unclosed_block_comment(&joined) {
+                        in_directive_block_comment = true;
+                    }
                     emit_blank_lines(&mut out_lines, 1 + extra_lines);
                 }
                 "define" if cur_active => {
@@ -2102,6 +2140,51 @@ fn has_unclosed_func_macro_call(line: &str, env: &MacroEnv<'_>) -> bool {
     false
 }
 
+/// Returns true if `s` opens a `/*` block comment (outside string literals) without closing it.
+fn has_unclosed_block_comment(s: &str) -> bool {
+    let b = s.as_bytes();
+    let mut i = 0usize;
+    let mut in_block = false;
+    let mut in_str = false;
+    while i < b.len() {
+        if in_block {
+            if i + 1 < b.len() && b[i] == b'*' && b[i + 1] == b'/' {
+                in_block = false;
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if in_str {
+            if b[i] == b'\\' && i + 1 < b.len() {
+                i += 2;
+                continue;
+            }
+            if b[i] == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b[i] == b'"' {
+            in_str = true;
+            i += 1;
+            continue;
+        }
+        if i + 1 < b.len() && b[i] == b'/' && b[i + 1] == b'/' {
+            break;
+        }
+        if i + 1 < b.len() && b[i] == b'/' && b[i + 1] == b'*' {
+            in_block = true;
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    in_block
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2193,5 +2276,32 @@ MAKE_FN(
         assert!(pp.source.contains("int multi_line_fn(void)"));
         assert!(pp.source.contains("class  Widget") || pp.source.contains("class Widget"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn strips_multiline_block_comment_trailing_on_endif_directive() {
+        let src = "\
+#ifdef FOO
+int a = 1;
+#endif /* (HAVE_GETADDRINFO && HAVE_GETADDRINFO_THREADSAFE) ||
+          HAVE_GETHOSTBYNAME_R */
+#if 1
+if (h) { x = 1; }
+#endif
+";
+        let pk = scan_text(src);
+        let pp = preprocess_source_for_tu(
+            src,
+            &pk,
+            &[],
+            false,
+            crate::type_resolver::TargetAbi::Lp64,
+        );
+        assert!(
+            !pp.source.contains("*/") && !pp.source.contains("HAVE_GETHOSTBYNAME_R"),
+            "trailing multiline block comment after #endif must be stripped, got:\n{}",
+            pp.source
+        );
+        assert!(pp.source.contains("if (h) { x = 1; }"));
     }
 }

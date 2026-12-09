@@ -1515,7 +1515,10 @@ class CpgExtractorVisitor {
             S.edges_ast.emplace_back(parent_ast, nid);
             decl_nodes[rd] = nid;
 
-            if (rd->isCompleteDefinition()) {
+            if (rd->isCompleteDefinition() &&
+                !rd->isInvalidDecl() &&
+                !rd->isDependentType() &&
+                !Ctx.getDiagnostics().hasUncompilableErrorOccurred()) {
                 const ASTRecordLayout& layout = Ctx.getASTRecordLayout(rd);
                 TypeLayoutMeta tlm{};
                 tlm.size_bytes = static_cast<uint64_t>(layout.getSize().getQuantity());
@@ -1541,7 +1544,12 @@ class CpgExtractorVisitor {
                 for (const FieldDecl* fd : rd->fields()) {
                     FieldLayoutMeta flm{};
                     flm.offset_bytes = layout.getFieldOffset(fd->getFieldIndex()) / 8;
-                    flm.size_bytes = static_cast<uint32_t>(Ctx.getTypeSizeInChars(fd->getType()).getQuantity());
+                    uint32_t fsz = 0;
+                    if (!fd->isInvalidDecl() && !fd->getType().isNull() &&
+                        !fd->getType()->isIncompleteType() && !fd->getType()->isDependentType()) {
+                        fsz = static_cast<uint32_t>(Ctx.getTypeSizeInChars(fd->getType()).getQuantity());
+                    }
+                    flm.size_bytes = fsz;
                     flm.owner_type_sym = rsym;
                     flm.field_sym = S.intern(fd->getNameAsString());
                     flm.field_type_sym = S.intern(fd->getType().getAsString());
@@ -1676,10 +1684,14 @@ class CpgExtractorVisitor {
             }
 
             if (const auto* cat = Ctx.getAsConstantArrayType(vd->getType())) {
-                uint64_t elem_bytes = Ctx.getTypeSizeInChars(cat->getElementType()).getQuantity();
-                int64_t total_bytes = static_cast<int64_t>(cat->getSize().getZExtValue() * elem_bytes);
-                GuardMeta gm{total_bytes, nid, current_fn, sym, SYM_NONE, 5, 0, {}};
-                S.guard_metas.push_back(gm);
+                QualType ety = cat->getElementType();
+                if (!ety.isNull() && !ety->isIncompleteType() && !ety->isDependentType() &&
+                    !Ctx.getDiagnostics().hasUncompilableErrorOccurred()) {
+                    uint64_t elem_bytes = Ctx.getTypeSizeInChars(ety).getQuantity();
+                    int64_t total_bytes = static_cast<int64_t>(cat->getSize().getZExtValue() * elem_bytes);
+                    GuardMeta gm{total_bytes, nid, current_fn, sym, SYM_NONE, 5, 0, {}};
+                    S.guard_metas.push_back(gm);
+                }
             }
 
             if (const Expr* init = vd->getInit()) {

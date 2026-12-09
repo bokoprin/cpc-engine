@@ -48,11 +48,21 @@ pub fn compute_function_summaries_with_db(
         }
     }
 
+    fn is_free_like_fn_name(name: &str) -> bool {
+        let low = name.to_ascii_lowercase();
+        [
+            "free", "destroy", "delete", "release", "dealloc", "cleanup", "close", "dispose",
+            "unref", "drop",
+        ]
+        .iter()
+        .any(|kw| low.contains(kw))
+    }
+
     // Collect per-function param names, calls, frees, locks, and return expressions
     struct FnInfo {
         name: String,
         params: Vec<String>,
-        calls: Vec<(String, Vec<String>)>,
+        calls: Vec<(String, Vec<String>, bool)>,
         freed_vars: FxHashSet<String>,
         returned_vars: FxHashSet<String>,
         heap_vars: FxHashSet<String>,
@@ -67,12 +77,45 @@ pub fn compute_function_summaries_with_db(
         let n = s.num_nodes();
         let mut fn_idx_map: FxHashMap<u32, usize> = FxHashMap::default();
         let mut fn_ast_children: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
+        let mut ast_parent = vec![u32::MAX; n];
+        let mut cdg_targets: FxHashSet<u32> = FxHashSet::default();
 
         if let Ok(pos) = s.edges.binary_search_by_key(&EdgeLayer::Ast.as_u32(), |(l, _)| *l) {
             for &(src, dst) in &s.edges[pos].1 {
                 fn_ast_children.entry(src).or_default().push(dst);
+                if (dst as usize) < n {
+                    ast_parent[dst as usize] = src;
+                }
             }
         }
+        if let Ok(pos) = s.edges.binary_search_by_key(&EdgeLayer::Cdg.as_u32(), |(l, _)| *l) {
+            for &(_, dst) in &s.edges[pos].1 {
+                cdg_targets.insert(dst);
+            }
+        }
+
+        let is_conditionally_executed = |start_nid: u32| -> bool {
+            let mut cur = start_nid;
+            for _ in 0..32 {
+                if cur == u32::MAX || (cur as usize) >= n {
+                    break;
+                }
+                let k = s.node_kind[cur as usize];
+                if k == NodeKind::FunctionDecl.as_u8() || k == NodeKind::MethodDecl.as_u8() {
+                    break;
+                }
+                if cdg_targets.contains(&cur)
+                    || k == NodeKind::IfStmt.as_u8()
+                    || k == NodeKind::SwitchStmt.as_u8()
+                    || k == NodeKind::CaseStmt.as_u8()
+                    || k == NodeKind::LoopStmt.as_u8()
+                {
+                    return true;
+                }
+                cur = ast_parent[cur as usize];
+            }
+            false
+        };
 
         for nid in 0..n {
             let k = s.node_kind[nid];
@@ -130,7 +173,8 @@ pub fn compute_function_summaries_with_db(
                         s.symbol_str(cs.arg2_sym).to_string(),
                     ]
                 };
-                all_fns[fidx].calls.push((callee, args));
+                let is_uncond = !is_conditionally_executed(cs.call_node);
+                all_fns[fidx].calls.push((callee, args, is_uncond));
             }
         }
 
@@ -142,7 +186,11 @@ pub fn compute_function_summaries_with_db(
                 }
                 match gm.kind {
                     4 => {
-                        all_fns[fidx].freed_vars.insert(v);
+                        if !is_conditionally_executed(gm.node_id)
+                            || is_free_like_fn_name(&all_fns[fidx].name)
+                        {
+                            all_fns[fidx].freed_vars.insert(v);
+                        }
                     }
                     2 => {
                         if gm.is_guarded == 0 {
@@ -225,11 +273,14 @@ pub fn compute_function_summaries_with_db(
                     .insert(p_idx);
             }
         }
-        // Check-or-abort allocator wrappers (e.g. xmalloc): allocates heap, guards it, and calls abort/exit
-        let calls_abort = f
-            .calls
-            .iter()
-            .any(|(c, _)| matches!(c.as_str(), "abort" | "exit" | "_exit" | "uv_fatal_error"));
+        // Check-or-abort allocator wrappers (e.g. xmalloc, zmalloc): allocates heap, guards it, and calls abort/exit/oom
+        let calls_abort = f.calls.iter().any(|(c, _, _)| {
+            let low = c.to_ascii_lowercase();
+            matches!(c.as_str(), "abort" | "exit" | "_exit" | "uv_fatal_error")
+                || low.contains("oom")
+                || low.contains("fatal")
+                || low.contains("panic")
+        });
         if calls_abort
             && !f.returned_vars.is_empty()
             && f.returned_vars.iter().all(|rv| f.guarded_vars.contains(rv))
@@ -251,21 +302,24 @@ pub fn compute_function_summaries_with_db(
     for _ in 0..8 {
         let mut changed = false;
         for f in &all_fns {
-            for (callee, args) in &f.calls {
-                // Propagate `frees_param`
-                if let Some(callee_freed) = sum.frees_param.get(callee).cloned() {
-                    for p_idx in callee_freed {
-                        if let Some(arg_name) = args.get(p_idx) {
-                            if let Some(caller_pidx) =
-                                f.params.iter().position(|p| p == arg_name)
-                            {
-                                if sum
-                                    .frees_param
-                                    .entry(f.name.clone())
-                                    .or_default()
-                                    .insert(caller_pidx)
+            let allow_free_prop = f.calls.len() <= 20 || is_free_like_fn_name(&f.name);
+            for (callee, args, is_uncond) in &f.calls {
+                // Propagate `frees_param` only on unconditional call sites in wrapper/free-like functions
+                if *is_uncond && allow_free_prop {
+                    if let Some(callee_freed) = sum.frees_param.get(callee).cloned() {
+                        for p_idx in callee_freed {
+                            if let Some(arg_name) = args.get(p_idx) {
+                                if let Some(caller_pidx) =
+                                    f.params.iter().position(|p| p == arg_name)
                                 {
-                                    changed = true;
+                                    if sum
+                                        .frees_param
+                                        .entry(f.name.clone())
+                                        .or_default()
+                                        .insert(caller_pidx)
+                                    {
+                                        changed = true;
+                                    }
                                 }
                             }
                         }
@@ -295,4 +349,74 @@ pub fn compute_function_summaries_with_db(
     }
 
     sum
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cpg_builder::{GuardMeta, TuShardBuilder};
+    use cpg_core::{EdgeLayer, NodeFlags, NodeKind, Span, SymbolId};
+
+    #[test]
+    fn conditional_free_is_not_promoted_to_frees_param_but_unconditional_wrapper_is() {
+        let mut b = TuShardBuilder::with_capacity("summary_test.c", 16, 16);
+        let sp = Span { file_id: 0, start_byte: 0, len: 10 };
+        let tu = b.add_node(NodeKind::TranslationUnit, NodeFlags::IS_DEFINITION, SymbolId::NONE, SymbolId::NONE, sp);
+
+        // 1. `process_client(client *c)` with `if (err) free(c);` -> must NOT be in frees_param
+        let fn1_sym = b.intern("process_client");
+        let p1_sym = b.intern("c");
+        let free_sym = b.intern("free");
+        let fn1 = b.add_node(NodeKind::FunctionDecl, NodeFlags::IS_DEFINITION, fn1_sym, SymbolId::NONE, sp);
+        let p1 = b.add_node(NodeKind::ParamDecl, NodeFlags::NONE, p1_sym, SymbolId::NONE, sp);
+        let if_n = b.add_node(NodeKind::IfStmt, NodeFlags::NONE, SymbolId::NONE, SymbolId::NONE, sp);
+        let free1 = b.add_node(NodeKind::CallExpr, NodeFlags::NONE, free_sym, SymbolId::NONE, sp);
+        b.add_edge(EdgeLayer::Ast, tu, fn1);
+        b.add_edge(EdgeLayer::Ast, fn1, p1);
+        b.add_edge(EdgeLayer::Ast, fn1, if_n);
+        b.add_edge(EdgeLayer::Ast, if_n, free1);
+        b.add_edge(EdgeLayer::Cdg, if_n, free1);
+        b.add_guard_meta(GuardMeta {
+            const_val: 0,
+            node_id: free1.0,
+            enclosing_fn: fn1.0,
+            var_sym: p1_sym.0,
+            aux_sym: u32::MAX,
+            kind: 4,
+            is_guarded: 0,
+            _pad: [0; 6],
+        });
+
+        // 2. `my_free_wrapper(void *p)` with unconditional `free(p);` -> MUST be in frees_param
+        let fn2_sym = b.intern("my_free_wrapper");
+        let p2_sym = b.intern("p");
+        let fn2 = b.add_node(NodeKind::FunctionDecl, NodeFlags::IS_DEFINITION, fn2_sym, SymbolId::NONE, sp);
+        let p2 = b.add_node(NodeKind::ParamDecl, NodeFlags::NONE, p2_sym, SymbolId::NONE, sp);
+        let free2 = b.add_node(NodeKind::CallExpr, NodeFlags::NONE, free_sym, SymbolId::NONE, sp);
+        b.add_edge(EdgeLayer::Ast, tu, fn2);
+        b.add_edge(EdgeLayer::Ast, fn2, p2);
+        b.add_edge(EdgeLayer::Ast, fn2, free2);
+        b.add_guard_meta(GuardMeta {
+            const_val: 0,
+            node_id: free2.0,
+            enclosing_fn: fn2.0,
+            var_sym: p2_sym.0,
+            aux_sym: u32::MAX,
+            kind: 4,
+            is_guarded: 0,
+            _pad: [0; 6],
+        });
+
+        let shards = vec![b.finish()];
+        let db = LibraryModelDb::builtin();
+        let sum = compute_function_summaries_with_db(&shards, &db);
+        assert!(
+            !sum.frees_param.contains_key("process_client"),
+            "conditional free inside process_client must not seed frees_param"
+        );
+        assert!(
+            sum.frees_param.get("my_free_wrapper").is_some_and(|s| s.contains(&0)),
+            "unconditional wrapper must seed frees_param[0]"
+        );
+    }
 }
