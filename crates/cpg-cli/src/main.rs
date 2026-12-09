@@ -73,7 +73,10 @@ fn is_test_like_path(path: &str) -> bool {
             if matches!(
                 part,
                 "test" | "tests" | "fuzz" | "fuzzing" | "example" | "examples" | "bench" | "benchmark"
-            ) {
+            ) || (part.starts_with("test") && !part.starts_with("testing"))
+                || part.ends_with("test")
+                || part.ends_with("tests")
+            {
                 return true;
             }
         } else {
@@ -81,10 +84,11 @@ fn is_test_like_path(path: &str) -> bool {
             if part == "test.c"
                 || part == "test.cpp"
                 || stem == "test"
-                || stem.starts_with("test_")
-                || stem.ends_with("_test")
-                || stem.starts_with("fuzz_")
-                || stem.ends_with("_fuzz")
+                || (stem.starts_with("test") && !stem.starts_with("testing"))
+                || stem.ends_with("test")
+                || stem.ends_with("tests")
+                || stem.starts_with("fuzz")
+                || stem.ends_with("fuzz")
             {
                 return true;
             }
@@ -810,6 +814,9 @@ mod tests {
         assert!(is_test_like_path("src\\examples\\demo.cpp"));
         assert!(is_test_like_path("parser_test.cc"));
         assert!(is_test_like_path("bench/run.c"));
+        assert!(is_test_like_path("xmltest.cpp"));
+        assert!(is_test_like_path("contrib/puff/pufftest.c"));
+        assert!(is_test_like_path("contrib/testzlib/testzlib.c"));
 
         assert!(!is_test_like_path("cJSON.c"));
         assert!(!is_test_like_path("src/inflate.c"));

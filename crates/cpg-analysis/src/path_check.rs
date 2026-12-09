@@ -15,7 +15,7 @@ use crate::smt_z3::{
 };
 use crate::summary::FunctionSummaries;
 use cpg_builder::{PathCondMeta, TuShard, NO_INT_VAL};
-use cpg_core::{EdgeLayer, NodeId, NodeKind};
+use cpg_core::{EdgeLayer, NodeFlags, NodeId, NodeKind};
 use cpg_io::{Confidence, Finding, TraceStep};
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -217,12 +217,41 @@ fn analyze_tu_path_sensitive(
     }
 
     let mut heap_alloc_vars_by_fn: FxHashMap<u32, FxHashSet<&str>> = FxHashMap::default();
+    let mut alloc_reassigns_by_fn: FxHashMap<u32, Vec<(u32, &str)>> = FxHashMap::default();
     for &pc in &s.ptr_constraints {
         if pc.kind == 4 && pc.enclosing_fn != u32::MAX {
             let v = s.symbol_str(pc.lhs_sym);
             if !v.is_empty() {
-                heap_alloc_vars_by_fn.entry(pc.enclosing_fn).or_default().insert(v);
+                alloc_reassigns_by_fn
+                    .entry(pc.enclosing_fn)
+                    .or_default()
+                    .push((pc.node_id, v));
+                if s.symbol_str(pc.rhs_sym).starts_with("heap@") {
+                    heap_alloc_vars_by_fn.entry(pc.enclosing_fn).or_default().insert(v);
+                }
             }
+        }
+    }
+
+    let mut fn_params_by_fn: FxHashMap<u32, Vec<&str>> = FxHashMap::default();
+    for nid in 0..n {
+        if s.node_kind[nid] == NodeKind::ParamDecl.as_u8() {
+            let p = ast_parent[nid];
+            if p != u32::MAX {
+                let pk = s.node_kind[p as usize];
+                if pk == NodeKind::FunctionDecl.as_u8() || pk == NodeKind::MethodDecl.as_u8() {
+                    let pname = s.symbol_str(s.node_sym[nid].0);
+                    fn_params_by_fn.entry(p).or_default().push(pname);
+                }
+            }
+        }
+    }
+
+    let mut calls_by_callee: FxHashMap<&str, Vec<usize>> = FxHashMap::default();
+    for (ci, cs) in s.call_sites.iter().enumerate() {
+        let cname = s.symbol_str(cs.callee_sym);
+        if !cname.is_empty() {
+            calls_by_callee.entry(cname).or_default().push(ci);
         }
     }
 
@@ -237,6 +266,11 @@ fn analyze_tu_path_sensitive(
         let mut array_sizes: FxHashMap<&str, i64> = FxHashMap::default();
         let mut cfg_frees: FxHashMap<u32, Vec<(&str, u32)>> = FxHashMap::default();
         let mut cfg_reassigns: FxHashMap<u32, Vec<&str>> = FxHashMap::default();
+        if let Some(allocs) = alloc_reassigns_by_fn.get(&fn_id) {
+            for &(nid, v) in allocs {
+                cfg_reassigns.entry(lift_to_cfg(nid)).or_default().push(v);
+            }
+        }
         let mut cfg_derefs: FxHashMap<u32, Vec<(&str, u32, u8)>> = FxHashMap::default();
         let mut local_heap_vars: FxHashSet<&str> = heap_alloc_vars_by_fn
             .get(&fn_id)
@@ -570,8 +604,40 @@ fn analyze_tu_path_sensitive(
                                 false
                             }
                         });
+                        let static_param_nonzero = (s.node_flags[fn_id as usize] & NodeFlags::IS_STATIC) != 0
+                            && fn_params_by_fn.get(&fn_id).and_then(|ps| {
+                                ps.iter().position(|&p| p == v)
+                            }).is_some_and(|pidx| {
+                                let fn_name = s.symbol_str(s.node_sym[fn_id as usize].0);
+                                let short_fn = fn_name.rsplit("::").next().unwrap_or(fn_name);
+                                let callers = calls_by_callee.get(fn_name).or_else(|| calls_by_callee.get(short_fn));
+                                callers.is_some_and(|cidxs| {
+                                    !cidxs.is_empty() && cidxs.iter().all(|&ci| {
+                                        let cs = &s.call_sites[ci];
+                                        let (asym, aint) = if let Some(list) = call_args_by_call.get(&cs.call_node) {
+                                            list.iter()
+                                                .find(|a| a.0 as usize == pidx)
+                                                .map(|a| (a.1, a.2))
+                                                .unwrap_or_else(|| match pidx {
+                                                    0 => (s.symbol_str(cs.arg0_sym), cs.arg0_int),
+                                                    1 => (s.symbol_str(cs.arg1_sym), cs.arg1_int),
+                                                    2 => (s.symbol_str(cs.arg2_sym), cs.arg2_int),
+                                                    _ => ("", NO_INT_VAL),
+                                                })
+                                        } else {
+                                            match pidx {
+                                                0 => (s.symbol_str(cs.arg0_sym), cs.arg0_int),
+                                                1 => (s.symbol_str(cs.arg1_sym), cs.arg1_int),
+                                                2 => (s.symbol_str(cs.arg2_sym), cs.arg2_int),
+                                                _ => ("", NO_INT_VAL),
+                                            }
+                                        };
+                                        (aint != NO_INT_VAL && aint != 0) || asym.contains("sizeof")
+                                    })
+                                })
+                            });
                         let zone_safe = zone_smt_safe || bitmask_safe || is_sum_positive_in_zone(v, zone_ref);
-                        if gm.is_guarded == 1 || zone_safe {
+                        if gm.is_guarded == 1 || zone_safe || static_param_nonzero {
                             report.guarded_false_positives_suppressed += 1;
                             if zone_safe {
                                 report.abstract_interp_suppressed += 1;
@@ -861,4 +927,81 @@ fn is_sum_positive_in_zone(expr: &str, zone: Option<&crate::abstract_interp::Zon
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::points_to::solve_andersen_points_to;
+    use cpg_builder::{CallSiteMeta, GuardMeta, PtrConstraint, TuShardBuilder};
+    use cpg_core::{EdgeLayer, NodeFlags, NodeKind, Span, SymbolId};
+
+    #[test]
+    fn loop_realloc_and_static_nonzero_param_suppress_false_positives() {
+        let mut b = TuShardBuilder::with_capacity("loop_static.c", 16, 16);
+        let tu = b.add_node(NodeKind::TranslationUnit, NodeFlags::IS_DEFINITION, SymbolId::NONE, SymbolId::NONE, Span { file_id: 0, start_byte: 0, len: 100 });
+
+        // 1. Function with loop-local malloc + free (no Double-Free)
+        let f1_sym = b.intern("loop_alloc_free");
+        let f1 = b.add_node(NodeKind::FunctionDecl, NodeFlags::IS_DEFINITION, f1_sym, SymbolId::NONE, Span { file_id: 0, start_byte: 0, len: 50 });
+        b.add_edge(EdgeLayer::Ast, tu, f1);
+        let loop_n = b.add_node(NodeKind::LoopStmt, NodeFlags::NONE, SymbolId::NONE, SymbolId::NONE, Span { file_id: 0, start_byte: 10, len: 30 });
+        let p_sym_id = b.intern("p");
+        let free_sym_id = b.intern("free");
+        let alloc_n = b.add_node(NodeKind::VarDecl, NodeFlags::NONE, p_sym_id, SymbolId::NONE, Span { file_id: 0, start_byte: 15, len: 10 });
+        let free_n = b.add_node(NodeKind::CallExpr, NodeFlags::NONE, free_sym_id, SymbolId::NONE, Span { file_id: 0, start_byte: 28, len: 7 });
+        b.add_edge(EdgeLayer::Ast, f1, loop_n);
+        b.add_edge(EdgeLayer::Ast, loop_n, alloc_n);
+        b.add_edge(EdgeLayer::Ast, loop_n, free_n);
+        b.add_edge(EdgeLayer::Cfg, f1, loop_n);
+        b.add_edge(EdgeLayer::Cfg, loop_n, alloc_n);
+        b.add_edge(EdgeLayer::Cfg, alloc_n, free_n);
+        b.add_edge(EdgeLayer::Cfg, free_n, loop_n);
+
+        let p_sym = b.intern("p").0;
+        let h_sym = b.intern("heap@0:15").0;
+        b.add_ptr_constraint(PtrConstraint { node_id: alloc_n.0, enclosing_fn: f1.0, lhs_sym: p_sym, rhs_sym: h_sym, field_sym: u32::MAX, kind: 4, _pad: [0; 3] });
+        b.add_guard_meta(GuardMeta { const_val: 0, node_id: free_n.0, enclosing_fn: f1.0, var_sym: p_sym, aux_sym: u32::MAX, kind: 4, is_guarded: 0, _pad: [0; 6] });
+
+        // 2. static helper called only with sizeof(...) -> no DivZero
+        let f2_sym = b.intern("dump_align");
+        let f2 = b.add_node(NodeKind::FunctionDecl, NodeFlags::IS_DEFINITION | NodeFlags::IS_STATIC, f2_sym, SymbolId::NONE, Span { file_id: 0, start_byte: 51, len: 30 });
+        b.add_edge(EdgeLayer::Ast, tu, f2);
+        let align_sym = b.intern("align");
+        let p_align = b.add_node(NodeKind::ParamDecl, NodeFlags::NONE, align_sym, SymbolId::NONE, Span { file_id: 0, start_byte: 55, len: 5 });
+        b.add_edge(EdgeLayer::Ast, f2, p_align);
+        let rem_sym = b.intern("%");
+        let div_n = b.add_node(NodeKind::BinaryOp, NodeFlags::NONE, rem_sym, SymbolId::NONE, Span { file_id: 0, start_byte: 65, len: 5 });
+        b.add_edge(EdgeLayer::Ast, f2, div_n);
+        b.add_edge(EdgeLayer::Cfg, f2, div_n);
+        b.add_guard_meta(GuardMeta { const_val: NO_INT_VAL, node_id: div_n.0, enclosing_fn: f2.0, var_sym: align_sym.0, aux_sym: u32::MAX, kind: 3, is_guarded: 0, _pad: [0; 6] });
+
+        let caller_sym = b.intern("caller");
+        let caller = b.add_node(NodeKind::FunctionDecl, NodeFlags::IS_DEFINITION, caller_sym, SymbolId::NONE, Span { file_id: 0, start_byte: 82, len: 18 });
+        let call_n = b.add_node(NodeKind::CallExpr, NodeFlags::NONE, f2_sym, SymbolId::NONE, Span { file_id: 0, start_byte: 88, len: 10 });
+        b.add_edge(EdgeLayer::Ast, tu, caller);
+        b.add_edge(EdgeLayer::Ast, caller, call_n);
+        let sizeof_sym = b.intern("sizeof(int)").0;
+        b.add_call_site(CallSiteMeta {
+            arg0_int: NO_INT_VAL,
+            arg1_int: NO_INT_VAL,
+            arg2_int: NO_INT_VAL,
+            call_node: call_n.0,
+            enclosing_fn: caller.0,
+            callee_sym: f2_sym.0,
+            arg0_sym: sizeof_sym,
+            arg1_sym: u32::MAX,
+            arg2_sym: u32::MAX,
+            is_indirect: 0,
+            _pad: [0; 7],
+        });
+
+        let shards = vec![b.finish()];
+        let andersen = solve_andersen_points_to(&shards);
+        let lib_db = LibraryModelDb::builtin();
+        let summaries = FunctionSummaries::default();
+        let rep = run_path_sensitive_checks_with_db(&shards, &andersen, &summaries, &lib_db, &["loop_static.c".to_string()]);
+        assert_eq!(rep.uaf_double_free_findings, 0, "loop-local alloc+free must not trigger Double-Free");
+        assert_eq!(rep.div_zero_findings, 0, "static fn always called with sizeof(...) must not trigger DivZero");
+    }
 }

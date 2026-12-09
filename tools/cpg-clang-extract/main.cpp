@@ -415,28 +415,34 @@ static int64_t eval_const_int(const Expr* E, const ASTContext& Ctx) {
     return NO_INT_VAL;
 }
 
-static bool is_alloc_expr(const Expr* E) {
+enum AllocKind { AK_None = 0, AK_NullableHeap = 1, AK_CppNew = 2 };
+
+static AllocKind classify_alloc_expr(const Expr* E) {
     E = strip_expr(E);
-    if (!E) return false;
-    if (isa<CXXNewExpr>(E)) return true;
+    if (!E) return AK_None;
+    if (isa<CXXNewExpr>(E)) return AK_CppNew;
     if (const auto* ce = dyn_cast<CallExpr>(E)) {
         if (const auto* dc = ce->getDirectCallee()) {
             std::string cn = dc->getNameAsString();
-            return cn == "malloc" || cn == "calloc" || cn == "realloc" ||
-                   cn == "strdup" || cn == "strndup" || cn == "aligned_alloc" ||
-                   cn == "valloc" || cn == "pvalloc" || cn == "memalign" ||
-                   cn == "xmalloc" || cn == "xcalloc" || cn == "xrealloc" ||
-                   cn == "cJSON_malloc";
+            if (cn == "malloc" || cn == "calloc" || cn == "realloc" ||
+                cn == "strdup" || cn == "strndup" || cn == "aligned_alloc" ||
+                cn == "valloc" || cn == "pvalloc" || cn == "memalign" ||
+                cn == "xmalloc" || cn == "xcalloc" || cn == "xrealloc" ||
+                cn == "cJSON_malloc") {
+                return AK_NullableHeap;
+            }
         }
         if (const auto* me = dyn_cast_or_null<MemberExpr>(strip_expr(ce->getCallee()))) {
             if (me->getMemberDecl()) {
                 std::string mn = me->getMemberDecl()->getNameAsString();
-                return mn == "allocate" || mn == "reallocate" || mn == "alloc" ||
-                       mn == "malloc_fn" || mn == "realloc_fn";
+                if (mn == "allocate" || mn == "reallocate" || mn == "alloc" ||
+                    mn == "malloc_fn" || mn == "realloc_fn") {
+                    return AK_NullableHeap;
+                }
             }
         }
     }
-    return false;
+    return AK_None;
 }
 
 static bool is_func_ref(const Expr* E, std::string& out_name) {
@@ -509,6 +515,18 @@ class CpgExtractorVisitor {
     // Active CFG-dominating guarded variable sets (Null-guarded and Bounds-guarded)
     std::unordered_set<std::string> active_null_guards;
     std::unordered_set<std::string> active_bounds_guards;
+    std::unordered_map<std::string, std::vector<std::string>> active_mul_factors;
+
+    void push_nonnull_guard_with_factors(const std::string& v, std::vector<std::string>& out) {
+        if (v.empty()) return;
+        out.push_back(v);
+        auto it = active_mul_factors.find(v);
+        if (it != active_mul_factors.end()) {
+            for (const auto& f : it->second) {
+                if (!f.empty()) out.push_back(f);
+            }
+        }
+    }
 
     Span get_span(SourceRange R) {
         if (R.isInvalid()) return Span{S.tu_file_id, 0, 0};
@@ -642,7 +660,19 @@ class CpgExtractorVisitor {
         std::vector<std::string>& else_bounds
     ) {
         if (!cond) return;
-        cond = cond->IgnoreParenImpCasts();
+        while (cond) {
+            cond = cond->IgnoreParenImpCasts();
+            if (const auto* ce = dyn_cast<CallExpr>(cond)) {
+                if (const auto* dc = ce->getDirectCallee()) {
+                    if (dc->getNameAsString() == "__builtin_expect" && ce->getNumArgs() >= 1) {
+                        cond = ce->getArg(0);
+                        continue;
+                    }
+                }
+            }
+            break;
+        }
+        if (!cond) return;
         if (const auto* bo = dyn_cast<BinaryOperator>(cond)) {
             auto op = bo->getOpcode();
             if (op == BO_LAnd) {
@@ -666,10 +696,18 @@ class CpgExtractorVisitor {
                 int64_t rv = eval_const_int(bo->getRHS(), Ctx);
                 bool r_zero = (rv == 0 || bo->getRHS()->isNullPointerConstant(Ctx, Expr::NPC_ValueDependentIsNull));
                 bool l_zero = (lv == 0 || bo->getLHS()->isNullPointerConstant(Ctx, Expr::NPC_ValueDependentIsNull));
+                if (op == BO_NE && r_zero && isa<BinaryOperator>(bo->getLHS()->IgnoreParenImpCasts())) {
+                    collect_cond_guards(bo->getLHS(), if_nid, then_null, else_null, then_bounds, else_bounds);
+                    return;
+                }
+                if (op == BO_NE && l_zero && isa<BinaryOperator>(bo->getRHS()->IgnoreParenImpCasts())) {
+                    collect_cond_guards(bo->getRHS(), if_nid, then_null, else_null, then_bounds, else_bounds);
+                    return;
+                }
                 std::string var = (!l.empty() && r_zero) ? l : ((!r.empty() && l_zero) ? r : "");
                 if (!var.empty()) {
-                    if (op == BO_NE) then_null.push_back(var);
-                    else else_null.push_back(var);
+                    if (op == BO_NE) push_nonnull_guard_with_factors(var, then_null);
+                    else push_nonnull_guard_with_factors(var, else_null);
                     GuardMeta gm{0, if_nid, current_fn, S.intern(var), SYM_NONE, 0, 1, {}};
                     S.guard_metas.push_back(gm);
                 }
@@ -683,12 +721,30 @@ class CpgExtractorVisitor {
                     GuardMeta gm{rv, if_nid, current_fn, S.intern(l), SYM_NONE, 1, 1, {}};
                     S.guard_metas.push_back(gm);
                 }
+                // Detect unsigned wraparound zero/minus-one guard: `(unsigned)x + 1u <= 1u` or `< 2u`
+                if (rv != NO_INT_VAL && ((op == BO_LE && rv == 1) || (op == BO_LT && rv == 2))) {
+                    if (const auto* add_bo = dyn_cast<BinaryOperator>(bo->getLHS()->IgnoreParenImpCasts())) {
+                        if (add_bo->getOpcode() == BO_Add) {
+                            int64_t al = eval_const_int(add_bo->getLHS(), Ctx);
+                            int64_t ar = eval_const_int(add_bo->getRHS(), Ctx);
+                            std::string wrap_var;
+                            if (ar == 1) wrap_var = extract_expr_symbol(add_bo->getLHS());
+                            else if (al == 1) wrap_var = extract_expr_symbol(add_bo->getRHS());
+                            if (!wrap_var.empty()) {
+                                else_null.push_back(wrap_var);
+                                else_bounds.push_back(wrap_var);
+                                GuardMeta gm{0, if_nid, current_fn, S.intern(wrap_var), SYM_NONE, 0, 1, {}};
+                                S.guard_metas.push_back(gm);
+                            }
+                        }
+                    }
+                }
             }
         } else if (const auto* uo = dyn_cast<UnaryOperator>(cond)) {
             if (uo->getOpcode() == UO_LNot) {
                 std::string v = extract_expr_symbol(uo->getSubExpr());
                 if (!v.empty()) {
-                    else_null.push_back(v);
+                    push_nonnull_guard_with_factors(v, else_null);
                     GuardMeta gm{0, if_nid, current_fn, S.intern(v), SYM_NONE, 0, 1, {}};
                     S.guard_metas.push_back(gm);
                 }
@@ -696,7 +752,7 @@ class CpgExtractorVisitor {
         } else {
             std::string v = extract_expr_symbol(cond);
             if (!v.empty()) {
-                then_null.push_back(v);
+                push_nonnull_guard_with_factors(v, then_null);
                 GuardMeta gm{0, if_nid, current_fn, S.intern(v), SYM_NONE, 0, 1, {}};
                 S.guard_metas.push_back(gm);
             }
@@ -1230,12 +1286,35 @@ class CpgExtractorVisitor {
                 if (!lhs_s.empty() && !is_pointee_write) {
                     GuardMeta gm{0, nid, current_fn, S.intern(lhs_s), SYM_NONE, 7, 0, {}};
                     S.guard_metas.push_back(gm);
-                    active_null_guards.erase(lhs_s);
+                    if (bo->getOpcode() == BO_Assign) {
+                        active_null_guards.erase(lhs_s);
+                        const Expr* rhs_unwrapped = bo->getRHS()->IgnoreParenImpCasts();
+                        std::string rhs_sym_cp = extract_expr_symbol(rhs_unwrapped);
+                        if (!rhs_sym_cp.empty() && active_null_guards.count(rhs_sym_cp)) {
+                            active_null_guards.insert(lhs_s);
+                        }
+                        if (const auto* mul_bo = dyn_cast<BinaryOperator>(rhs_unwrapped)) {
+                            if (mul_bo->getOpcode() == BO_Mul) {
+                                std::string f1 = extract_expr_symbol(mul_bo->getLHS());
+                                std::string f2 = extract_expr_symbol(mul_bo->getRHS());
+                                std::vector<std::string> facs;
+                                if (!f1.empty()) facs.push_back(f1);
+                                if (!f2.empty()) facs.push_back(f2);
+                                if (!facs.empty()) active_mul_factors[lhs_s] = std::move(facs);
+                                else active_mul_factors.erase(lhs_s);
+                            } else {
+                                active_mul_factors.erase(lhs_s);
+                            }
+                        } else {
+                            active_mul_factors.erase(lhs_s);
+                        }
+                    }
                 }
 
                 // Pointer constraints & dynamic function-pointer assignments
                 const Expr* rhs_raw = bo->getRHS()->IgnoreParenImpCasts();
                 std::string rhs_fn;
+                AllocKind ak = classify_alloc_expr(bo->getRHS());
                 if (is_func_ref(bo->getRHS(), rhs_fn)) {
                     if (!canon_lhs.empty()) {
                         GlobalAccessMeta gm{nid, current_fn, S.intern(canon_lhs), S.intern(rhs_fn), 1, 0, {}};
@@ -1259,9 +1338,10 @@ class CpgExtractorVisitor {
                             pc.rhs_sym = S.intern(extract_expr_symbol(uo_r->getSubExpr()));
                             S.ptr_constraints.push_back(pc);
                         }
-                    } else if (is_alloc_expr(bo->getRHS())) {
+                    } else if (ak != AK_None) {
                         pc.kind = 4;
-                        pc.rhs_sym = S.intern("heap@" + std::to_string(S.tu_file_id) + ":" + std::to_string(sp.start_byte));
+                        const char* prefix = (ak == AK_CppNew) ? "cppnew@" : "heap@";
+                        pc.rhs_sym = S.intern(std::string(prefix) + std::to_string(S.tu_file_id) + ":" + std::to_string(sp.start_byte));
                         S.ptr_constraints.push_back(pc);
                     } else if (const auto* uo_l = dyn_cast<UnaryOperator>(bo->getLHS()->IgnoreParenImpCasts())) {
                         if (uo_l->getOpcode() == UO_Deref) {
@@ -1385,9 +1465,22 @@ class CpgExtractorVisitor {
         }
 
         if (const auto* co = dyn_cast<ConditionalOperator>(E)) {
+            std::vector<std::string> tn, en, tb, eb;
+            collect_cond_guards(co->getCond(), parent_ast, tn, en, tb, eb);
             visit_expr(co->getCond(), parent_ast, false);
+            auto saved_null = active_null_guards;
+            auto saved_bounds = active_bounds_guards;
+            for (const auto& g : tn) active_null_guards.insert(g);
+            for (const auto& g : tb) active_bounds_guards.insert(g);
             visit_expr(co->getTrueExpr(), parent_ast, false);
-            return visit_expr(co->getFalseExpr(), parent_ast, false);
+            active_null_guards = saved_null;
+            active_bounds_guards = saved_bounds;
+            for (const auto& g : en) active_null_guards.insert(g);
+            for (const auto& g : eb) active_bounds_guards.insert(g);
+            uint32_t res = visit_expr(co->getFalseExpr(), parent_ast, false);
+            active_null_guards = std::move(saved_null);
+            active_bounds_guards = std::move(saved_bounds);
+            return res;
         }
 
         uint32_t last = SYM_NONE;
@@ -1517,10 +1610,12 @@ class CpgExtractorVisitor {
             std::string saved_fn_name = std::move(current_fn_name);
             auto saved_null = active_null_guards;
             auto saved_bounds = active_bounds_guards;
+            auto saved_mul = active_mul_factors;
             current_fn = nid;
             current_fn_name = scoped_fn;
             active_null_guards.clear();
             active_bounds_guards.clear();
+            active_mul_factors.clear();
 
             for (const ParmVarDecl* p : fd->parameters()) {
                 uint32_t pnid = S.add_node(
@@ -1541,6 +1636,7 @@ class CpgExtractorVisitor {
             current_fn_name = std::move(saved_fn_name);
             active_null_guards = std::move(saved_null);
             active_bounds_guards = std::move(saved_bounds);
+            active_mul_factors = std::move(saved_mul);
             return nid;
         }
 
@@ -1604,12 +1700,31 @@ class CpgExtractorVisitor {
                         b.is_func_ptr = 1;
                         S.init_bindings.push_back(b);
                     }
-                    // Also record Alloc PtrConstraint on `int* p = malloc(...)` / `(T*)malloc(...)`
-                    if (is_alloc_expr(init)) {
+                    // Also record Alloc PtrConstraint on `int* p = malloc(...)` / `new T(...)`
+                    AllocKind ak = classify_alloc_expr(init);
+                    if (ak != AK_None) {
+                        const char* prefix = (ak == AK_CppNew) ? "cppnew@" : "heap@";
                         PtrConstraint pc{nid, current_fn, sym,
-                            S.intern("heap@" + std::to_string(S.tu_file_id) + ":" + std::to_string(sp.start_byte)),
+                            S.intern(std::string(prefix) + std::to_string(S.tu_file_id) + ":" + std::to_string(sp.start_byte)),
                             SYM_NONE, 4, {}};
                         S.ptr_constraints.push_back(pc);
+                    }
+                    std::string vname = vd->getNameAsString();
+                    if (!vname.empty()) {
+                        std::string init_sym = extract_expr_symbol(init);
+                        if (!init_sym.empty() && active_null_guards.count(init_sym)) {
+                            active_null_guards.insert(vname);
+                        }
+                        if (const auto* mul_bo = dyn_cast<BinaryOperator>(stripped)) {
+                            if (mul_bo->getOpcode() == BO_Mul) {
+                                std::string f1 = extract_expr_symbol(mul_bo->getLHS());
+                                std::string f2 = extract_expr_symbol(mul_bo->getRHS());
+                                std::vector<std::string> facs;
+                                if (!f1.empty()) facs.push_back(f1);
+                                if (!f2.empty()) facs.push_back(f2);
+                                if (!facs.empty()) active_mul_factors[vname] = std::move(facs);
+                            }
+                        }
                     }
                     uint32_t init_nid = visit_expr(init, nid, false);
                     if (init_nid != SYM_NONE) S.edges_df.emplace_back(init_nid, nid);

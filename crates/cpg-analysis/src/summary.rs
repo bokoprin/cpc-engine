@@ -160,7 +160,7 @@ pub fn compute_function_summaries_with_db(
         }
 
         for &pc in &s.ptr_constraints {
-            if pc.kind == 4 {
+            if pc.kind == 4 && s.symbol_str(pc.rhs_sym).starts_with("heap@") {
                 if let Some(&fidx) = fn_idx_map.get(&pc.enclosing_fn) {
                     let v = s.symbol_str(pc.lhs_sym).to_string();
                     if !v.is_empty() {
