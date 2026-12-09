@@ -956,6 +956,39 @@ impl<'a> FuzzyLowerCtx<'a> {
         last_nid
     }
 
+    fn strip_fn_ptr_deref(mut s: &str) -> &str {
+        loop {
+            s = s.trim();
+            while s.starts_with('(') && s.ends_with(')') && s.len() >= 2 {
+                let inner = &s[1..s.len() - 1];
+                let mut depth = 0i32;
+                let mut ok = true;
+                for ch in inner.chars() {
+                    if ch == '(' {
+                        depth += 1;
+                    } else if ch == ')' {
+                        depth -= 1;
+                        if depth < 0 {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if ok && depth == 0 {
+                    s = inner.trim();
+                } else {
+                    break;
+                }
+            }
+            if let Some(rest) = s.strip_prefix('*') {
+                s = rest.trim();
+                continue;
+            }
+            break;
+        }
+        s.trim()
+    }
+
     fn has_std_alloc_call(expr: &str) -> bool {
         let rb = expr.as_bytes();
         ["malloc(", "calloc(", "realloc("].iter().any(|pat| {
@@ -1927,7 +1960,8 @@ impl<'a> FuzzyLowerCtx<'a> {
                     || raw_callee.contains('.')
                     || raw_callee.contains('[')
                     || raw_callee.starts_with("(*");
-                let mut callee_clean = canonical_callee_name(raw_callee, &self.var_types, self.knowledge);
+                let norm_callee = Self::strip_fn_ptr_deref(raw_callee);
+                let mut callee_clean = canonical_callee_name(norm_callee, &self.var_types, self.knowledge);
                 let is_indirect = if is_indirect
                     && callee_clean.contains("::")
                     && (raw_callee.contains("const_cast")
@@ -1940,6 +1974,12 @@ impl<'a> FuzzyLowerCtx<'a> {
                 } else {
                     is_indirect
                 };
+                let is_local_var_callee = !is_indirect
+                    && (self.local_decls.contains_key(callee_clean.as_str())
+                        || (self.var_types.contains_key(callee_clean.as_str())
+                            && !self.knowledge.known_funcs.contains(&callee_clean)))
+                    && !self.func_nodes.contains_key(&callee_clean);
+                let is_indirect = is_indirect || is_local_var_callee;
                 if !is_indirect && !callee_clean.contains("::") {
                     if let Some(ref rec) = self.current_record {
                         let qual = format!("{}::{}", rec, callee_clean);
@@ -2533,8 +2573,9 @@ impl<'a> FuzzyLowerCtx<'a> {
 
         let clean_rhs = rhs.trim_start_matches('&').trim();
         // `obj->cb = func_name` or `fp = func_name` -> AddrOf (`kind = 0`)
-        if self.knowledge.known_funcs.contains(clean_rhs)
-            || self.func_nodes.contains_key(clean_rhs)
+        if !self.local_decls.contains_key(clean_rhs)
+            && (self.knowledge.known_funcs.contains(clean_rhs)
+                || self.func_nodes.contains_key(clean_rhs))
         {
             let canon_lhs = canonical_callee_name(lhs, &self.var_types, self.knowledge);
             let lsym = self.b.intern(&canon_lhs).0;
@@ -3235,6 +3276,59 @@ int copy_bounded(const char *src, unsigned long explen) {
         });
         assert!(has_le_17, "early-return `if (explen > 17) return;` must emit `explen <= 17` for fallthrough");
         assert!(!has_gt_17, "early-return `if (explen > 17) return;` must not leak `explen > 17` onto fallthrough");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recognizes_local_fn_ptr_and_star_member_indirect_calls() {
+        let dir = std::env::temp_dir().join("cpg_fuzzy_fnptr_norm_test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let src = r#"
+typedef int (*writer_fn)(int);
+typedef struct {
+    writer_fn writer;
+} DumpState;
+
+int my_writer(int x) { return x + 1; }
+
+int run_cb(writer_fn cb, DumpState *D, int v) {
+    D->writer = cb;
+    int a = cb(v);
+    int b = (*D->writer)(a);
+    return b;
+}
+"#;
+        let fpath = dir.join("fnptr.c");
+        fs::write(&fpath, src).unwrap();
+        let cmd = CompileCommand {
+            directory: dir.clone(),
+            file: fpath.clone(),
+            arguments: vec!["clang".into()],
+        };
+        let ext = FuzzyExtractor::new(&dir, &[cmd.clone()]);
+        let shard = ext.extract(&cmd, 0).unwrap();
+
+        let indirect_callees: Vec<String> = shard
+            .call_sites
+            .iter()
+            .filter(|cs| cs.is_indirect == 1)
+            .map(|cs| shard.symbol_str(cs.callee_sym).to_string())
+            .collect();
+        assert!(
+            indirect_callees.iter().any(|c| c == "cb"),
+            "local/param callback call `cb(v)` must be marked indirect, got {:?}",
+            indirect_callees
+        );
+        assert!(
+            indirect_callees.iter().any(|c| c.ends_with("writer")),
+            "`(*D->writer)(a)` must normalize `(*...)` and be marked indirect, got {:?}",
+            indirect_callees
+        );
+        assert!(
+            shard.ptr_constraints.iter().any(|pc| pc.kind == 6 && shard.symbol_str(pc.field_sym) == "writer" && shard.symbol_str(pc.rhs_sym) == "cb"),
+            "`D->writer = cb` must emit FieldStore PtrConstraint"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

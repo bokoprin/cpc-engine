@@ -76,6 +76,7 @@ pub fn link_whole_program(shards: &[TuShard], cfg: &AnalysisConfig, andersen: &A
         tu_idx: usize,
         defs: Vec<(String, u32, bool, bool, usize, Vec<String>, Option<(String, String, bool)>)>,
         params: Vec<(u32, Vec<u32>)>,
+        param_names: Vec<(u32, Vec<String>)>,
         returns: Vec<(u32, Vec<u32>)>,
     }
 
@@ -142,10 +143,24 @@ pub fn link_whole_program(shards: &[TuShard], cfg: &AnalysisConfig, andersen: &A
                     defs.push((name.to_string(), gid, is_def, is_static, arity, param_types, usr_info));
                 }
             }
+            let param_names: Vec<(u32, Vec<String>)> = local_params
+                .iter()
+                .map(|(&fn_gid, ps)| {
+                    let names = ps
+                        .iter()
+                        .map(|&pgid| {
+                            let lid = (pgid - base) as usize;
+                            s.symbol_str(s.node_sym[lid].0).to_string()
+                        })
+                        .collect();
+                    (fn_gid, names)
+                })
+                .collect();
             TuFnPart {
                 tu_idx: t,
                 defs,
                 params: local_params.into_iter().collect(),
+                param_names,
                 returns: local_returns.into_iter().collect(),
             }
         })
@@ -159,12 +174,16 @@ pub fn link_whole_program(shards: &[TuShard], cfg: &AnalysisConfig, andersen: &A
     let mut overload_typed_defs: FxHashMap<(u32, usize), Vec<(u32, Vec<String>, bool)>> = FxHashMap::default();
     let mut usr_fn_defs: FxHashMap<u32, u32> = FxHashMap::default();
     let mut fn_params: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
+    let mut fn_param_names: FxHashMap<u32, Vec<String>> = FxHashMap::default();
     let mut fn_returns: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
     let mut fn_id_to_name: FxHashMap<u32, String> = FxHashMap::default();
 
     for part in tu_parts {
         for (k, v) in part.params {
             fn_params.insert(k, v);
+        }
+        for (k, v) in part.param_names {
+            fn_param_names.insert(k, v);
         }
         for (k, v) in part.returns {
             fn_returns.insert(k, v);
@@ -359,15 +378,200 @@ pub fn link_whole_program(shards: &[TuShard], cfg: &AnalysisConfig, andersen: &A
                     points_to_edges.push((base + g.access_node, target_fn));
                     if !lhs.is_empty() {
                         ptr_key_to_fns.entry(lhs.clone()).or_default().insert(target_fn);
-                        if let Some(field_part) = lhs.rsplit('.').next() {
-                            ptr_key_to_fns
-                                .entry(field_part.to_string())
-                                .or_default()
-                                .insert(target_fn);
+                        for sep in ['.', ':'] {
+                            if let Some(field_part) = lhs.rsplit(sep).next() {
+                                if !field_part.is_empty() {
+                                    ptr_key_to_fns
+                                        .entry(field_part.to_string())
+                                        .or_default()
+                                        .insert(target_fn);
+                                }
+                            }
+                        }
+                        if let Some(field_part) = lhs.rsplit("->").next() {
+                            if !field_part.is_empty() {
+                                ptr_key_to_fns
+                                    .entry(field_part.to_string())
+                                    .or_default()
+                                    .insert(target_fn);
+                            }
                         }
                     }
                 }
             }
+        }
+    }
+
+    // Multi-round propagation: callback arguments (`foo(my_cb)` -> `callee::cb`)
+    // and Copy / FieldStore (`D->writer = writer`, `f = G(L)->frealloc`)
+    let mut seen_pts_edges: FxHashSet<(u32, u32)> = points_to_edges.iter().copied().collect();
+    for _round in 0..4 {
+        let mut changed = false;
+        for (t, s) in shards.iter().enumerate() {
+            let base = node_bases[t];
+            let mut call_arg_syms: FxHashMap<u32, Vec<(u16, String)>> = FxHashMap::default();
+            for ca in &s.call_args {
+                let asym = s.symbol_str(ca.arg_sym);
+                if !asym.is_empty() {
+                    call_arg_syms
+                        .entry(ca.call_node)
+                        .or_default()
+                        .push((ca.arg_index, asym.to_string()));
+                }
+            }
+
+            for &cs in &s.call_sites {
+                if cs.is_indirect != 0 {
+                    continue;
+                }
+                let callee_name = s.symbol_str(cs.callee_sym);
+                if callee_name.is_empty() {
+                    continue;
+                }
+                let caller_name = fn_id_to_name
+                    .get(&(base + cs.enclosing_fn))
+                    .map(|n| n.as_str())
+                    .unwrap_or("");
+                let arity = call_arg_syms.get(&cs.call_node).map(|v| v.len());
+                let Some(callee_fn) = resolve_fn(t, callee_name, arity) else {
+                    continue;
+                };
+                let Some(pnames) = fn_param_names.get(&callee_fn) else {
+                    continue;
+                };
+                let Some(callee_fn_name) = fn_id_to_name.get(&callee_fn) else {
+                    continue;
+                };
+
+                let mut args_iter: Vec<(usize, String)> = Vec::new();
+                if let Some(ca_list) = call_arg_syms.get(&cs.call_node) {
+                    for (idx, asym) in ca_list {
+                        args_iter.push((*idx as usize, asym.clone()));
+                    }
+                } else {
+                    for idx in 0..3usize {
+                        let asym = get_arg_sym(s, &cs, idx);
+                        if !asym.is_empty() {
+                            args_iter.push((idx, asym.to_string()));
+                        }
+                    }
+                }
+
+                for (idx, raw_arg) in args_iter {
+                    let Some(pname) = pnames.get(idx) else {
+                        continue;
+                    };
+                    if pname.is_empty() {
+                        continue;
+                    }
+                    let arg_clean = strip_fn_ptr_expr(&raw_arg);
+                    if arg_clean.is_empty() {
+                        continue;
+                    }
+                    let mut cands: Vec<u32> = Vec::new();
+                    if let Some(tf) = resolve_fn(t, arg_clean, None) {
+                        cands.push(tf);
+                    } else {
+                        if !caller_name.is_empty() {
+                            let scoped_arg = format!("{}::{}", caller_name, arg_clean);
+                            if let Some(set) = ptr_key_to_fns.get(&scoped_arg) {
+                                cands.extend(set.iter().copied());
+                            }
+                        }
+                        if cands.is_empty() {
+                            if let Some(set) = ptr_key_to_fns.get(arg_clean) {
+                                cands.extend(set.iter().copied());
+                            }
+                        }
+                    }
+                    if !cands.is_empty() {
+                        let key = format!("{}::{}", callee_fn_name, pname);
+                        let entry = ptr_key_to_fns.entry(key).or_default();
+                        for tf in cands {
+                            if entry.insert(tf) {
+                                changed = true;
+                            }
+                            if seen_pts_edges.insert((base + cs.call_node, tf)) {
+                                points_to_edges.push((base + cs.call_node, tf));
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Copy (`kind = 1`) and FieldStore (`kind = 6`) propagation for function pointers
+            for &pc in &s.ptr_constraints {
+                if pc.kind != 1 && pc.kind != 6 {
+                    continue;
+                }
+                let lhs = s.symbol_str(pc.lhs_sym);
+                let rhs = strip_fn_ptr_expr(s.symbol_str(pc.rhs_sym));
+                if lhs.is_empty() || rhs.is_empty() {
+                    continue;
+                }
+                let enc_name = fn_id_to_name
+                    .get(&(base + pc.enclosing_fn))
+                    .map(|n| n.as_str())
+                    .unwrap_or("");
+                let mut rhs_fns: Vec<u32> = Vec::new();
+                if let Some(tf) = resolve_fn(t, rhs, None) {
+                    rhs_fns.push(tf);
+                }
+                if !enc_name.is_empty() {
+                    let scoped_r = format!("{}::{}", enc_name, rhs);
+                    if let Some(set) = ptr_key_to_fns.get(&scoped_r) {
+                        rhs_fns.extend(set.iter().copied());
+                    }
+                }
+                if rhs_fns.is_empty() {
+                    if let Some(set) = ptr_key_to_fns.get(rhs) {
+                        rhs_fns.extend(set.iter().copied());
+                    }
+                }
+                if rhs_fns.is_empty() {
+                    continue;
+                }
+                if pc.kind == 6 {
+                    let fld = s.symbol_str(pc.field_sym);
+                    if !fld.is_empty() {
+                        for key in [fld.to_string(), format!("{}.{}", lhs, fld)] {
+                            let entry = ptr_key_to_fns.entry(key).or_default();
+                            for &tf in &rhs_fns {
+                                if entry.insert(tf) {
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    let target_key = if !enc_name.is_empty()
+                        && !lhs.contains("::")
+                        && !lhs.contains('.')
+                        && !lhs.contains("->")
+                    {
+                        format!("{}::{}", enc_name, lhs)
+                    } else {
+                        lhs.to_string()
+                    };
+                    let entry = ptr_key_to_fns.entry(target_key).or_default();
+                    for &tf in &rhs_fns {
+                        if entry.insert(tf) {
+                            changed = true;
+                        }
+                    }
+                    if let Some(fld) = lhs.rsplit("->").next().filter(|f| *f != lhs) {
+                        let e2 = ptr_key_to_fns.entry(fld.to_string()).or_default();
+                        for &tf in &rhs_fns {
+                            if e2.insert(tf) {
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
         }
     }
 
@@ -485,23 +689,45 @@ pub fn link_whole_program(shards: &[TuShard], cfg: &AnalysisConfig, andersen: &A
                     }
                 } else {
                     let mut targets: FxHashSet<u32> = FxHashSet::default();
-                    if let Some(set) = ptr_key_to_fns.get(callee_name) {
-                        targets.extend(set.iter().copied());
-                    }
-                    if let Some(field_only) = callee_name.rsplit('.').next() {
-                        if let Some(set) = ptr_key_to_fns.get(field_only) {
+                    let clean_callee = strip_fn_ptr_expr(callee_name);
+                    let enc_fn_name = fn_id_to_name
+                        .get(&(base + cs.enclosing_fn))
+                        .map(|n| n.as_str())
+                        .unwrap_or("");
+                    if !enc_fn_name.is_empty() && !clean_callee.contains("::") {
+                        let scoped_key = format!("{}::{}", enc_fn_name, clean_callee);
+                        if let Some(set) = ptr_key_to_fns.get(&scoped_key) {
                             targets.extend(set.iter().copied());
                         }
                     }
-                    if let Some(field_only) = callee_name.rsplit("::").next() {
-                        if let Some(set) = ptr_key_to_fns.get(field_only) {
-                            targets.extend(set.iter().copied());
+                    if targets.is_empty() {
+                        for cand in [callee_name, clean_callee] {
+                            if let Some(set) = ptr_key_to_fns.get(cand) {
+                                targets.extend(set.iter().copied());
+                            }
+                            if let Some(field_only) = cand.rsplit('.').next() {
+                                if let Some(set) = ptr_key_to_fns.get(field_only) {
+                                    targets.extend(set.iter().copied());
+                                }
+                            }
+                            if let Some(field_only) = cand.rsplit("->").next() {
+                                if let Some(set) = ptr_key_to_fns.get(field_only) {
+                                    targets.extend(set.iter().copied());
+                                }
+                            }
+                            if let Some(field_only) = cand.rsplit("::").next() {
+                                if let Some(set) = ptr_key_to_fns.get(field_only) {
+                                    targets.extend(set.iter().copied());
+                                }
+                            }
                         }
                     }
                     for key in [
                         callee_name,
-                        callee_name.rsplit("::").next().unwrap_or(""),
-                        callee_name.rsplit('.').next().unwrap_or(""),
+                        clean_callee,
+                        clean_callee.rsplit("::").next().unwrap_or(""),
+                        clean_callee.rsplit("->").next().unwrap_or(""),
+                        clean_callee.rsplit('.').next().unwrap_or(""),
                     ] {
                         if let Some(pts_set) = andersen.pts.get(key) {
                             for target_name in pts_set {
@@ -955,4 +1181,143 @@ fn normalize_overload_type(ty: &str) -> String {
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+fn strip_fn_ptr_expr(mut s: &str) -> &str {
+    loop {
+        s = s.trim();
+        if let Some(rest) = s.strip_prefix('&') {
+            s = rest;
+            continue;
+        }
+        if s.starts_with('(') {
+            let mut depth = 0i32;
+            let mut close_idx = None;
+            for (i, ch) in s.char_indices() {
+                match ch {
+                    '(' => depth += 1,
+                    ')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            close_idx = Some(i);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(ci) = close_idx {
+                let after = s[ci + 1..].trim();
+                if !after.is_empty() {
+                    s = after;
+                    continue;
+                }
+                if s.ends_with(')') {
+                    s = &s[1..ci];
+                    continue;
+                }
+            }
+        }
+        if let Some(rest) = s.strip_prefix('*') {
+            s = rest;
+            continue;
+        }
+        break;
+    }
+    s.trim()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::points_to::solve_andersen_points_to;
+    use cpg_builder::{CallSiteMeta, PtrConstraint, TuShardBuilder};
+    use cpg_core::{EdgeLayer, NodeFlags, NodeKind, Span, SymbolId};
+
+    #[test]
+    fn resolves_multihop_callback_param_and_star_member_field_indirect_calls() {
+        let mut b = TuShardBuilder::with_capacity("cb_link.c", 32, 32);
+        let sp = Span { file_id: 0, start_byte: 0, len: 10 };
+        let tu = b.add_node(NodeKind::TranslationUnit, NodeFlags::IS_DEFINITION, SymbolId::NONE, SymbolId::NONE, sp);
+
+        let my_cb_sym = b.intern("my_cb");
+        let my_cb = b.add_node(NodeKind::FunctionDecl, NodeFlags::IS_DEFINITION, my_cb_sym, SymbolId::NONE, sp);
+        b.add_edge(EdgeLayer::Ast, tu, my_cb);
+
+        let disp_sym = b.intern("dispatch");
+        let disp = b.add_node(NodeKind::FunctionDecl, NodeFlags::IS_DEFINITION, disp_sym, SymbolId::NONE, sp);
+        let cb_sym = b.intern("cb");
+        let cb_param = b.add_node(NodeKind::ParamDecl, NodeFlags::NONE, cb_sym, SymbolId::NONE, sp);
+        let d_sym = b.intern("D");
+        let writer_sym = b.intern("writer");
+        let star_d_writer = b.intern("(*D->writer)");
+        let cb_call = b.add_node(NodeKind::CallExpr, NodeFlags::IS_INDIRECT, cb_sym, SymbolId::NONE, sp);
+        let w_call = b.add_node(NodeKind::CallExpr, NodeFlags::IS_INDIRECT, star_d_writer, SymbolId::NONE, sp);
+        b.add_edge(EdgeLayer::Ast, tu, disp);
+        b.add_edge(EdgeLayer::Ast, disp, cb_param);
+        b.add_edge(EdgeLayer::Ast, disp, cb_call);
+        b.add_edge(EdgeLayer::Ast, disp, w_call);
+        b.add_ptr_constraint(PtrConstraint {
+            node_id: disp.0,
+            enclosing_fn: disp.0,
+            lhs_sym: d_sym.0,
+            rhs_sym: cb_sym.0,
+            field_sym: writer_sym.0,
+            kind: 6,
+            _pad: [0; 3],
+        });
+        b.add_call_site(CallSiteMeta {
+            arg0_int: NO_INT_VAL, arg1_int: NO_INT_VAL, arg2_int: NO_INT_VAL,
+            call_node: cb_call.0, enclosing_fn: disp.0, callee_sym: cb_sym.0,
+            arg0_sym: u32::MAX, arg1_sym: u32::MAX, arg2_sym: u32::MAX,
+            is_indirect: 1, _pad: [0; 7],
+        });
+        b.add_call_site(CallSiteMeta {
+            arg0_int: NO_INT_VAL, arg1_int: NO_INT_VAL, arg2_int: NO_INT_VAL,
+            call_node: w_call.0, enclosing_fn: disp.0, callee_sym: star_d_writer.0,
+            arg0_sym: u32::MAX, arg1_sym: u32::MAX, arg2_sym: u32::MAX,
+            is_indirect: 1, _pad: [0; 7],
+        });
+
+        let reg_sym = b.intern("register_cb");
+        let reg = b.add_node(NodeKind::FunctionDecl, NodeFlags::IS_DEFINITION, reg_sym, SymbolId::NONE, sp);
+        let rcb_param = b.add_node(NodeKind::ParamDecl, NodeFlags::NONE, cb_sym, SymbolId::NONE, sp);
+        let call_disp = b.add_node(NodeKind::CallExpr, NodeFlags::NONE, disp_sym, SymbolId::NONE, sp);
+        b.add_edge(EdgeLayer::Ast, tu, reg);
+        b.add_edge(EdgeLayer::Ast, reg, rcb_param);
+        b.add_edge(EdgeLayer::Ast, reg, call_disp);
+        b.add_call_site(CallSiteMeta {
+            arg0_int: NO_INT_VAL, arg1_int: NO_INT_VAL, arg2_int: NO_INT_VAL,
+            call_node: call_disp.0, enclosing_fn: reg.0, callee_sym: disp_sym.0,
+            arg0_sym: cb_sym.0, arg1_sym: u32::MAX, arg2_sym: u32::MAX,
+            is_indirect: 0, _pad: [0; 7],
+        });
+
+        let app_sym = b.intern("app");
+        let app = b.add_node(NodeKind::FunctionDecl, NodeFlags::IS_DEFINITION, app_sym, SymbolId::NONE, sp);
+        let call_reg = b.add_node(NodeKind::CallExpr, NodeFlags::NONE, reg_sym, SymbolId::NONE, sp);
+        b.add_edge(EdgeLayer::Ast, tu, app);
+        b.add_edge(EdgeLayer::Ast, app, call_reg);
+        b.add_call_site(CallSiteMeta {
+            arg0_int: NO_INT_VAL, arg1_int: NO_INT_VAL, arg2_int: NO_INT_VAL,
+            call_node: call_reg.0, enclosing_fn: app.0, callee_sym: reg_sym.0,
+            arg0_sym: my_cb_sym.0, arg1_sym: u32::MAX, arg2_sym: u32::MAX,
+            is_indirect: 0, _pad: [0; 7],
+        });
+
+        let shards = vec![b.finish()];
+        let andersen = solve_andersen_points_to(&shards);
+        let linked = link_whole_program(&shards, &AnalysisConfig::default(), &andersen);
+        let ind_edges = &linked.extra_edges.iter().find(|e| e.layer_id == EdgeLayer::IndirectCall.as_u32()).unwrap().edges;
+        assert!(
+            ind_edges.contains(&(cb_call.0, my_cb.0)),
+            "expected cb_call -> my_cb indirect edge, got {:?}",
+            ind_edges
+        );
+        assert!(
+            ind_edges.contains(&(w_call.0, my_cb.0)),
+            "expected (*D->writer) -> my_cb indirect edge, got {:?}",
+            ind_edges
+        );
+    }
 }
