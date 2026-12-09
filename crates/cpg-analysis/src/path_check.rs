@@ -686,7 +686,18 @@ fn analyze_tu_path_sensitive(
                     return true;
                 }
                 let base = var.split("->").next().unwrap_or(var).split('.').next().unwrap_or(var);
-                !base.is_empty() && all_reassigned_in_fn.contains(base)
+                if !base.is_empty() && all_reassigned_in_fn.contains(base) {
+                    return true;
+                }
+                if let Some(lb) = var.find('[') {
+                    if let Some(rb) = var[lb + 1..].find(']') {
+                        let idx = var[lb + 1..lb + 1 + rb].trim();
+                        if !idx.is_empty() && all_reassigned_in_fn.contains(idx) {
+                            return true;
+                        }
+                    }
+                }
+                false
             };
             let mut reported_uaf: FxHashSet<(u32, &str)> = FxHashSet::default();
             for (&cfg_u, frees) in &cfg_frees {

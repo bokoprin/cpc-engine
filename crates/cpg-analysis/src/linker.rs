@@ -153,6 +153,7 @@ pub fn link_whole_program(shards: &[TuShard], cfg: &AnalysisConfig, andersen: &A
 
     let mut sym_pool = FastInterner::with_capacity(4096);
     let mut fn_defs: FxHashMap<u32, u32> = FxHashMap::default();
+    let mut fn_def_counts: FxHashMap<u32, usize> = FxHashMap::default();
     let mut static_fn_defs: FxHashMap<(usize, u32), u32> = FxHashMap::default();
     let mut overload_fn_defs: FxHashMap<(u32, usize), u32> = FxHashMap::default();
     let mut overload_typed_defs: FxHashMap<(u32, usize), Vec<(u32, Vec<String>, bool)>> = FxHashMap::default();
@@ -201,6 +202,9 @@ pub fn link_whole_program(shards: &[TuShard], cfg: &AnalysisConfig, andersen: &A
                 .entry((nid_sym, arity))
                 .or_default()
                 .push((gid, param_types.clone(), is_def));
+            if is_def {
+                *fn_def_counts.entry(nid_sym).or_insert(0) += 1;
+            }
             if is_def || !fn_defs.contains_key(&nid_sym) {
                 fn_defs.insert(nid_sym, gid);
             }
@@ -416,6 +420,12 @@ pub fn link_whole_program(shards: &[TuShard], cfg: &AnalysisConfig, andersen: &A
                     .or_default()
                     .push((ca.arg_index, base + ca.arg_node));
             }
+            let mut intra_call_target: FxHashMap<u32, u32> = FxHashMap::default();
+            if let Ok(pos) = s.edges.binary_search_by_key(&EdgeLayer::Call.as_u32(), |(l, _)| *l) {
+                for &(u, v) in &s.edges[pos].1 {
+                    intra_call_target.entry(u).or_insert(base + v);
+                }
+            }
 
             for &cs in &s.call_sites {
                 let call_gid = base + cs.call_node;
@@ -437,8 +447,23 @@ pub fn link_whole_program(shards: &[TuShard], cfg: &AnalysisConfig, andersen: &A
                             })
                             .collect()
                     });
-                    if let Some(target_fn) = resolve_fn_typed(t, callee_name, arity, arg_types_opt.as_deref()) {
-                        part.calls.push((call_gid, target_fn));
+                    let resolved_target = if let Some(&intra_t) = intra_call_target.get(&cs.call_node).filter(|_| callee_name.contains("::")) {
+                        Some(intra_t)
+                    } else {
+                        let cand = resolve_fn_typed(t, callee_name, arity, arg_types_opt.as_deref());
+                        if let Some(tf) = cand {
+                            let is_overloaded = callee_name.contains("::") && sym_pool.get(callee_name).and_then(|cid| fn_def_counts.get(&cid)).is_some_and(|&c| c > 1);
+                            if is_overloaded && tf == base + cs.enclosing_fn {
+                                None
+                            } else {
+                                part.calls.push((call_gid, tf));
+                                Some(tf)
+                            }
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(target_fn) = resolved_target {
                         if let Some(params) = fn_params.get(&target_fn) {
                             if let Some(actual_args) = call_args_map.get(&cs.call_node) {
                                 for &(idx, arg_gid) in actual_args {

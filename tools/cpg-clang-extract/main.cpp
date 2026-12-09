@@ -383,7 +383,10 @@ static std::string extract_expr_symbol(const Expr* E) {
         return field;
     }
     if (const auto* ase = dyn_cast<ArraySubscriptExpr>(E)) {
-        return extract_expr_symbol(ase->getBase());
+        std::string base = extract_expr_symbol(ase->getBase());
+        std::string idx = extract_expr_symbol(ase->getIdx());
+        if (!base.empty() && !idx.empty()) return base + "[" + idx + "]";
+        return base;
     }
     if (const auto* sl = dyn_cast<StringLiteral>(E)) {
         return sl->getString().str();
@@ -1123,8 +1126,15 @@ class CpgExtractorVisitor {
             }
 
             if (!is_indirect && direct) {
-                auto it = func_nodes.find(callee_name);
-                if (it != func_nodes.end()) S.edges_call.emplace_back(nid, it->second);
+                const FunctionDecl* def = direct->getDefinition();
+                const Decl* key = def ? static_cast<const Decl*>(def) : static_cast<const Decl*>(direct);
+                auto dit = decl_nodes.find(key);
+                if (dit != decl_nodes.end()) {
+                    S.edges_call.emplace_back(nid, dit->second);
+                } else if (!isa<CXXMethodDecl>(direct)) {
+                    auto it = func_nodes.find(callee_name);
+                    if (it != func_nodes.end()) S.edges_call.emplace_back(nid, it->second);
+                }
             }
             if (is_indirect) visit_expr(ce->getCallee(), nid, false);
             return nid;
@@ -1136,8 +1146,9 @@ class CpgExtractorVisitor {
             S.edges_ast.emplace_back(parent_ast, nid);
             bool assign = bo->isAssignmentOp();
 
-            if (bo->getOpcode() == BO_Div || bo->getOpcode() == BO_Rem ||
-                bo->getOpcode() == BO_DivAssign || bo->getOpcode() == BO_RemAssign) {
+            if (((bo->getOpcode() == BO_Div || bo->getOpcode() == BO_DivAssign) &&
+                 !bo->getType()->isFloatingType()) ||
+                bo->getOpcode() == BO_Rem || bo->getOpcode() == BO_RemAssign) {
                 std::string rhs_s = extract_expr_symbol(bo->getRHS());
                 int64_t rhs_v = eval_const_int(bo->getRHS(), Ctx);
                 uint8_t guarded = (active_null_guards.count(rhs_s) || active_bounds_guards.count(rhs_s)) ? 1 : 0;
@@ -1146,7 +1157,27 @@ class CpgExtractorVisitor {
             }
 
             uint32_t lhs_nid = visit_expr(bo->getLHS(), nid, assign);
+            bool sc_saved = false;
+            std::unordered_set<std::string> saved_null_g, saved_bounds_g;
+            if (bo->getOpcode() == BO_LAnd || bo->getOpcode() == BO_LOr) {
+                sc_saved = true;
+                saved_null_g = active_null_guards;
+                saved_bounds_g = active_bounds_guards;
+                std::vector<std::string> tn, en, tb, eb;
+                collect_cond_guards(bo->getLHS(), nid, tn, en, tb, eb);
+                if (bo->getOpcode() == BO_LAnd) {
+                    for (const auto& g : tn) active_null_guards.insert(g);
+                    for (const auto& g : tb) active_bounds_guards.insert(g);
+                } else {
+                    for (const auto& g : en) active_null_guards.insert(g);
+                    for (const auto& g : eb) active_bounds_guards.insert(g);
+                }
+            }
             uint32_t rhs_nid = visit_expr(bo->getRHS(), nid, false);
+            if (sc_saved) {
+                active_null_guards = std::move(saved_null_g);
+                active_bounds_guards = std::move(saved_bounds_g);
+            }
 
             if (assign) {
                 // Wire RHS -> LHS Decl in DataFlow!
@@ -1242,6 +1273,13 @@ class CpgExtractorVisitor {
                 if (!target.empty()) {
                     uint8_t guarded = active_null_guards.count(target) ? 1 : 0;
                     GuardMeta gm{0, nid, current_fn, S.intern(target), SYM_NONE, 2, guarded, {}};
+                    S.guard_metas.push_back(gm);
+                }
+            }
+            if (uo->isIncrementDecrementOp()) {
+                std::string target = extract_expr_symbol(uo->getSubExpr());
+                if (!target.empty()) {
+                    GuardMeta gm{3, nid, current_fn, S.intern(target), SYM_NONE, 7, 0, {}};
                     S.guard_metas.push_back(gm);
                 }
             }

@@ -85,7 +85,7 @@ impl FuzzyExtractor {
             .enumerate()
             .map(|(idx, cmd)| -> Result<(TuShard, bool)> {
                 let mut fcmd = cmd.clone();
-                fcmd.arguments.push("__cpg_fuzzy_v13__".to_string());
+                fcmd.arguments.push("__cpg_fuzzy_v20__".to_string());
                 let digest = TuCache::hash_tu(&fcmd)?;
                 if let Some(cached) = cache.load(&digest)? {
                     return Ok((cached, true));
@@ -219,6 +219,7 @@ impl TuExtractor for FuzzyExtractor {
             raw_var_types: FxHashMap::default(),
             global_vars: FxHashSet::default(),
             func_nodes: FxHashMap::default(),
+            func_overloads: FxHashMap::default(),
             active_null_guards: FxHashSet::default(),
             active_bounds_guards: FxHashSet::default(),
             pending_calls: Vec::new(),
@@ -287,10 +288,27 @@ impl TuExtractor for FuzzyExtractor {
             ctx.visit_top_level(child, tu_nid);
         }
 
-        // Wire intra-TU direct calls
-        for (call_nid, cname) in &ctx.pending_calls {
-            if let Some(&fn_nid) = ctx.func_nodes.get(cname) {
-                ctx.b.add_edge(EdgeLayer::Call, *call_nid, fn_nid);
+        // Wire intra-TU direct calls (avoiding false self-loops on overloaded C++ methods)
+        let mut overloaded_callers: FxHashSet<(u32, String)> = FxHashSet::default();
+        for &(_, caller_fn, ref cname) in &ctx.pending_calls {
+            if ctx.func_overloads.get(cname).is_some_and(|v| v.len() > 1) {
+                overloaded_callers.insert((caller_fn, cname.clone()));
+            }
+        }
+        for &(call_nid, caller_fn, ref cname) in &ctx.pending_calls {
+            if let Some(ov) = ctx.func_overloads.get(cname) {
+                if ov.len() > 1 {
+                    if let Some(&target) = ov
+                        .iter()
+                        .find(|&&t| t.0 != caller_fn && !overloaded_callers.contains(&(t.0, cname.clone())))
+                    {
+                        ctx.b.add_edge(EdgeLayer::Call, call_nid, target);
+                    }
+                } else if let Some(&fn_nid) = ov.first() {
+                    ctx.b.add_edge(EdgeLayer::Call, call_nid, fn_nid);
+                }
+            } else if let Some(&fn_nid) = ctx.func_nodes.get(cname) {
+                ctx.b.add_edge(EdgeLayer::Call, call_nid, fn_nid);
             }
         }
 
@@ -316,9 +334,10 @@ struct FuzzyLowerCtx<'a> {
     raw_var_types: FxHashMap<String, String>,
     global_vars: FxHashSet<String>,
     func_nodes: FxHashMap<String, NodeId>,
+    func_overloads: FxHashMap<String, Vec<NodeId>>,
     active_null_guards: FxHashSet<String>,
     active_bounds_guards: FxHashSet<String>,
-    pending_calls: Vec<(NodeId, String)>,
+    pending_calls: Vec<(NodeId, u32, String)>,
     raii_scopes: Vec<Vec<(u32, u32, u8, String, Option<u32>)>>,
     current_record: Option<String>,
     current_record_bases: Vec<String>,
@@ -486,7 +505,7 @@ impl<'a> FuzzyLowerCtx<'a> {
                             self.span(ch),
                         );
                         self.b.add_edge(EdgeLayer::Ast, rec_nid, mnid);
-                        self.func_nodes.entry(qual.clone()).or_insert(mnid);
+                        self.func_nodes.entry(qual.clone()).or_insert(mnid); self.func_overloads.entry(qual.clone()).or_default().push(mnid);
                         if is_virtual {
                             self.emit_vtable_bindings(rec_name, &mname, &qual, mnid.0);
                         }
@@ -623,7 +642,7 @@ impl<'a> FuzzyLowerCtx<'a> {
             .add_node(NodeKind::FunctionDecl, flags, sym, ty, self.span(n));
         self.b.add_edge(EdgeLayer::Ast, parent, fn_nid);
         if !fn_name.is_empty() {
-            self.func_nodes.insert(fn_name.clone(), fn_nid);
+            self.func_nodes.entry(fn_name.clone()).or_insert(fn_nid); self.func_overloads.entry(fn_name.clone()).or_default().push(fn_nid);
             let scoped_sym = self.b.intern(&scoped_fn).0;
             let usr_sym = self.b.intern(&format!("{}#{}", scoped_fn, param_arity)).0;
             self.b.add_symbol_usr(SymbolUsrMeta {
@@ -767,7 +786,7 @@ impl<'a> FuzzyLowerCtx<'a> {
                             self.span(ch),
                         );
                         self.b.add_edge(EdgeLayer::Ast, parent, fnid);
-                        self.func_nodes.entry(fname).or_insert(fnid);
+                        self.func_overloads.entry(fname.clone()).or_default().push(fnid); self.func_nodes.entry(fname).or_insert(fnid);
                         last_nid = Some(fnid);
                     }
                     continue;
@@ -1083,7 +1102,7 @@ impl<'a> FuzzyLowerCtx<'a> {
                                 );
                                 self.b.add_edge(EdgeLayer::Ast, nid, dnid);
                                 self.connect_cfg(&cur, dnid);
-                                self.pending_calls.push((dnid, dtor_name));
+                                self.pending_calls.push((dnid, self.current_fn, dtor_name));
                                 cur = vec![dnid];
                             }
                         }
@@ -1228,6 +1247,24 @@ impl<'a> FuzzyLowerCtx<'a> {
                 cur
             }
             "for_statement" | "while_statement" | "do_statement" | "for_range_loop" => {
+                if st.kind() == "do_statement" {
+                    let is_do_while_zero = st
+                        .child_by_field_name("condition")
+                        .map(|c| {
+                            let mut t = self.text(c).trim();
+                            while t.starts_with('(') && t.ends_with(')') && t.len() >= 2 {
+                                t = t[1..t.len() - 1].trim();
+                            }
+                            matches!(t, "0" | "false" | "0u" | "0U" | "0L")
+                        })
+                        .unwrap_or(false);
+                    if is_do_while_zero {
+                        if let Some(body) = st.child_by_field_name("body") {
+                            return self.visit_stmt(body, parent, prev_cfg, cdg_ctrl);
+                        }
+                        return prev_cfg.to_vec();
+                    }
+                }
                 let nid = self.b.add_node(
                     NodeKind::LoopStmt,
                     NodeFlags::NONE,
@@ -1277,6 +1314,9 @@ impl<'a> FuzzyLowerCtx<'a> {
                 }
                 if let Some(body) = st.child_by_field_name("body") {
                     let exits = self.visit_stmt(body, nid, &[nid], Some(nid));
+                    if let Some(upd) = st.child_by_field_name("update") {
+                        self.visit_expr(upd, nid, false);
+                    }
                     for e in exits {
                         self.b.add_edge(EdgeLayer::Cfg, e, nid);
                     }
@@ -1380,7 +1420,7 @@ impl<'a> FuzzyLowerCtx<'a> {
                         );
                         self.b.add_edge(EdgeLayer::Ast, nid, dnid);
                         self.b.add_edge(EdgeLayer::Cfg, ret_prev, dnid);
-                        self.pending_calls.push((dnid, dtor_name));
+                        self.pending_calls.push((dnid, self.current_fn, dtor_name));
                         ret_prev = dnid;
                     }
                 }
@@ -1441,7 +1481,7 @@ impl<'a> FuzzyLowerCtx<'a> {
         then_null: &mut Vec<String>,
         else_null: &mut Vec<String>,
     ) {
-        let raw = self.text(cond).trim().trim_matches('(').trim_matches(')').trim();
+        let raw = self.text(cond).trim();
         self.extract_guards_from_text(raw, if_nid, then_null, else_null);
     }
 
@@ -1478,6 +1518,8 @@ impl<'a> FuzzyLowerCtx<'a> {
                 .or_else(|| raw.strip_prefix("LIKELY("))
                 .or_else(|| raw.strip_prefix("YYJSON_UNLIKELY("))
                 .or_else(|| raw.strip_prefix("YYJSON_LIKELY("))
+                .or_else(|| raw.strip_prefix("yyjson_unlikely("))
+                .or_else(|| raw.strip_prefix("yyjson_likely("))
                 .or_else(|| raw.strip_prefix("LZ4_unlikely("))
                 .or_else(|| raw.strip_prefix("LZ4_likely("))
             {
@@ -1545,10 +1587,13 @@ impl<'a> FuzzyLowerCtx<'a> {
             }
         } else if let Some((l, r)) = raw.split_once(">=") {
             let (l, r) = (l.trim(), r.trim());
-            if let Some(v) = self.knowledge.eval_const(r) {
-                if v >= 1 {
-                    then_null.push(l.to_string());
-                }
+            let is_const_bound = self.knowledge.eval_const(r).is_some_and(|v| v >= 1)
+                || (r.len() >= 3
+                    && r.bytes().any(|b| b.is_ascii_uppercase())
+                    && r.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_'));
+            if is_const_bound {
+                then_null.push(l.to_string());
+                else_null.push(l.to_string());
             }
         } else if let Some((l, r)) = raw.split_once("<=") {
             let (l, r) = (l.trim(), r.trim());
@@ -1682,7 +1727,9 @@ impl<'a> FuzzyLowerCtx<'a> {
                     && callee_clean.contains("::")
                     && (raw_callee.contains("const_cast")
                         || raw_callee.contains("static_cast")
-                        || raw_callee.starts_with("this->"))
+                        || raw_callee.starts_with("this->")
+                        || self.func_nodes.contains_key(&callee_clean)
+                        || self.knowledge.known_funcs.contains(&callee_clean))
                 {
                     false
                 } else {
@@ -1766,7 +1813,8 @@ impl<'a> FuzzyLowerCtx<'a> {
                             self.b.add_edge(EdgeLayer::DataFlow, anid, nid);
                         }
                         if is_input_src {
-                            if let Some(&decl_nid) = self.local_decls.get(atxt) {
+                            let base_a = extract_base_ident(atxt);
+                            if let Some(&decl_nid) = self.local_decls.get(atxt).or_else(|| self.local_decls.get(base_a)) {
                                 self.b.add_edge(EdgeLayer::DataFlow, nid, decl_nid);
                             }
                         }
@@ -1799,7 +1847,7 @@ impl<'a> FuzzyLowerCtx<'a> {
                 self.b.add_call_site(meta);
 
                 if !is_indirect {
-                    self.pending_calls.push((nid, callee_clean.clone()));
+                    self.pending_calls.push((nid, self.current_fn, callee_clean.clone()));
                     let upper_callee = callee_clean.to_ascii_uppercase();
                     if matches!(
                         upper_callee.as_str(),
@@ -1890,7 +1938,8 @@ impl<'a> FuzzyLowerCtx<'a> {
                 let lhs_nid = self.visit_expr(lhs, nid, true);
                 let rhs_nid = self.visit_expr(rhs, nid, false);
                 if let Some(rn) = rhs_nid {
-                    if let Some(&dn) = self.local_decls.get(lhs_txt) {
+                    let base_l = extract_base_ident(lhs_txt);
+                    if let Some(&dn) = self.local_decls.get(lhs_txt).or_else(|| self.local_decls.get(base_l)) {
                         self.b.add_edge(EdgeLayer::DataFlow, rn, dn);
                     }
                     if let Some(ln) = lhs_nid {
@@ -1904,10 +1953,23 @@ impl<'a> FuzzyLowerCtx<'a> {
                         0 // assigned NULL
                     } else if rhs_raw_str.starts_with('&') || rhs_raw_str.starts_with('"') {
                         1 // proven non-null
-                    } else if rhs_raw_str.contains("malloc(")
-                        || rhs_raw_str.contains("calloc(")
-                        || rhs_raw_str.contains("realloc(")
-                    {
+                    } else if ["malloc(", "calloc(", "realloc("].iter().any(|pat| {
+                        let rb = rhs_raw_str.as_bytes();
+                        let mut st_idx = 0;
+                        while let Some(pos) = rhs_raw_str[st_idx..].find(pat) {
+                            let abs = st_idx + pos;
+                            let prev_ok = abs == 0
+                                || !(rb[abs - 1].is_ascii_alphanumeric()
+                                    || rb[abs - 1] == b'_'
+                                    || rb[abs - 1] == b'.'
+                                    || rb[abs - 1] == b'>');
+                            if prev_ok {
+                                return true;
+                            }
+                            st_idx = abs + 1;
+                        }
+                        false
+                    }) {
                         2 // freshly heap-allocated (nullable)
                     } else {
                         3 // general reassignment (revives freed pointer)
@@ -2017,16 +2079,26 @@ impl<'a> FuzzyLowerCtx<'a> {
                                 .get(s)
                                 .is_some_and(|t| matches!(t.as_str(), "float" | "double" | "long double" | "lua_Number"))
                         };
+                        let has_cpp_float_cast = |s: &str| {
+                            s.contains("static_cast<double>")
+                                || s.contains("static_cast<float>")
+                                || s.contains("static_cast<long double>")
+                        };
                         let is_float_div = op == "/"
                             && (is_float_cast
                                 || l_is_float_cast
+                                || has_cpp_float_cast(raw_rtxt)
+                                || has_cpp_float_cast(raw_ltxt)
                                 || has_float_lit(rtxt)
                                 || has_float_lit(ltxt)
                                 || has_float_math(rtxt)
                                 || has_float_math(ltxt)
                                 || is_float_var(rtxt)
                                 || is_float_var(ltxt));
-                        if !is_float_div {
+                        let rtxt_no_arrow = rtxt.replace("->", ".");
+                        let is_complex_div_expr = rtxt.is_empty()
+                            || rtxt_no_arrow.contains(['+', '-', '*', '/', '%', '&', '|', '^', '?', ':', ' ']);
+                        if !is_float_div && !is_complex_div_expr {
                             let rv = self.knowledge.eval_const(rtxt).unwrap_or(NO_INT_VAL);
                             let is_nonzero_const = rv != NO_INT_VAL && rv != 0;
                             let is_unsigned_plus_pos = self.is_expr_proven_positive(rtxt)
@@ -2058,6 +2130,35 @@ impl<'a> FuzzyLowerCtx<'a> {
                 }
                 if let Some(saved) = short_circuit_saved {
                     self.active_null_guards = saved;
+                }
+                Some(nid)
+            }
+            "update_expression" => {
+                let op_sym = self.b.intern("++");
+                let nid = self.b.add_node(
+                    NodeKind::UnaryOp,
+                    NodeFlags::NONE,
+                    op_sym,
+                    SymbolId::NONE,
+                    self.span(e),
+                );
+                self.b.add_edge(EdgeLayer::Ast, parent, nid);
+                if let Some(arg) = e.child_by_field_name("argument") {
+                    let arg_txt = self.text(arg).trim();
+                    if !arg_txt.is_empty() {
+                        let asym = self.b.intern(arg_txt).0;
+                        self.b.add_guard_meta(GuardMeta {
+                            const_val: 3,
+                            node_id: nid.0,
+                            enclosing_fn: self.current_fn,
+                            var_sym: asym,
+                            aux_sym: u32::MAX,
+                            kind: 7,
+                            is_guarded: 0,
+                            _pad: [0; 6],
+                        });
+                    }
+                    self.visit_expr(arg, nid, true);
                 }
                 Some(nid)
             }
@@ -2502,6 +2603,24 @@ fn looks_like_cpp_header(src: &str) -> bool {
 }
 
 
+fn extract_base_ident(s: &str) -> &str {
+    let mut cur = s.trim();
+    loop {
+        if let Some(rest) = cur.strip_prefix('*').or_else(|| cur.strip_prefix('&')) {
+            cur = rest.trim();
+        } else if cur.starts_with('(') && cur.ends_with(')') && cur.len() >= 2 {
+            cur = cur[1..cur.len() - 1].trim();
+        } else {
+            break;
+        }
+    }
+    let end = cur
+        .bytes()
+        .position(|b| !(b.is_ascii_alphanumeric() || b == b'_'))
+        .unwrap_or(cur.len());
+    &cur[..end]
+}
+
 fn strip_parens_and_cast(mut s: &str) -> (&str, bool) {
     let mut is_float_cast = false;
     loop {
@@ -2628,6 +2747,43 @@ int work(int a, int b) {
             }
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clang_parity_do_while_zero_loop_update_and_cpp_overload() {
+        let code_c = r#"
+#include <stdlib.h>
+#define RET_IF(c) do { if (c) { return; } } while (0)
+struct S { int x; int **arr; int n; };
+void f(struct S *s) {
+    struct S *p = (struct S *)malloc(sizeof(*p));
+    RET_IF(p == NULL);
+    p->x = 1;
+    for (int i = 0; i < s->n; i++) {
+        free(s->arr[i]);
+    }
+    free(s->arr);
+}
+"#;
+        let dir = std::env::temp_dir().join("cpg_fuzzy_parity_v20_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("sample.c");
+        std::fs::write(&file, code_c).unwrap();
+        let cmd = CompileCommand {
+            directory: dir.clone(),
+            file: file.clone(),
+            arguments: vec!["clang".into(), "-c".into(), file.to_string_lossy().to_string()],
+        };
+        let ext = FuzzyExtractor::new(&dir, std::slice::from_ref(&cmd));
+        let shard = ext.extract(&cmd, 0).unwrap();
+        // `p->x = 1` must be guarded via `do { if (p == NULL) return; } while (0)`
+        let deref_p = shard.guard_metas.iter().find(|g| g.kind == 2 && shard.symbol_str(g.var_sym) == "p");
+        assert!(deref_p.is_some_and(|g| g.is_guarded == 1), "do-while(0) guard must propagate to p->x");
+        // `i++` must emit Reassign (kind=7)
+        let upd_i = shard.guard_metas.iter().any(|g| g.kind == 7 && shard.symbol_str(g.var_sym) == "i");
+        assert!(upd_i, "for-loop update i++ must emit Reassign guard meta");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

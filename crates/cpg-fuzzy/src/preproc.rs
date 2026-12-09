@@ -629,7 +629,7 @@ fn expand_macro_tokens(body: &str, params: &[String], args: &[&str]) -> String {
             out.push(c as char);
             i += 1;
         }
-        if out.len() > 512 {
+        if out.len() > 4096 {
             break;
         }
     }
@@ -778,6 +778,17 @@ impl<'a> MacroEnv<'a> {
         let mut local_obj: FxHashMap<String, String> = FxHashMap::default();
         local_obj.insert("__STDC__".into(), "1".into());
         local_obj.insert("__STDC_VERSION__".into(), "201112L".into());
+        local_obj.insert("__STDC_IEC_559__".into(), "1".into());
+        for (k, v) in [
+            ("FLT_RADIX", "2"), ("FLT_MANT_DIG", "24"), ("FLT_DIG", "6"),
+            ("FLT_MIN_EXP", "-125"), ("FLT_MAX_EXP", "128"),
+            ("FLT_MIN_10_EXP", "-37"), ("FLT_MAX_10_EXP", "38"),
+            ("DBL_MANT_DIG", "53"), ("DBL_DIG", "15"),
+            ("DBL_MIN_EXP", "-1021"), ("DBL_MAX_EXP", "1024"),
+            ("DBL_MIN_10_EXP", "-307"), ("DBL_MAX_10_EXP", "308"),
+        ] {
+            local_obj.insert(k.into(), v.into());
+        }
         local_obj.insert("__GNUC__".into(), "12".into());
         local_obj.insert("__GNUC_MINOR__".into(), "0".into());
         local_obj.insert("__ORDER_LITTLE_ENDIAN__".into(), "1234".into());
@@ -854,7 +865,7 @@ impl<'a> MacroEnv<'a> {
 
     #[inline]
     fn get_obj(&self, name: &str) -> Option<&str> {
-        if self.undefs.contains(name) {
+        if self.undefs.contains(name) || self.local_func.contains_key(name) {
             return None;
         }
         if let Some(v) = self.local_obj.get(name) {
@@ -865,7 +876,7 @@ impl<'a> MacroEnv<'a> {
 
     #[inline]
     fn get_func(&self, name: &str) -> Option<&FuncMacro> {
-        if self.undefs.contains(name) {
+        if self.undefs.contains(name) || self.local_obj.contains_key(name) {
             return None;
         }
         if let Some(v) = self.local_func.get(name) {
@@ -1127,7 +1138,12 @@ pub fn preprocess_source_for_tu_with_includes(
                         if let Some(inc_path) = resolve_include_path(inc_name, current_file, include_dirs) {
                             if let Ok(inc_text) = fs::read_to_string(&inc_path) {
                                 let already_seen = !included_headers.insert(inc_path.clone());
-                                let is_xmacro = inc_text.len() <= 32_768
+                                let is_src_file = inc_name.ends_with(".c")
+                                    || inc_name.ends_with(".cc")
+                                    || inc_name.ends_with(".cpp")
+                                    || inc_name.ends_with(".cxx");
+                                let is_xmacro = !is_src_file
+                                    && inc_text.len() <= 32_768
                                     && (already_seen || looks_like_xmacro_header(&inc_text, &env));
                                 if is_xmacro {
                                     let (expanded_x, n_x) = expand_xmacro_include(&inc_text, &mut env);
@@ -1531,6 +1547,18 @@ fn should_expand_obj_macro(ident: &str, body: &str, env: &MacroEnv<'_>) -> bool 
     ) {
         return true;
     }
+    // Expand C/C++ storage-class / inline / attribute qualifier macros
+    // (e.g. `#define static_inline static yyjson_inline`, `#define yyjson_inline __inline__ __attribute__((always_inline))`)
+    if t.starts_with("static ")
+        || t.starts_with("inline ")
+        || t.starts_with("__inline")
+        || t.starts_with("__forceinline")
+        || t.starts_with("extern ")
+        || t.contains("__attribute__")
+        || t.contains("__declspec")
+    {
+        return true;
+    }
     // Expand single-identifier function aliases (TU-local or header-defined, e.g., `#define zmemcpy memcpy`)
     if !t.is_empty()
         && t != ident
@@ -1548,10 +1576,37 @@ fn should_expand_obj_macro(ident: &str, body: &str, env: &MacroEnv<'_>) -> bool 
 }
 
 fn should_expand_func_macro(ident: &str, fm: &FuncMacro, env: &MacroEnv<'_>) -> bool {
+    // Never expand standard C/POSIX I/O or memory functions from non-TU-local header macros
+    // (e.g. Win32 `#ifdef _WIN32 #define recv win32_recv` in sockcompat.h).
+    if !env.local_func.contains_key(ident)
+        && matches!(
+            ident,
+            "recv" | "recvfrom" | "read" | "fread" | "fgets"
+                | "malloc" | "calloc" | "realloc" | "free"
+                | "memcpy" | "memmove" | "memset"
+                | "strcpy" | "strncpy" | "strcat" | "strncat"
+                | "sprintf" | "snprintf" | "printf" | "fprintf"
+        )
+    {
+        return false;
+    }
     let t = fm.body.trim();
+    let has_call_ident = |hay: &str, pat: &str| -> bool {
+        let mut start = 0;
+        let hb = hay.as_bytes();
+        while let Some(pos) = hay[start..].find(pat) {
+            let abs = start + pos;
+            let prev_ok = abs == 0 || !(hb[abs - 1].is_ascii_alphanumeric() || hb[abs - 1] == b'_');
+            if prev_ok {
+                return true;
+            }
+            start = abs + 1;
+        }
+        false
+    };
     let calls_std_sink_any = ["malloc(", "calloc(", "realloc(", "free(", "memcpy(", "memmove(", "memset(", "strcpy(", "strncpy(", "strcat(", "strncat(", "sprintf(", "snprintf("]
         .iter()
-        .any(|pat| t.contains(pat));
+        .any(|pat| has_call_ident(t, pat));
     let is_do_while = t.starts_with("do")
         && t.contains("while")
         && t.bytes().filter(|&b| b == b'{').count() == t.bytes().filter(|&b| b == b'}').count();
@@ -1573,15 +1628,19 @@ fn should_expand_func_macro(ident: &str, fm: &FuncMacro, env: &MacroEnv<'_>) -> 
         if !t.contains('{') && !t.contains('}') {
             return true;
         }
-        // Also expand `do { ... } while (0)` statement-wrapper macros (e.g. `CLEAR_HASH(s)`)
-        // when braces are balanced and they invoke a known sink or another local macro.
-        if (t.starts_with("do") || t.starts_with('{'))
-            && t.bytes().filter(|&b| b == b'{').count() == t.bytes().filter(|&b| b == b'}').count()
-            && (["malloc(", "calloc(", "realloc(", "free(", "memcpy(", "memmove(", "memset(", "strcpy(", "strncpy(", "strcat(", "strncat(", "sprintf(", "snprintf("]
-                .iter()
-                .any(|pat| t.contains(pat))
-                || env.local_func.keys().any(|k| k != ident && t.contains(&format!("{}(", k)))
-                || env.local_obj.keys().any(|k| k != ident && t.contains(k.as_str()) && k.len() >= 4))
+        // Also expand `do { ... } while (0)` statement-wrapper macros (e.g. `CLEAR_HASH(s)`,
+        // `incr_len`) and balanced `{ ... }` unroll/block macros (e.g. `repeat16_incr(x)`).
+        let balanced_braces = t.bytes().filter(|&b| b == b'{').count()
+            == t.bytes().filter(|&b| b == b'}').count();
+        if balanced_braces
+            && ((t.starts_with('{') && t.ends_with('}') && t.len() <= 300)
+                || ((t.starts_with("do") || t.starts_with('{'))
+                    && (calls_std_sink_any
+                        || t.contains("return ")
+                        || t.contains("return;")
+                        || t.contains("goto ")
+                        || env.local_func.keys().any(|k| k != ident && t.contains(&format!("{}(", k)))
+                        || env.local_obj.keys().any(|k| k != ident && t.contains(k.as_str()) && k.len() >= 4))))
         {
             return true;
         }
@@ -1608,7 +1667,7 @@ fn expand_code_line(
 ) -> (String, usize, bool) {
     let (mut cur, mut total_exp, end_comment) = expand_code_line_once(line, in_block_comment, env);
     let mut pass = 0;
-    while total_exp > 0 && pass < 2 && cur.len() < 2048 {
+    while total_exp > 0 && pass < 2 && cur.len() < 4096 {
         let (next, n2, _) = expand_code_line_once(&cur, in_block_comment, env);
         if n2 == 0 || next == cur {
             break;
@@ -1701,7 +1760,18 @@ fn expand_code_line_once(
                         && !bt.starts_with("__attribute__")
                         && !bt.starts_with("__declspec")
                     {
-                        out.push_str(body);
+                        let cleaned = if let Some(attr_idx) = bt.find("__attribute__") {
+                            bt[..attr_idx].trim_end()
+                        } else if let Some(decl_idx) = bt.find("__declspec") {
+                            bt[..decl_idx].trim_end()
+                        } else {
+                            body
+                        };
+                        let norm = cleaned
+                            .replace("__inline__", "inline")
+                            .replace("__forceinline", "inline")
+                            .replace("__inline", "inline");
+                        out.push_str(&norm);
                     }
                     expanded_count += 1;
                     continue;
@@ -1846,6 +1916,11 @@ fn looks_like_xmacro_header(text: &str, env: &MacroEnv<'_>) -> bool {
         .take(3)
         .collect();
     if first_nonempty.first().is_some_and(|l| l.starts_with("#ifndef") || l.starts_with("#pragma once")) {
+        return false;
+    }
+    // Reject full C/C++ implementation headers (e.g., skipset.h) that contain includes,
+    // typedefs, or function return statements rather than pure X-Macro tables.
+    if text.contains("#include ") || text.contains("return ") || text.contains("typedef ") {
         return false;
     }
     for line in text.lines() {
