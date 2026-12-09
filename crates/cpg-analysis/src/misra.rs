@@ -1,5 +1,5 @@
 use cpg_core::algo::filter_nodes_by_kind;
-use cpg_core::{EdgeLayer, MmapGraph, NodeId, NodeKind};
+use cpg_core::{EdgeLayer, MmapGraph, NodeFlags, NodeId, NodeKind};
 use cpg_io::Finding;
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -23,10 +23,13 @@ pub fn run_misra_cert_rules(graph: &MmapGraph, tu_files: &[String]) -> MisraRepo
     let mut fn_adj: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
     let mut fn_nodes_set: FxHashSet<u32> = FxHashSet::default();
     let kinds = graph.node_kinds();
+    let flags = graph.node_flags();
 
     for i in 0..graph.num_nodes() {
         let k = kinds[i];
-        if k == NodeKind::FunctionDecl.as_u8() || k == NodeKind::MethodDecl.as_u8() {
+        if (k == NodeKind::FunctionDecl.as_u8() || k == NodeKind::MethodDecl.as_u8())
+            && (flags[i] & NodeFlags::IS_DEFINITION) != 0
+        {
             fn_nodes_set.insert(i as u32);
         }
     }
@@ -66,12 +69,23 @@ pub fn run_misra_cert_rules(graph: &MmapGraph, tu_files: &[String]) -> MisraRepo
 
     // Tarjan's SCC algorithm for MISRA-C-17.2 (direct & mutual recursion)
     let sccs = tarjan_scc(&fn_adj);
-    for comp in sccs {
+    for mut comp in sccs {
         let is_self_loop = comp.len() == 1
             && fn_adj
                 .get(&comp[0])
                 .is_some_and(|nbrs| nbrs.contains(&comp[0]));
         if comp.len() > 1 || is_self_loop {
+            // Canonical deterministic ordering so Clang and Fuzzy modes select
+            // the identical representative node for multi-function SCCs.
+            comp.sort_by(|&a, &b| {
+                let sa = spans[a as usize];
+                let sb = spans[b as usize];
+                let fa = tu_files.get(sa.file_id as usize).map(|s| s.as_str()).unwrap_or("");
+                let fb = tu_files.get(sb.file_id as usize).map(|s| s.as_str()).unwrap_or("");
+                let na = graph.symbol_str(syms[a as usize]);
+                let nb = graph.symbol_str(syms[b as usize]);
+                (fa, sa.start_byte, na).cmp(&(fb, sb.start_byte, nb))
+            });
             report.recursive_cycles += 1;
             let names: Vec<&str> = comp
                 .iter()

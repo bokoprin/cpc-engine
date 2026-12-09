@@ -706,11 +706,54 @@ pub fn run_ifds_taint(
     };
 
     let sol = solve_ifds(&prob, 200_000);
+    // Argument-position-aware sink policy:
+    // - Memory copy/fill sinks (`memcpy`/`memmove`/`memset`/`strncpy`/`strncat`) are security-critical
+    //   when the *length/size* argument (arg 2) is tainted, not merely when copying tainted payload bytes.
+    // - Format sinks require the *format string* argument to be tainted.
+    // - `free` is deallocation cleanup, not a taint-injection sink.
+    let sink_required_arg = |name: &str| -> Option<u16> {
+        match name {
+            "memcpy" | "memmove" | "memset" | "strncpy" | "strncat" | "bcopy" => Some(2),
+            "printf" | "vprintf" | "syslog" => Some(0),
+            "fprintf" | "sprintf" | "vsprintf" | "vfprintf" => Some(1),
+            "snprintf" | "vsnprintf" => Some(2),
+            "malloc" | "alloca" => Some(0),
+            "realloc" => Some(1),
+            _ => None,
+        }
+    };
     let mut traces = Vec::new();
     for (sink_nid, sink_name) in sinks {
+        if sink_name == "free" {
+            continue;
+        }
         if let Some(fs) = sol.reachable_facts.get(&sink_nid) {
-            if let Some(&first_fact) = fs.iter().next() {
-                let witness_nodes = sol.reconstruct_witness(sink_nid, first_fact, 24);
+            let matched_fact = if let Some(req_idx) = sink_required_arg(&sink_name) {
+                if let Some(args) = call_args_map.get(&sink_nid) {
+                    if let Some(&(_, arg_node, arg_fact)) = args.iter().find(|&&(i, _, _)| i == req_idx) {
+                        // Accept if either the specific argument node is tainted, or its variable fact reaches the sink
+                        let arg_node_tainted = sol
+                            .reachable_facts
+                            .get(&arg_node)
+                            .and_then(|afs| afs.iter().next().copied());
+                        if let Some(af) = arg_node_tainted {
+                            Some((arg_node, af))
+                        } else if arg_fact >= FACT_SYM_BASE && fs.contains(&arg_fact) {
+                            Some((sink_nid, arg_fact))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    fs.iter().next().copied().map(|f| (sink_nid, f))
+                }
+            } else {
+                fs.iter().next().copied().map(|f| (sink_nid, f))
+            };
+            if let Some((w_nid, fact)) = matched_fact {
+                let witness_nodes = sol.reconstruct_witness(w_nid, fact, 24);
                 traces.push(TaintFindingTrace {
                     sink_node: sink_nid,
                     sink_name,

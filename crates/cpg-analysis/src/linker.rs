@@ -74,7 +74,7 @@ pub fn link_whole_program(shards: &[TuShard], cfg: &AnalysisConfig, andersen: &A
     // -------------------------------------------------------------------------
     struct TuFnPart {
         tu_idx: usize,
-        defs: Vec<(String, u32, bool, bool, usize, Option<(String, String, bool)>)>,
+        defs: Vec<(String, u32, bool, bool, usize, Vec<String>, Option<(String, String, bool)>)>,
         params: Vec<(u32, Vec<u32>)>,
         returns: Vec<(u32, Vec<u32>)>,
     }
@@ -124,11 +124,22 @@ pub fn link_whole_program(shards: &[TuShard], cfg: &AnalysisConfig, andersen: &A
                     let gid = base + local_id as u32;
                     let is_def = (s.node_flags[local_id] & NodeFlags::IS_DEFINITION) != 0;
                     let is_static = (s.node_flags[local_id] & NodeFlags::IS_STATIC) != 0;
-                    let arity = local_params.get(&gid).map_or(0, |p| p.len());
+                    let param_types: Vec<String> = local_params
+                        .get(&gid)
+                        .map(|ps| {
+                            ps.iter()
+                                .map(|&pgid| {
+                                    let lid = (pgid - base) as usize;
+                                    normalize_overload_type(s.symbol_str(s.node_type[lid].0))
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let arity = param_types.len();
                     let usr_info = usr_by_node
                         .get(&(local_id as u32))
                         .map(|&(u, sc, us)| (u.to_string(), sc.to_string(), us));
-                    defs.push((name.to_string(), gid, is_def, is_static, arity, usr_info));
+                    defs.push((name.to_string(), gid, is_def, is_static, arity, param_types, usr_info));
                 }
             }
             TuFnPart {
@@ -144,6 +155,7 @@ pub fn link_whole_program(shards: &[TuShard], cfg: &AnalysisConfig, andersen: &A
     let mut fn_defs: FxHashMap<u32, u32> = FxHashMap::default();
     let mut static_fn_defs: FxHashMap<(usize, u32), u32> = FxHashMap::default();
     let mut overload_fn_defs: FxHashMap<(u32, usize), u32> = FxHashMap::default();
+    let mut overload_typed_defs: FxHashMap<(u32, usize), Vec<(u32, Vec<String>, bool)>> = FxHashMap::default();
     let mut usr_fn_defs: FxHashMap<u32, u32> = FxHashMap::default();
     let mut fn_params: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
     let mut fn_returns: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
@@ -157,7 +169,7 @@ pub fn link_whole_program(shards: &[TuShard], cfg: &AnalysisConfig, andersen: &A
             fn_returns.insert(k, v);
         }
         let t = part.tu_idx;
-        for (name, gid, is_def, is_static, arity, usr_info) in part.defs {
+        for (name, gid, is_def, is_static, arity, param_types, usr_info) in part.defs {
             fn_id_to_name.insert(gid, name.clone());
             let nid_sym = sym_pool.intern(&name);
             if let Some((usr, scoped, u_static)) = usr_info {
@@ -185,6 +197,10 @@ pub fn link_whole_program(shards: &[TuShard], cfg: &AnalysisConfig, andersen: &A
             if is_def || !overload_fn_defs.contains_key(&(nid_sym, arity)) {
                 overload_fn_defs.insert((nid_sym, arity), gid);
             }
+            overload_typed_defs
+                .entry((nid_sym, arity))
+                .or_default()
+                .push((gid, param_types.clone(), is_def));
             if is_def || !fn_defs.contains_key(&nid_sym) {
                 fn_defs.insert(nid_sym, gid);
             }
@@ -194,6 +210,10 @@ pub fn link_whole_program(shards: &[TuShard], cfg: &AnalysisConfig, andersen: &A
                     if is_def || !overload_fn_defs.contains_key(&(sid, arity)) {
                         overload_fn_defs.insert((sid, arity), gid);
                     }
+                    overload_typed_defs
+                        .entry((sid, arity))
+                        .or_default()
+                        .push((gid, param_types.clone(), is_def));
                     if is_def || !fn_defs.contains_key(&sid) {
                         fn_defs.insert(sid, gid);
                     }
@@ -202,12 +222,36 @@ pub fn link_whole_program(shards: &[TuShard], cfg: &AnalysisConfig, andersen: &A
         }
     }
 
-    let resolve_fn = |tu_idx: usize, callee_name: &str, arity: Option<usize>| -> Option<u32> {
+    let resolve_fn_typed = |tu_idx: usize, callee_name: &str, arity: Option<usize>, arg_types: Option<&[String]>| -> Option<u32> {
         let cid = sym_pool.get(callee_name)?;
         if let Some(&gid) = static_fn_defs.get(&(tu_idx, cid)) {
             return Some(gid);
         }
         if let Some(ar) = arity {
+            if let (Some(atypes), Some(cands)) = (arg_types, overload_typed_defs.get(&(cid, ar))) {
+                if cands.len() > 1 && atypes.iter().any(|t| !t.is_empty()) {
+                    let mut best: Option<(usize, bool, u32)> = None;
+                    for (gid, ptypes, is_def) in cands {
+                        let score = atypes
+                            .iter()
+                            .zip(ptypes.iter())
+                            .filter(|(a, p)| !a.is_empty() && !p.is_empty() && (a == p || p.ends_with(a.as_str()) || a.ends_with(p.as_str())))
+                            .count();
+                        let better = match best {
+                            None => true,
+                            Some((bs, bdef, _)) => score > bs || (score == bs && *is_def && !bdef),
+                        };
+                        if better {
+                            best = Some((score, *is_def, *gid));
+                        }
+                    }
+                    if let Some((score, _, gid)) = best {
+                        if score > 0 {
+                            return Some(gid);
+                        }
+                    }
+                }
+            }
             if let Some(&gid) = overload_fn_defs.get(&(cid, ar)) {
                 return Some(gid);
             }
@@ -216,6 +260,9 @@ pub fn link_whole_program(shards: &[TuShard], cfg: &AnalysisConfig, andersen: &A
             return Some(gid);
         }
         fn_defs.get(&cid).copied()
+    };
+    let resolve_fn = |tu_idx: usize, callee_name: &str, arity: Option<usize>| -> Option<u32> {
+        resolve_fn_typed(tu_idx, callee_name, arity, None)
     };
 
     // -------------------------------------------------------------------------
@@ -379,7 +426,18 @@ pub fn link_whole_program(shards: &[TuShard], cfg: &AnalysisConfig, andersen: &A
                 let arity = call_args_map.get(&cs.call_node).map(|v| v.len());
 
                 if cs.is_indirect == 0 {
-                    if let Some(target_fn) = resolve_fn(t, callee_name, arity) {
+                    let arg_types_opt: Option<Vec<String>> = call_args_map.get(&cs.call_node).map(|args| {
+                        let mut sorted = args.clone();
+                        sorted.sort_by_key(|&(idx, _)| idx);
+                        sorted
+                            .iter()
+                            .map(|&(_, arg_gid)| {
+                                let lid = (arg_gid - base) as usize;
+                                normalize_overload_type(s.symbol_str(s.node_type[lid].0))
+                            })
+                            .collect()
+                    });
+                    if let Some(target_fn) = resolve_fn_typed(t, callee_name, arity, arg_types_opt.as_deref()) {
                         part.calls.push((call_gid, target_fn));
                         if let Some(params) = fn_params.get(&target_fn) {
                             if let Some(actual_args) = call_args_map.get(&cs.call_node) {
@@ -860,4 +918,16 @@ fn get_arg_key(s: &TuShard, cs: &CallSiteMeta, idx: usize) -> String {
         return format!("INT:{}", v);
     }
     String::new()
+}
+
+
+fn normalize_overload_type(ty: &str) -> String {
+    ty.replace("const ", "")
+        .replace("volatile ", "")
+        .replace("struct ", "")
+        .replace("class ", "")
+        .replace('&', "")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
 }

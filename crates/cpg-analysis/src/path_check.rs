@@ -243,6 +243,8 @@ fn analyze_tu_path_sensitive(
             .cloned()
             .unwrap_or_default();
         let mut nonnull_reassigned_vars: FxHashSet<&str> = FxHashSet::default();
+        let mut reported_null_deref_vars: FxHashSet<&str> = FxHashSet::default();
+        let mut reported_div_zero_vars: FxHashSet<&str> = FxHashSet::default();
         let mut raii_managed_vars: FxHashSet<&str> = FxHashSet::default();
         let scoped_fn_name = scoped_fn_by_id
             .get(&fn_id)
@@ -505,7 +507,7 @@ fn analyze_tu_path_sensitive(
                                     report.z3_smt_verified += 1;
                                     report.abstract_interp_suppressed += 1;
                                 }
-                            } else {
+                            } else if reported_null_deref_vars.insert(v) {
                                 report.null_deref_findings += 1;
                                 report.findings.push(
                                     Finding::new(
@@ -577,7 +579,7 @@ fn analyze_tu_path_sensitive(
                             if zone_smt_safe || bitmask_safe {
                                 report.z3_smt_verified += 1;
                             }
-                        } else {
+                        } else if reported_div_zero_vars.insert(v) {
                             report.div_zero_findings += 1;
                             report.findings.push(
                                 Finding::new(
@@ -618,10 +620,15 @@ fn analyze_tu_path_sensitive(
                 }
                 let mut out_map = in_freed.get(&u).cloned().unwrap_or_default();
 
-                // Strong kill: reassignment revives pointer (and clears direct var)
+                // Strong kill: reassignment revives pointer AND clears member paths rooted at `v` (`v->*`, `v.*`)
                 if let Some(reassigned) = cfg_reassigns.get(&u) {
                     for &v in reassigned {
                         out_map.remove(v);
+                        out_map.retain(|k, _| {
+                            !(k.starts_with(v)
+                                && (k.as_bytes().get(v.len()) == Some(&b'.')
+                                    || k[v.len()..].starts_with("->")))
+                        });
                     }
                 }
                 // Gen: free(v) marks v AND its scoped Andersen aliases (same function scope) as Freed
@@ -670,11 +677,26 @@ fn analyze_tu_path_sensitive(
                 }
             }
 
+            let all_reassigned_in_fn: FxHashSet<&str> = cfg_reassigns
+                .values()
+                .flat_map(|vs| vs.iter().copied())
+                .collect();
+            let var_or_base_reassigned = |var: &str| -> bool {
+                if all_reassigned_in_fn.contains(var) {
+                    return true;
+                }
+                let base = var.split("->").next().unwrap_or(var).split('.').next().unwrap_or(var);
+                !base.is_empty() && all_reassigned_in_fn.contains(base)
+            };
             let mut reported_uaf: FxHashSet<(u32, &str)> = FxHashSet::default();
             for (&cfg_u, frees) in &cfg_frees {
                 if let Some(incoming) = in_freed.get(&cfg_u) {
                     for &(v, orig_nid) in frees {
                         if let Some(&first_free_nid) = incoming.get(v) {
+                            // Loop traversal (`for (p = head; p; p = next) free(p);`) frees distinct objects each iteration
+                            if first_free_nid == orig_nid && var_or_base_reassigned(v) {
+                                continue;
+                            }
                             if reported_uaf.insert((orig_nid, v)) {
                                 let sp = s.node_span[orig_nid as usize];
                                 let fsp = s.node_span[first_free_nid as usize];
@@ -711,11 +733,12 @@ fn analyze_tu_path_sensitive(
                     }
                 }
             }
+            let mut reported_uaf_var: FxHashSet<&str> = FxHashSet::default();
             for (&cfg_u, derefs) in &cfg_derefs {
                 if let Some(incoming) = in_freed.get(&cfg_u) {
                     for &(v, orig_nid, _) in derefs {
                         if let Some(&free_nid) = incoming.get(v) {
-                            if reported_uaf.insert((orig_nid, v)) {
+                            if reported_uaf.insert((orig_nid, v)) && reported_uaf_var.insert(v) {
                                 let sp = s.node_span[orig_nid as usize];
                                 let fsp = s.node_span[free_nid as usize];
                                 report.uaf_double_free_findings += 1;

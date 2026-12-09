@@ -16,7 +16,7 @@ use cpg_fuzzy::FuzzyExtractor;
 use cpg_core::algo::{count_nodes_by_kind, filter_nodes_by_kind};
 use cpg_core::{EdgeLayer, MmapGraph, NodeFlags, NodeKind, SimdLevel};
 use cpg_io::{
-    export_dot, export_findings_sarif_parallel, export_flatgraph_v4, export_interactive_webui,
+    dedup_findings, export_dot, export_findings_sarif_with_root, export_flatgraph_v4, export_interactive_webui,
     export_mermaid, export_neo4j_csv_parallel, export_nodes_ndjson_parallel, export_nodes_tsv_parallel, generate_libfuzzer_harness, verify_flatgraph_v4,
 };
 use cpg_query::{execute_datalog, execute_query};
@@ -388,17 +388,19 @@ fn main() -> Result<()> {
         cmd.arguments.extend(dialect_flags.iter().cloned());
     }
 
-    let tu_file_names: Vec<String> = commands
-        .iter()
-        .map(|c| {
-            c.file
-                .file_name()
-                .map(|f| f.to_string_lossy().to_string())
-                .unwrap_or_else(|| c.file.display().to_string())
-        })
-        .collect();
+    let rel_tu_uri = |p: &Path| -> String {
+        p.strip_prefix(&project_dir)
+            .map(|r| r.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_else(|_| {
+                p.file_name()
+                    .map(|f| f.to_string_lossy().to_string())
+                    .unwrap_or_else(|| p.display().to_string())
+            })
+    };
 
-    println!("=== CPG-Engine v0.7 Full Analysis ===");
+    let tu_file_names: Vec<String> = commands.iter().map(|c| rel_tu_uri(&c.file)).collect();
+
+    println!("=== CPG-Engine v1.0 Full Analysis ===");
     println!(
         "Project: {} | TUs: {} | SIMD: {} | Dialect: {:?}",
         project_dir.display(),
@@ -433,11 +435,7 @@ fn main() -> Result<()> {
                 }
                 h_args.extend(extra_flags.iter().cloned());
                 h_args.extend(dialect_flags.iter().cloned());
-                let fname = h
-                    .file_name()
-                    .map(|f| f.to_string_lossy().to_string())
-                    .unwrap_or_else(|| h.display().to_string());
-                tu_file_names.push(fname);
+                tu_file_names.push(rel_tu_uri(&h));
                 commands.push(CompileCommand {
                     directory: project_dir.clone(),
                     file: h,
@@ -587,11 +585,12 @@ fn main() -> Result<()> {
         audit.taint_paths_found,
     );
 
-    // Combine all findings into unified SARIF 2.1.0 list
+    // Combine all findings into unified deduplicated SARIF 2.1.0 list
     let mut all_findings = audit.findings;
     all_findings.extend(path_rep.findings);
     all_findings.extend(conc_rep.findings);
     all_findings.extend(misra_rep.findings);
+    all_findings = dedup_findings(all_findings);
 
     if let Some(ref bpath) = baseline_path {
         let diff = diff_against_baseline(bpath, &all_findings)?;
@@ -601,9 +600,10 @@ fn main() -> Result<()> {
             diff.persisting_count,
             diff.resolved_count
         );
-        let _ = export_findings_sarif_parallel(
+        let _ = export_findings_sarif_with_root(
             "cpg-engine",
             &diff.new_findings,
+            Some(&project_dir),
             out_dir.join("new_findings.sarif"),
         )?;
     }
@@ -648,7 +648,7 @@ fn main() -> Result<()> {
     let t_exp = Instant::now();
     let _ = export_nodes_tsv_parallel(&graph, &fn_nodes, out_dir.join("functions.tsv"))?;
     let _ = export_nodes_ndjson_parallel(&graph, &call_nodes, out_dir.join("calls.ndjson"))?;
-    let _ = export_findings_sarif_parallel("cpg-engine", &all_findings, out_dir.join("findings.sarif"))?;
+    let _ = export_findings_sarif_with_root("cpg-engine", &all_findings, Some(&project_dir), out_dir.join("findings.sarif"))?;
     let mmd_edges = export_mermaid(&graph, out_dir.join("graph.mmd"), 200)?;
     let dot_edges = export_dot(&graph, out_dir.join("graph.dot"), 500)?;
     let neo4j_stats = export_neo4j_csv_parallel(&graph, out_dir.join("neo4j"))?;

@@ -741,6 +741,35 @@ pub fn run_concurrency_analysis(
         if accessing_tasks.len() < 2 {
             continue;
         }
+        // In multi-target repositories (`main_tu_count > 1`, e.g., dozens of independent firmware/example binaries),
+        // two tasks can only race if they belong to the same target directory (same executable/firmware image).
+        if main_tu_count > 1 {
+            let target_dir = |tu_idx: usize| -> &str {
+                let u = tu_files.get(tu_idx).map(|x| x.as_str()).unwrap_or("");
+                match u.rfind('/') {
+                    Some(pos) => &u[..pos],
+                    None => "",
+                }
+            };
+            let mut dir_to_tasks: FxHashMap<&str, FxHashSet<&str>> = FxHashMap::default();
+            for &nt in &non_main_tasks {
+                if let Some(tus) = task_tus.get(nt) {
+                    for &tu in tus {
+                        dir_to_tasks.entry(target_dir(tu)).or_default().insert(nt);
+                    }
+                }
+            }
+            for &mtu in &main_tus_seen {
+                let md = target_dir(mtu);
+                if dir_to_tasks.contains_key(md) {
+                    dir_to_tasks.entry(md).or_default().insert("main");
+                }
+            }
+            let same_target_pair = dir_to_tasks.values().any(|ts| ts.len() >= 2);
+            if !same_target_pair {
+                continue;
+            }
+        }
 
         let mut common_locks: Option<FxHashSet<String>> = None;
         for (fn_name, _, _, _, _, tu_idx, acc_nid) in accs {

@@ -76,11 +76,14 @@ pub fn run_audit_with_ifds(
             findings.push(
                 Finding::new(
                     rule_id,
-                    format!(
-                        "Audit sink call `{}` (type: {})",
-                        name,
-                        graph.symbol_str(types[nid.0 as usize])
-                    ),
+                    {
+                        let ty_str = graph.symbol_str(types[nid.0 as usize]);
+                        if ty_str.is_empty() {
+                            format!("Audit sink call `{}`", name)
+                        } else {
+                            format!("Audit sink call `{}` (type: {})", name, ty_str)
+                        }
+                    },
                     file_uri,
                     sp.start_byte,
                     sp.len,

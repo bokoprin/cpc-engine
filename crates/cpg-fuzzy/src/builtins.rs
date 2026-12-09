@@ -58,6 +58,23 @@ pub fn seed_builtins(pk: &mut ProjectKnowledge) {
             .or_insert_with(|| target.to_string());
     }
 
+    // 1b. Standard C / POSIX non-zero integer macro constants
+    let int_consts: [(&str, i64); 10] = [
+        ("_NFDBITS", 64),
+        ("NFDBITS", 64),
+        ("FD_SETSIZE", 1024),
+        ("RAND_MAX", 2147483647),
+        ("CHAR_BIT", 8),
+        ("BUFSIZ", 8192),
+        ("PATH_MAX", 4096),
+        ("CLOCKS_PER_SEC", 1000000),
+        ("INT_MAX", 2147483647),
+        ("UINT_MAX", 4294967295),
+    ];
+    for (name, val) in int_consts {
+        pk.int_consts.entry(name.to_string()).or_insert(val);
+    }
+
     // 2. Standard C / POSIX function return types
     let func_rets = [
         ("malloc", "void*"),

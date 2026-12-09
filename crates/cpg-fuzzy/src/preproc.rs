@@ -227,11 +227,17 @@ pub fn parse_c_int(s: &str) -> Option<i64> {
         return None;
     }
     if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
-        i64::from_str_radix(hex, 16).ok()
+        i64::from_str_radix(hex, 16)
+            .ok()
+            .or_else(|| u64::from_str_radix(hex, 16).ok().map(|u| u as i64))
     } else if let Some(bin) = t.strip_prefix("0b").or_else(|| t.strip_prefix("0B")) {
-        i64::from_str_radix(bin, 2).ok()
+        i64::from_str_radix(bin, 2)
+            .ok()
+            .or_else(|| u64::from_str_radix(bin, 2).ok().map(|u| u as i64))
     } else {
-        t.parse::<i64>().ok()
+        t.parse::<i64>()
+            .ok()
+            .or_else(|| t.parse::<u64>().ok().map(|u| u as i64))
     }
 }
 
@@ -774,13 +780,44 @@ impl<'a> MacroEnv<'a> {
         local_obj.insert("__STDC_VERSION__".into(), "201112L".into());
         local_obj.insert("__GNUC__".into(), "12".into());
         local_obj.insert("__GNUC_MINOR__".into(), "0".into());
+        local_obj.insert("__ORDER_LITTLE_ENDIAN__".into(), "1234".into());
+        local_obj.insert("__ORDER_BIG_ENDIAN__".into(), "4321".into());
+        local_obj.insert("__BYTE_ORDER__".into(), "1234".into());
+        local_obj.insert("__CHAR_BIT__".into(), "8".into());
+        local_obj.insert("CHAR_BIT".into(), "8".into());
+        local_obj.insert("__SIZEOF_INT__".into(), "4".into());
+        local_obj.insert("__SIZEOF_SHORT__".into(), "2".into());
+        local_obj.insert("__SIZEOF_LONG_LONG__".into(), "8".into());
+        local_obj.insert("__SIZEOF_SIZE_T__".into(), "8".into());
+        local_obj.insert("SHRT_MAX".into(), "32767".into());
+        local_obj.insert("USHRT_MAX".into(), "65535".into());
+        local_obj.insert("INT_MAX".into(), "2147483647".into());
+        local_obj.insert("UINT_MAX".into(), "4294967295".into());
+        local_obj.insert("LLONG_MAX".into(), "9223372036854775807".into());
+        local_obj.insert("ULLONG_MAX".into(), "18446744073709551615".into());
         match abi {
             crate::type_resolver::TargetAbi::Lp64 => {
                 local_obj.insert("__LP64__".into(), "1".into());
                 local_obj.insert("__x86_64__".into(), "1".into());
+                local_obj.insert("__amd64__".into(), "1".into());
                 local_obj.insert("__linux__".into(), "1".into());
                 local_obj.insert("__unix__".into(), "1".into());
                 local_obj.insert("unix".into(), "1".into());
+                local_obj.insert("__SIZEOF_LONG__".into(), "8".into());
+                local_obj.insert("__SIZEOF_POINTER__".into(), "8".into());
+                local_obj.insert("LONG_MAX".into(), "9223372036854775807".into());
+                local_obj.insert("ULONG_MAX".into(), "18446744073709551615".into());
+                local_obj.insert("SIZE_MAX".into(), "18446744073709551615".into());
+                // Standard POSIX <fcntl.h>/<unistd.h>/<stdio.h> feature macros on Linux LP64
+                for (k, v) in [
+                    ("O_RDONLY", "0"), ("O_WRONLY", "1"), ("O_RDWR", "2"),
+                    ("O_CREAT", "64"), ("O_EXCL", "128"), ("O_TRUNC", "512"),
+                    ("O_APPEND", "1024"), ("O_NONBLOCK", "2048"),
+                    ("SEEK_SET", "0"), ("SEEK_CUR", "1"), ("SEEK_END", "2"),
+                    ("STDIN_FILENO", "0"), ("STDOUT_FILENO", "1"), ("STDERR_FILENO", "2"),
+                ] {
+                    local_obj.insert(k.into(), v.into());
+                }
             }
             crate::type_resolver::TargetAbi::Ilp32 => {
                 local_obj.insert("__ILP32__".into(), "1".into());
@@ -839,7 +876,14 @@ impl<'a> MacroEnv<'a> {
 
     #[inline]
     fn is_defined(&self, name: &str) -> bool {
-        !name.is_empty() && (self.get_obj(name).is_some() || self.get_func(name).is_some())
+        // Strict TU-local visibility for `#ifdef`/`defined(...)`: only target
+        // predefined macros, CLI `-D` flags, and macros `#define`d in this TU
+        // or its `#include`d headers are considered defined. Falling back to
+        // project-wide `base_obj`/`base_func` leaks macros from other TUs or
+        // inactive `#ifdef` branches (e.g. `NO_MEMCPY`, `ASMINF`, `Z_REG32`).
+        !name.is_empty()
+            && !self.undefs.contains(name)
+            && (self.local_obj.contains_key(name) || self.local_func.contains_key(name))
     }
 
     #[inline]
@@ -1158,6 +1202,29 @@ pub fn preprocess_source_for_tu_with_includes(
             continue;
         }
 
+        // C/C++ Phase-2 line splicing for non-comment lines ending with `\` (e.g., multi-line string literals)
+        if !in_block_comment && line.trim_end().ends_with('\\') && i + 1 < raw_lines.len() {
+            let mut joined = line.trim_end().trim_end_matches('\\').to_string();
+            let mut extra = 0usize;
+            while i + 1 + extra < raw_lines.len() {
+                extra += 1;
+                let nxt = raw_lines[i + extra];
+                if nxt.trim_end().ends_with('\\') && i + 1 + extra < raw_lines.len() {
+                    joined.push_str(nxt.trim_end().trim_end_matches('\\'));
+                } else {
+                    joined.push_str(nxt);
+                    break;
+                }
+            }
+            active_lines += 1 + extra;
+            let (expanded, n_exp, next_comment) = expand_code_line(&joined, in_block_comment, &env);
+            in_block_comment = next_comment;
+            macros_expanded += n_exp;
+            out_lines.push(expanded);
+            emit_blank_lines(&mut out_lines, extra);
+            i += 1 + extra;
+            continue;
+        }
         active_lines += 1;
         let (expanded, n_exp, next_comment) = expand_code_line(line, in_block_comment, &env);
         in_block_comment = next_comment;
@@ -1294,7 +1361,7 @@ fn resolve_defined_ops(expr: &str, env: &MacroEnv<'_>) -> String {
 }
 
 fn eval_pp_int_expr(raw: &str, env: &MacroEnv<'_>, depth: usize) -> Option<i64> {
-    if depth > 12 {
+    if depth > 64 {
         return Some(0);
     }
     let mut s = raw.trim();
@@ -1464,11 +1531,16 @@ fn should_expand_obj_macro(ident: &str, body: &str, env: &MacroEnv<'_>) -> bool 
     ) {
         return true;
     }
-    // Expand single-identifier function aliases defined in this TU (e.g., `#define internal_malloc malloc`)
+    // Expand single-identifier function aliases (TU-local or header-defined, e.g., `#define zmemcpy memcpy`)
     if !t.is_empty()
-        && env.local_obj.contains_key(ident)
+        && t != ident
         && t.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-        && env.is_known_func(t)
+        && (env.is_known_func(t)
+            || matches!(
+                t,
+                "malloc" | "calloc" | "realloc" | "free" | "memcpy" | "memmove" | "memset"
+                    | "strcpy" | "strncpy" | "strcat" | "strncat" | "sprintf" | "snprintf"
+            ))
     {
         return true;
     }
@@ -1477,7 +1549,18 @@ fn should_expand_obj_macro(ident: &str, body: &str, env: &MacroEnv<'_>) -> bool 
 
 fn should_expand_func_macro(ident: &str, fm: &FuncMacro, env: &MacroEnv<'_>) -> bool {
     let t = fm.body.trim();
-    if t.len() > 240 {
+    let calls_std_sink_any = ["malloc(", "calloc(", "realloc(", "free(", "memcpy(", "memmove(", "memset(", "strcpy(", "strncpy(", "strcat(", "strncat(", "sprintf(", "snprintf("]
+        .iter()
+        .any(|pat| t.contains(pat));
+    let is_do_while = t.starts_with("do")
+        && t.contains("while")
+        && t.bytes().filter(|&b| b == b'{').count() == t.bytes().filter(|&b| b == b'}').count();
+    let max_len = if calls_std_sink_any && is_do_while && env.local_func.contains_key(ident) {
+        1200
+    } else {
+        240
+    };
+    if t.len() > max_len {
         return false;
     }
     // Expand TU-local function-like macros (e.g., X-Macros `X(a, b)` or local wrappers)
@@ -1486,8 +1569,22 @@ fn should_expand_func_macro(ident: &str, fm: &FuncMacro, env: &MacroEnv<'_>) -> 
     if upper.contains("ASSERT") {
         return false;
     }
-    if env.local_func.contains_key(ident) && !t.contains('{') && !t.contains('}') {
-        return true;
+    if env.local_func.contains_key(ident) {
+        if !t.contains('{') && !t.contains('}') {
+            return true;
+        }
+        // Also expand `do { ... } while (0)` statement-wrapper macros (e.g. `CLEAR_HASH(s)`)
+        // when braces are balanced and they invoke a known sink or another local macro.
+        if (t.starts_with("do") || t.starts_with('{'))
+            && t.bytes().filter(|&b| b == b'{').count() == t.bytes().filter(|&b| b == b'}').count()
+            && (["malloc(", "calloc(", "realloc(", "free(", "memcpy(", "memmove(", "memset(", "strcpy(", "strncpy(", "strcat(", "strncat(", "sprintf(", "snprintf("]
+                .iter()
+                .any(|pat| t.contains(pat))
+                || env.local_func.keys().any(|k| k != ident && t.contains(&format!("{}(", k)))
+                || env.local_obj.keys().any(|k| k != ident && t.contains(k.as_str()) && k.len() >= 4))
+        {
+            return true;
+        }
     }
     if t.starts_with("for (") || t.starts_with("for(") || t.starts_with("while (") || t.starts_with("while(") {
         return !t.contains('{') && !t.contains('}');
@@ -1495,12 +1592,35 @@ fn should_expand_func_macro(ident: &str, fm: &FuncMacro, env: &MacroEnv<'_>) -> 
     if t.contains(';') || t.contains('{') || t.contains('}') {
         return false;
     }
+    let calls_std_sink = ["malloc(", "calloc(", "realloc(", "free(", "memcpy(", "memmove(", "memset(", "strcpy(", "strncpy(", "strcat(", "strncat(", "sprintf(", "snprintf("]
+        .iter()
+        .any(|pat| t.contains(pat));
     t.is_empty()
         || t.contains("##")
+        || calls_std_sink
         || fm.params.iter().any(|p| t == p || t == format!("({})", p) || t.contains("extern") || t.contains("static"))
 }
 
 fn expand_code_line(
+    line: &str,
+    in_block_comment: bool,
+    env: &MacroEnv<'_>,
+) -> (String, usize, bool) {
+    let (mut cur, mut total_exp, end_comment) = expand_code_line_once(line, in_block_comment, env);
+    let mut pass = 0;
+    while total_exp > 0 && pass < 2 && cur.len() < 2048 {
+        let (next, n2, _) = expand_code_line_once(&cur, in_block_comment, env);
+        if n2 == 0 || next == cur {
+            break;
+        }
+        cur = next;
+        total_exp += n2;
+        pass += 1;
+    }
+    (cur, total_exp, end_comment)
+}
+
+fn expand_code_line_once(
     line: &str,
     mut in_block_comment: bool,
     env: &MacroEnv<'_>,

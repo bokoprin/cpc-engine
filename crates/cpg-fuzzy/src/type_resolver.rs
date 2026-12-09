@@ -509,6 +509,21 @@ pub fn canonical_callee_name(
     var_types: &FxHashMap<String, String>,
     knowledge: &ProjectKnowledge,
 ) -> String {
+    let raw_t = raw.trim();
+    // Handle C++ casts on receiver: `const_cast<const XMLNode*>(this)->FirstChildElement`
+    if let Some((lhs, rhs)) = raw_t.rsplit_once("->") {
+        let method = rhs.trim();
+        let lhs_t = lhs.trim().trim_start_matches('(').trim_end_matches(')').trim();
+        if let Some(lt) = lhs_t.find('<') {
+            if let Some(gt) = lhs_t[lt + 1..].find('>') {
+                let cast_ty = clean_type_name(&lhs_t[lt + 1..lt + 1 + gt]);
+                if !cast_ty.is_empty() && !method.is_empty() {
+                    return format!("{}::{}", cast_ty, method);
+                }
+            }
+        }
+    }
+
     let s = raw
         .trim()
         .trim_start_matches("(*")

@@ -424,10 +424,33 @@ static bool is_func_ref(const Expr* E, std::string& out_name) {
     return false;
 }
 
+static bool is_noreturn_call_expr(const Expr* ex) {
+    if (!ex) return false;
+    ex = ex->IgnoreImplicit()->IgnoreParens();
+    if (const auto* ewc = dyn_cast<ExprWithCleanups>(ex)) {
+        ex = ewc->getSubExpr()->IgnoreImplicit()->IgnoreParens();
+    }
+    if (const auto* ce = dyn_cast<CallExpr>(ex)) {
+        if (const FunctionDecl* callee = ce->getDirectCallee()) {
+            if (callee->isNoReturn()) return true;
+            std::string name = callee->getNameAsString();
+            if (name == "exit" || name == "_exit" || name == "_Exit" ||
+                name == "abort" || name == "quick_exit" || name == "thrd_exit" ||
+                name == "__assert_fail" || name == "longjmp" || name == "siglongjmp") {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 static bool stmt_definitely_exits(const Stmt* st) {
     if (!st) return false;
     if (isa<ReturnStmt>(st) || isa<GotoStmt>(st) || isa<BreakStmt>(st) || isa<ContinueStmt>(st)) {
         return true;
+    }
+    if (const auto* ex = dyn_cast<Expr>(st)) {
+        if (is_noreturn_call_expr(ex)) return true;
     }
     if (const auto* cs = dyn_cast<CompoundStmt>(st)) {
         if (!cs->body_empty()) {
@@ -949,6 +972,9 @@ class CpgExtractorVisitor {
             if (nid != SYM_NONE) {
                 connect_cfg(prev_cfg, nid);
                 if (cdg_ctrl != SYM_NONE) S.edges_cdg.emplace_back(cdg_ctrl, nid);
+                if (is_noreturn_call_expr(ex)) {
+                    return {}; // Terminates CFG path on noreturn call (e.g. exit/abort)
+                }
                 return {nid};
             }
             return prev_cfg;
@@ -1392,6 +1418,9 @@ class CpgExtractorVisitor {
         }
 
         if (const auto* fd = dyn_cast<FunctionDecl>(D)) {
+            if (!SM.isInMainFile(SM.getExpansionLoc(fd->getLocation()))) {
+                return SYM_NONE;
+            }
             bool is_method = isa<CXXMethodDecl>(fd);
             bool is_static_fn = (fd->getStorageClass() == SC_Static);
             if (fd->isThisDeclarationADefinition()) flags |= NF_IS_DEFINITION;
@@ -1459,6 +1488,9 @@ class CpgExtractorVisitor {
         }
 
         if (const auto* vd = dyn_cast<VarDecl>(D)) {
+            if (current_fn == SYM_NONE && !SM.isInMainFile(SM.getExpansionLoc(vd->getLocation()))) {
+                return SYM_NONE;
+            }
             if (vd->hasGlobalStorage()) flags |= NF_IS_GLOBAL;
             bool is_static_var = (vd->getStorageClass() == SC_Static);
             if (is_static_var) flags |= NF_IS_STATIC;

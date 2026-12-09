@@ -37,6 +37,26 @@ impl FuzzyExtractor {
         let files: Vec<_> = commands.iter().map(|c| c.file.clone()).collect();
         let mut pk = ProjectKnowledge::scan_project(root, &files);
         builtins::seed_builtins(&mut pk);
+        // Apply CLI/compile_commands -D defines into ProjectKnowledge
+        for cmd in commands {
+            let mut it = cmd.arguments.iter();
+            while let Some(arg) = it.next() {
+                let def_str = if arg == "-D" {
+                    it.next().map(|x| x.as_str())
+                } else {
+                    arg.strip_prefix("-D")
+                };
+                if let Some(d) = def_str {
+                    if !d.is_empty() {
+                        let (k, v) = d.split_once('=').unwrap_or((d, "1"));
+                        pk.macros.insert(k.to_string(), v.to_string());
+                        if let Some(iv) = pk.eval_const(v) {
+                            pk.int_consts.insert(k.to_string(), iv);
+                        }
+                    }
+                }
+            }
+        }
         // Quick pass to collect function definition names across all TUs for accurate fn-ptr detection
         let fn_sets: Vec<FxHashSet<String>> = files
             .par_iter()
@@ -65,7 +85,7 @@ impl FuzzyExtractor {
             .enumerate()
             .map(|(idx, cmd)| -> Result<(TuShard, bool)> {
                 let mut fcmd = cmd.clone();
-                fcmd.arguments.push("__cpg_fuzzy_v3__".to_string());
+                fcmd.arguments.push("__cpg_fuzzy_v13__".to_string());
                 let digest = TuCache::hash_tu(&fcmd)?;
                 if let Some(cached) = cache.load(&digest)? {
                     return Ok((cached, true));
@@ -168,8 +188,24 @@ impl TuExtractor for FuzzyExtractor {
         let est_nodes = (src_bytes.len() / 24).max(256);
         let mut builder = TuShardBuilder::with_capacity(tu_name.clone(), est_nodes, est_nodes * 2);
 
+        let mut raw_line_starts: Vec<u32> = Vec::with_capacity(raw_bytes.len() / 40 + 1);
+        let mut raw_line_lens: Vec<u32> = Vec::with_capacity(raw_bytes.len() / 40 + 1);
+        let mut line_start = 0u32;
+        for (idx, &b) in raw_bytes.iter().enumerate() {
+            if b == b'\n' {
+                raw_line_starts.push(line_start);
+                raw_line_lens.push((idx as u32).saturating_sub(line_start));
+                line_start = (idx as u32) + 1;
+            }
+        }
+        raw_line_starts.push(line_start);
+        raw_line_lens.push((raw_bytes.len() as u32).saturating_sub(line_start));
+
         let mut ctx = FuzzyLowerCtx {
             src: &src_bytes,
+            raw_line_starts,
+            raw_line_lens,
+            raw_len: raw_bytes.len() as u32,
             tu_name: tu_name.clone(),
             tu_file_id: tu_index as u32,
             knowledge: &self.knowledge,
@@ -264,6 +300,9 @@ impl TuExtractor for FuzzyExtractor {
 
 struct FuzzyLowerCtx<'a> {
     src: &'a [u8],
+    raw_line_starts: Vec<u32>,
+    raw_line_lens: Vec<u32>,
+    raw_len: u32,
     tu_name: String,
     tu_file_id: u32,
     knowledge: &'a ProjectKnowledge,
@@ -280,7 +319,7 @@ struct FuzzyLowerCtx<'a> {
     active_null_guards: FxHashSet<String>,
     active_bounds_guards: FxHashSet<String>,
     pending_calls: Vec<(NodeId, String)>,
-    raii_scopes: Vec<Vec<(u32, u32, u8)>>,
+    raii_scopes: Vec<Vec<(u32, u32, u8, String, Option<u32>)>>,
     current_record: Option<String>,
     current_record_bases: Vec<String>,
 }
@@ -293,10 +332,19 @@ impl<'a> FuzzyLowerCtx<'a> {
 
     #[inline]
     fn span(&self, n: Node<'_>) -> Span {
+        let sp = n.start_position();
+        let start_byte = if sp.row < self.raw_line_starts.len() {
+            let ls = self.raw_line_starts[sp.row];
+            let ll = self.raw_line_lens[sp.row];
+            ls.saturating_add((sp.column as u32).min(ll))
+        } else {
+            (n.start_byte() as u32).min(self.raw_len)
+        };
+        let len = (n.end_byte().saturating_sub(n.start_byte())) as u32;
         Span {
             file_id: self.tu_file_id,
-            start_byte: n.start_byte() as u32,
-            len: (n.end_byte().saturating_sub(n.start_byte())) as u32,
+            start_byte,
+            len,
         }
     }
 
@@ -553,7 +601,7 @@ impl<'a> FuzzyLowerCtx<'a> {
                     .count()
             })
             .unwrap_or(0);
-        let scoped_fn = if is_static_fn {
+        let scoped_fn = if is_static_fn || fn_name == "main" {
             format!("{}::{}", self.tu_name, fn_name)
         } else if fn_name.contains("::") {
             format!("{}#{}", fn_name, param_arity)
@@ -694,7 +742,15 @@ impl<'a> FuzzyLowerCtx<'a> {
                     | "array_declarator"
                     | "function_declarator"
             ) {
-                if ch.kind() == "function_declarator" {
+                let is_cpp_ctor_decl = !is_global
+                    && ch.kind() == "function_declarator"
+                    && (classify_raii_kind(ty_str) != 0
+                        || self
+                            .knowledge
+                            .record_layouts
+                            .get(&clean_ty)
+                            .is_some_and(|r| r.has_dtor));
+                if ch.kind() == "function_declarator" && !is_cpp_ctor_decl {
                     let fname = extract_declarator_name(ch, self.src);
                     if !fname.is_empty() {
                         let fsym = self.b.intern(&fname);
@@ -761,8 +817,38 @@ impl<'a> FuzzyLowerCtx<'a> {
                             .get(&clean_ty)
                             .is_some_and(|r| r.has_dtor);
                     if has_dtor {
+                        let mut lock_sym_opt: Option<u32> = None;
+                        if rk == 2 {
+                            let decl_txt = self.text(ch);
+                            if let Some(lp) = decl_txt.find('(') {
+                                if let Some(rp) = decl_txt[lp + 1..].find(')') {
+                                    let inner = decl_txt[lp + 1..lp + 1 + rp]
+                                        .split(',')
+                                        .next()
+                                        .unwrap_or("")
+                                        .trim()
+                                        .trim_start_matches('&')
+                                        .trim();
+                                    if !inner.is_empty() {
+                                        let lsym = self.b.intern(inner).0;
+                                        lock_sym_opt = Some(lsym);
+                                        let seq = self.lock_seq;
+                                        self.lock_seq += 1;
+                                        self.b.add_lock_event(LockEventMeta {
+                                            node_id: vnid.0,
+                                            enclosing_fn: self.current_fn,
+                                            lock_sym: lsym,
+                                            api_sym: tysym.0,
+                                            seq_order: seq,
+                                            is_unlock: 0,
+                                            _pad: [0; 3],
+                                        });
+                                    }
+                                }
+                            }
+                        }
                         if let Some(scope) = self.raii_scopes.last_mut() {
-                            scope.push((vsym.0, tysym.0, rk));
+                            scope.push((vsym.0, tysym.0, rk, clean_ty.clone(), lock_sym_opt));
                         }
                     }
                 }
@@ -959,8 +1045,10 @@ impl<'a> FuzzyLowerCtx<'a> {
                     cur = self.visit_stmt(ch, nid, &cur, cdg_ctrl);
                 }
                 if let Some(scope_vars) = self.raii_scopes.pop() {
-                    if let Some(&exit_nid) = cur.last() {
-                        for &(vsym, tysym, rk) in scope_vars.iter().rev() {
+                    if !cur.is_empty() {
+                        let exit_span = self.span(st);
+                        for (vsym, tysym, rk, cty, lock_sym_opt) in scope_vars.into_iter().rev() {
+                            let exit_nid = *cur.last().unwrap();
                             self.b.add_raii_dtor(RaiiDtorMeta {
                                 node_id: exit_nid.0,
                                 enclosing_fn: self.current_fn,
@@ -969,11 +1057,39 @@ impl<'a> FuzzyLowerCtx<'a> {
                                 dtor_kind: rk,
                                 _pad: [0; 7],
                             });
+                            if rk == 2 {
+                                if let Some(lsym) = lock_sym_opt {
+                                    let seq = self.lock_seq;
+                                    self.lock_seq += 1;
+                                    self.b.add_lock_event(LockEventMeta {
+                                        node_id: exit_nid.0,
+                                        enclosing_fn: self.current_fn,
+                                        lock_sym: lsym,
+                                        api_sym: tysym,
+                                        seq_order: seq,
+                                        is_unlock: 1,
+                                        _pad: [0; 3],
+                                    });
+                                }
+                            } else if rk == 0 && !cty.is_empty() {
+                                let dtor_name = format!("{}::~{}", cty, cty);
+                                let dsym = self.b.intern(&dtor_name);
+                                let dnid = self.b.add_node(
+                                    NodeKind::CallExpr,
+                                    NodeFlags::NONE,
+                                    dsym,
+                                    SymbolId::NONE,
+                                    exit_span,
+                                );
+                                self.b.add_edge(EdgeLayer::Ast, nid, dnid);
+                                self.connect_cfg(&cur, dnid);
+                                self.pending_calls.push((dnid, dtor_name));
+                                cur = vec![dnid];
+                            }
                         }
                     }
                 }
-                self.active_null_guards = saved_null;
-                self.active_bounds_guards = saved_bounds;
+                let _ = (saved_null, saved_bounds);
                 cur
             }
             "if_statement" => {
@@ -1009,6 +1125,7 @@ impl<'a> FuzzyLowerCtx<'a> {
                     self.emit_fuzzy_path_conds(cond, nid.0, nid.0, true);
                 }
                 let then_exited = then_exits.is_empty();
+                let then_out_guards = self.active_null_guards.clone();
 
                 self.active_null_guards = base_null.clone();
                 for g in &else_null {
@@ -1024,16 +1141,19 @@ impl<'a> FuzzyLowerCtx<'a> {
                     }
                 }
                 let else_exited = else_node.is_some() && else_exits.is_empty();
+                let else_out_guards = self.active_null_guards.clone();
 
-                self.active_null_guards = base_null;
                 if then_exited && !else_exited {
-                    for g in else_null {
-                        self.active_null_guards.insert(g);
-                    }
+                    self.active_null_guards = else_out_guards;
                 } else if else_exited && !then_exited {
-                    for g in then_null {
-                        self.active_null_guards.insert(g);
-                    }
+                    self.active_null_guards = then_out_guards;
+                } else if !then_exited && !else_exited {
+                    self.active_null_guards = then_out_guards
+                        .intersection(&else_out_guards)
+                        .cloned()
+                        .collect();
+                } else {
+                    self.active_null_guards = base_null;
                 }
                 let mut merged = Vec::new();
                 if !then_exited {
@@ -1218,16 +1338,50 @@ impl<'a> FuzzyLowerCtx<'a> {
                         self.b.add_edge(EdgeLayer::DataFlow, rv, nid);
                     }
                 }
-                for scope_vars in self.raii_scopes.iter().rev() {
-                    for &(vsym, tysym, rk) in scope_vars.iter().rev() {
-                        self.b.add_raii_dtor(RaiiDtorMeta {
-                            node_id: nid.0,
-                            enclosing_fn: self.current_fn,
-                            var_sym: vsym,
-                            type_sym: tysym,
-                            dtor_kind: rk,
-                            _pad: [0; 7],
-                        });
+                let ret_raii: Vec<_> = self
+                    .raii_scopes
+                    .iter()
+                    .rev()
+                    .flat_map(|sv| sv.iter().rev().cloned())
+                    .collect();
+                let mut ret_prev = nid;
+                for (vsym, tysym, rk, cty, lock_sym_opt) in ret_raii {
+                    self.b.add_raii_dtor(RaiiDtorMeta {
+                        node_id: nid.0,
+                        enclosing_fn: self.current_fn,
+                        var_sym: vsym,
+                        type_sym: tysym,
+                        dtor_kind: rk,
+                        _pad: [0; 7],
+                    });
+                    if rk == 2 {
+                        if let Some(lsym) = lock_sym_opt {
+                            let seq = self.lock_seq;
+                            self.lock_seq += 1;
+                            self.b.add_lock_event(LockEventMeta {
+                                node_id: nid.0,
+                                enclosing_fn: self.current_fn,
+                                lock_sym: lsym,
+                                api_sym: tysym,
+                                seq_order: seq,
+                                is_unlock: 1,
+                                _pad: [0; 3],
+                            });
+                        }
+                    } else if rk == 0 && !cty.is_empty() {
+                        let dtor_name = format!("{}::~{}", cty, cty);
+                        let dsym = self.b.intern(&dtor_name);
+                        let dnid = self.b.add_node(
+                            NodeKind::CallExpr,
+                            NodeFlags::NONE,
+                            dsym,
+                            SymbolId::NONE,
+                            self.span(st),
+                        );
+                        self.b.add_edge(EdgeLayer::Ast, nid, dnid);
+                        self.b.add_edge(EdgeLayer::Cfg, ret_prev, dnid);
+                        self.pending_calls.push((dnid, dtor_name));
+                        ret_prev = dnid;
                     }
                 }
                 Vec::new() // Terminates CFG!
@@ -1298,7 +1452,54 @@ impl<'a> FuzzyLowerCtx<'a> {
         then_null: &mut Vec<String>,
         else_null: &mut Vec<String>,
     ) {
-        let raw = raw_in.trim().trim_matches('(').trim_matches(')').trim();
+        let mut raw = raw_in.trim();
+        // Strip outer matching parens and branch-prediction wrappers like `unlikely(!p)`,
+        // `likely(p)`, `__builtin_expect(!!(p), 0)`.
+        for _ in 0..4 {
+            raw = raw.trim();
+            while raw.starts_with('(') && raw.ends_with(')') && raw.len() >= 2 {
+                let inner = &raw[1..raw.len() - 1];
+                let mut depth = 0i32;
+                let mut balanced = true;
+                for ch in inner.chars() {
+                    if ch == '(' { depth += 1; }
+                    else if ch == ')' { depth -= 1; if depth < 0 { balanced = false; break; } }
+                }
+                if balanced && depth == 0 {
+                    raw = inner.trim();
+                } else {
+                    break;
+                }
+            }
+            if let Some(rest) = raw
+                .strip_prefix("unlikely(")
+                .or_else(|| raw.strip_prefix("likely("))
+                .or_else(|| raw.strip_prefix("UNLIKELY("))
+                .or_else(|| raw.strip_prefix("LIKELY("))
+                .or_else(|| raw.strip_prefix("YYJSON_UNLIKELY("))
+                .or_else(|| raw.strip_prefix("YYJSON_LIKELY("))
+                .or_else(|| raw.strip_prefix("LZ4_unlikely("))
+                .or_else(|| raw.strip_prefix("LZ4_likely("))
+            {
+                if let Some(inner) = rest.strip_suffix(')') {
+                    raw = inner.trim();
+                    continue;
+                }
+            }
+            if let Some(rest) = raw.strip_prefix("__builtin_expect(") {
+                if let Some(inner) = rest.strip_suffix(')') {
+                    if let Some((first_arg, _)) = inner.rsplit_once(',') {
+                        raw = first_arg.trim();
+                        continue;
+                    }
+                }
+            }
+            if let Some(rest) = raw.strip_prefix("!!") {
+                raw = rest.trim();
+                continue;
+            }
+            break;
+        }
         if raw.is_empty() {
             return;
         }
@@ -1458,6 +1659,10 @@ impl<'a> FuzzyLowerCtx<'a> {
 
     fn visit_expr(&mut self, e: Node<'_>, parent: NodeId, is_write: bool) -> Option<NodeId> {
         match e.kind() {
+            "sizeof_expression" | "alignof_expression" | "offsetof_expression" => {
+                // Unevaluated operand: never emit NullDeref/UAF dereference or DivZero guards inside `sizeof(*p)`
+                None
+            }
             "parenthesized_expression" => {
                 let mut c = e.walk();
                 for ch in e.named_children(&mut c) {
@@ -1472,7 +1677,30 @@ impl<'a> FuzzyLowerCtx<'a> {
                     || raw_callee.contains('.')
                     || raw_callee.contains('[')
                     || raw_callee.starts_with("(*");
-                let callee_clean = canonical_callee_name(raw_callee, &self.var_types, self.knowledge);
+                let mut callee_clean = canonical_callee_name(raw_callee, &self.var_types, self.knowledge);
+                let is_indirect = if is_indirect
+                    && callee_clean.contains("::")
+                    && (raw_callee.contains("const_cast")
+                        || raw_callee.contains("static_cast")
+                        || raw_callee.starts_with("this->"))
+                {
+                    false
+                } else {
+                    is_indirect
+                };
+                if !is_indirect && !callee_clean.contains("::") {
+                    if let Some(ref rec) = self.current_record {
+                        let qual = format!("{}::{}", rec, callee_clean);
+                        if self.func_nodes.contains_key(&qual) || self.knowledge.known_funcs.contains(&qual) {
+                            callee_clean = qual;
+                        }
+                    } else if let Some((cls, _)) = self.current_fn_name.rsplit_once("::") {
+                        let qual = format!("{}::{}", cls, callee_clean);
+                        if self.func_nodes.contains_key(&qual) || self.knowledge.known_funcs.contains(&qual) {
+                            callee_clean = qual;
+                        }
+                    }
+                }
                 let csym = self.b.intern(&callee_clean);
                 let flags = if is_indirect {
                     NodeFlags::IS_INDIRECT
@@ -1542,21 +1770,24 @@ impl<'a> FuzzyLowerCtx<'a> {
                                 self.b.add_edge(EdgeLayer::DataFlow, nid, decl_nid);
                             }
                         }
-                        // Positional param binding PtrConstraint using ProjectKnowledge::func_param_names
+                        // Positional param binding PtrConstraint for callback function pointers
+                        // (scoped to `callee::param` with enclosing_fn=MAX so callee param names
+                        // never collide with caller local variables of the same name).
                         if !atxt.is_empty() && !is_indirect {
-                            if let Some(pnames) = self.knowledge.func_param_names.get(&callee_clean) {
-                                if let Some(pname) = pnames.get(idx) {
-                                    let is_fn_ref = self.knowledge.known_funcs.contains(atxt)
-                                        || self.func_nodes.contains_key(atxt);
-                                    if is_fn_ref || self.var_types.contains_key(atxt) {
-                                        let psym = self.b.intern(pname).0;
+                            let is_fn_ref = self.knowledge.known_funcs.contains(atxt)
+                                || self.func_nodes.contains_key(atxt);
+                            if is_fn_ref {
+                                if let Some(pnames) = self.knowledge.func_param_names.get(&callee_clean) {
+                                    if let Some(pname) = pnames.get(idx) {
+                                        let scoped_p = format!("{}::{}", callee_clean, pname);
+                                        let psym = self.b.intern(&scoped_p).0;
                                         self.b.add_ptr_constraint(PtrConstraint {
                                             node_id: nid.0,
-                                            enclosing_fn: self.current_fn,
+                                            enclosing_fn: u32::MAX,
                                             lhs_sym: psym,
                                             rhs_sym: asym,
                                             field_sym: u32::MAX,
-                                            kind: if is_fn_ref { 0 } else { 1 },
+                                            kind: 0,
                                             _pad: [0; 3],
                                         });
                                     }
@@ -1747,37 +1978,86 @@ impl<'a> FuzzyLowerCtx<'a> {
                     self.span(e),
                 );
                 self.b.add_edge(EdgeLayer::Ast, parent, nid);
+                let mut short_circuit_saved: Option<FxHashSet<String>> = None;
                 if let Some(l) = e.child_by_field_name("left") {
                     self.visit_expr(l, nid, false);
+                    if op == "&&" || op == "||" {
+                        let mut then_g = Vec::new();
+                        let mut else_g = Vec::new();
+                        self.extract_fuzzy_guards(l, nid.0, &mut then_g, &mut else_g);
+                        let guards = if op == "&&" { then_g } else { else_g };
+                        if !guards.is_empty() {
+                            short_circuit_saved = Some(self.active_null_guards.clone());
+                            for g in guards {
+                                self.active_null_guards.insert(g);
+                            }
+                        }
+                    }
                 }
                 if let Some(r) = e.child_by_field_name("right") {
                     if matches!(op, "/" | "%") {
-                        let rtxt = self.text(r).trim();
-                        let rv = self.knowledge.eval_const(rtxt).unwrap_or(NO_INT_VAL);
-                        let is_nonzero_const = rv != NO_INT_VAL && rv != 0;
-                        let is_unsigned_plus_pos = self.is_expr_proven_positive(rtxt);
-                        let guarded = if is_nonzero_const
-                            || is_unsigned_plus_pos
-                            || self.active_null_guards.contains(rtxt)
-                            || self.active_bounds_guards.contains(rtxt)
-                        {
-                            1
-                        } else {
-                            0
+                        let raw_ltxt = e
+                            .child_by_field_name("left")
+                            .map(|ln| self.text(ln).trim())
+                            .unwrap_or("");
+                        let (ltxt, l_is_float_cast) = strip_parens_and_cast(raw_ltxt);
+                        let raw_rtxt = self.text(r).trim();
+                        let (rtxt, is_float_cast) = strip_parens_and_cast(raw_rtxt);
+                        let has_float_lit = |s: &str| {
+                            s.contains('.')
+                                && s.chars().next().is_some_and(|c| c.is_ascii_digit())
                         };
-                        let rsym = self.b.intern(rtxt).0;
-                        self.b.add_guard_meta(GuardMeta {
-                            const_val: rv,
-                            node_id: nid.0,
-                            enclosing_fn: self.current_fn,
-                            var_sym: rsym,
-                            aux_sym: u32::MAX,
-                            kind: 3,
-                            is_guarded: guarded,
-                            _pad: [0; 6],
-                        });
+                        let has_float_math = |s: &str| {
+                            ["log(", "log10(", "log2(", "sin(", "cos(", "tan(", "sqrt(", "pow(", "exp(", "fabs(", "floor(", "ceil(", "atan(", "atan2(", "asin(", "acos("]
+                                .iter()
+                                .any(|p| s.contains(p))
+                        };
+                        let is_float_var = |s: &str| {
+                            self.var_types
+                                .get(s)
+                                .is_some_and(|t| matches!(t.as_str(), "float" | "double" | "long double" | "lua_Number"))
+                        };
+                        let is_float_div = op == "/"
+                            && (is_float_cast
+                                || l_is_float_cast
+                                || has_float_lit(rtxt)
+                                || has_float_lit(ltxt)
+                                || has_float_math(rtxt)
+                                || has_float_math(ltxt)
+                                || is_float_var(rtxt)
+                                || is_float_var(ltxt));
+                        if !is_float_div {
+                            let rv = self.knowledge.eval_const(rtxt).unwrap_or(NO_INT_VAL);
+                            let is_nonzero_const = rv != NO_INT_VAL && rv != 0;
+                            let is_unsigned_plus_pos = self.is_expr_proven_positive(rtxt)
+                                || is_nonzero_add_one(rtxt);
+                            let guarded = if is_nonzero_const
+                                || is_unsigned_plus_pos
+                                || self.active_null_guards.contains(rtxt)
+                                || self.active_null_guards.contains(raw_rtxt)
+                                || self.active_bounds_guards.contains(rtxt)
+                            {
+                                1
+                            } else {
+                                0
+                            };
+                            let rsym = self.b.intern(rtxt).0;
+                            self.b.add_guard_meta(GuardMeta {
+                                const_val: rv,
+                                node_id: nid.0,
+                                enclosing_fn: self.current_fn,
+                                var_sym: rsym,
+                                aux_sym: u32::MAX,
+                                kind: 3,
+                                is_guarded: guarded,
+                                _pad: [0; 6],
+                            });
+                        }
                     }
                     self.visit_expr(r, nid, false);
+                }
+                if let Some(saved) = short_circuit_saved {
+                    self.active_null_guards = saved;
                 }
                 Some(nid)
             }
@@ -2219,4 +2499,195 @@ fn looks_like_cpp_header(src: &str) -> bool {
         }
     }
     false
+}
+
+
+fn strip_parens_and_cast(mut s: &str) -> (&str, bool) {
+    let mut is_float_cast = false;
+    loop {
+        s = s.trim();
+        if s.starts_with('(') && s.ends_with(')') {
+            let mut depth = 0i32;
+            let mut wraps_all = true;
+            for (i, ch) in s.char_indices() {
+                match ch {
+                    '(' => depth += 1,
+                    ')' => {
+                        depth -= 1;
+                        if depth == 0 && i + 1 < s.len() {
+                            wraps_all = false;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if wraps_all {
+                s = &s[1..s.len() - 1];
+                continue;
+            }
+        }
+        if s.starts_with('(') {
+            if let Some(close) = s.find(')') {
+                let cast_ty = s[1..close].trim();
+                let rest = s[close + 1..].trim();
+                if !cast_ty.is_empty()
+                    && !rest.is_empty()
+                    && !cast_ty.contains('+')
+                    && !cast_ty.contains('-')
+                    && !cast_ty.contains('/')
+                    && !cast_ty.contains('%')
+                {
+                    if matches!(
+                        cast_ty,
+                        "float" | "double" | "float_t" | "double_t" | "long double"
+                    ) || cast_ty.contains("float")
+                        || cast_ty.contains("double")
+                    {
+                        is_float_cast = true;
+                    }
+                    s = rest;
+                    continue;
+                }
+            }
+        }
+        break;
+    }
+    (s.trim(), is_float_cast)
+}
+
+fn is_nonzero_add_one(expr: &str) -> bool {
+    let t = expr.trim();
+    if let Some((lhs, rhs)) = t.rsplit_once('+') {
+        let r = rhs
+            .trim()
+            .trim_end_matches(|c: char| matches!(c, 'u' | 'U' | 'l' | 'L'));
+        if let Ok(v) = r.parse::<i64>() {
+            if v > 0 {
+                let l = lhs.trim();
+                if l.contains("LOAD")
+                    || l.contains("len")
+                    || l.contains("size")
+                    || l.contains("count")
+                    || l.contains("sizeof")
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+
+#[cfg(test)]
+mod v1_tests {
+    use super::*;
+
+    #[test]
+    fn raii_lock_guard_dtor_cfg_and_divzero_cast_norm() {
+        let dir = std::env::temp_dir().join("cpg_v1_fuzzy_test");
+        let _ = fs::create_dir_all(&dir);
+        let cpp = r#"
+class GuardedRes {
+public:
+    ~GuardedRes() {}
+};
+int mtx;
+int work(int a, int b) {
+    std::lock_guard<std::mutex> lk(mtx);
+    GuardedRes r;
+    double d = a / (double)0x2000;
+    int q = a / _NFDBITS;
+    return (int)d + q + b;
+}
+"#;
+        let fpath = dir.join("raii_test.cpp");
+        fs::write(&fpath, cpp).unwrap();
+        let cmd = CompileCommand {
+            directory: dir.clone(),
+            file: fpath.clone(),
+            arguments: vec!["clang++".into(), "-DFEATURE_ON=1".into()],
+        };
+        let ext = FuzzyExtractor::new(&dir, &[cmd.clone()]);
+        assert_eq!(ext.knowledge.int_consts.get("FEATURE_ON"), Some(&1));
+        let shard = ext.extract(&cmd, 0).unwrap();
+        // lock_guard must emit lock (is_unlock=0) and scope-exit unlock (is_unlock=1)
+        assert!(shard.lock_events.iter().any(|e| e.is_unlock == 0));
+        assert!(shard.lock_events.iter().any(|e| e.is_unlock == 1));
+        // Custom class with ~GuardedRes must synthesize CallExpr `GuardedRes::~GuardedRes`
+        let has_dtor_call = (0..shard.num_nodes()).any(|i| {
+            shard.node_kind[i] == NodeKind::CallExpr.as_u8()
+                && shard.symbol_str(shard.node_sym[i].0).contains("~GuardedRes")
+        });
+        assert!(has_dtor_call, "expected synthetic ~GuardedRes CFG call");
+        // Float division `(double)0x2000` skipped; `_NFDBITS` is non-zero const (guarded=1)
+        for gm in &shard.guard_metas {
+            if gm.kind == 3 {
+                assert_eq!(gm.is_guarded, 1, "expected _NFDBITS division to be guarded");
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clang_parity_sizeof_shortcircuit_mop_and_do_while_macro() {
+        let dir = std::env::temp_dir().join("cpg_v11_parity_test");
+        let _ = fs::create_dir_all(&dir);
+        let src = r#"
+#include <stdlib.h>
+#include <string.h>
+#define zmemzero(dest, len) memset(dest, 0, len)
+#define CLEAR_HASH(s) \
+    do { \
+        zmemzero(s, 64); \
+    } while (0)
+
+void f(size_t nitems, size_t size, int cond) {
+    int *p = (int*)malloc(sizeof(*p));
+    if (size && (nitems * size) / size != nitems) {
+        return;
+    }
+    if (cond) {
+        if (!p) return;
+    }
+    *p = 42;
+    CLEAR_HASH(p);
+    free(p);
+}
+"#;
+        let fpath = dir.join("parity_test.c");
+        fs::write(&fpath, src).unwrap();
+        let cmd = CompileCommand {
+            directory: dir.clone(),
+            file: fpath.clone(),
+            arguments: vec!["clang".into()],
+        };
+        let ext = FuzzyExtractor::new(&dir, &[cmd.clone()]);
+        let shard = ext.extract(&cmd, 0).unwrap();
+        // 1. sizeof(*p) must NOT be recorded as an unguarded Deref (kind=2)
+        let derefs: Vec<_> = shard
+            .guard_metas
+            .iter()
+            .filter(|g| g.kind == 2 && shard.symbol_str(g.var_sym) == "p")
+            .collect();
+        assert_eq!(derefs.len(), 1, "only `*p = 42` should be a deref, not `sizeof(*p)`");
+        // 2. Meet-Over-Paths: `if (cond) { if (!p) return; }` does NOT guard `*p = 42` on else path
+        assert_eq!(derefs[0].is_guarded, 0, "MOP intersection must not treat one-branch null guard as dominating");
+        // 3. Short-circuit `size && ... / size` MUST be guarded
+        let divs: Vec<_> = shard
+            .guard_metas
+            .iter()
+            .filter(|g| g.kind == 3 && shard.symbol_str(g.var_sym) == "size")
+            .collect();
+        assert_eq!(divs.len(), 1);
+        assert_eq!(divs[0].is_guarded, 1, "short-circuit `size &&` must guard division by `size`");
+        // 4. Multi-pass `CLEAR_HASH(p)` -> `zmemzero(p, 64)` -> `memset(p, 0, 64)`
+        let has_memset = shard
+            .call_sites
+            .iter()
+            .any(|cs| shard.symbol_str(cs.callee_sym) == "memset");
+        assert!(has_memset, "CLEAR_HASH -> zmemzero -> memset multi-pass macro expansion must succeed");
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
