@@ -144,6 +144,23 @@ impl Svfg {
                                             part.edges.push((sgid, dgid, SvfgEdgeKind::LibrarySummaryFlow));
                                         }
                                     }
+                                    if let Some(di) = m.dst_arg {
+                                        if let Some(&(_, _, dst_sym)) = args.iter().find(|a| a.0 as usize == di) {
+                                            if !dst_sym.is_empty() {
+                                                let d_local = dgid - base;
+                                                let limit = (d_local as usize + 512).min(s.num_nodes());
+                                                for u_nid in (d_local as usize + 1)..limit {
+                                                    let uk = s.node_kind[u_nid];
+                                                    if uk == NodeKind::FunctionDecl.as_u8() || uk == NodeKind::MethodDecl.as_u8() {
+                                                        break;
+                                                    }
+                                                    if s.symbol_str(s.node_sym[u_nid].0) == dst_sym {
+                                                        part.edges.push((dgid, base + u_nid as u32, SvfgEdgeKind::LibrarySummaryFlow));
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }

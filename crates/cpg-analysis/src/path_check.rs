@@ -1011,6 +1011,14 @@ fn analyze_tu_path_sensitive(
                                     );
                                     continue;
                                 }
+                                if v2_by_fn
+                                    .get(&fn_id)
+                                    .and_then(|fv| fv.oob_verdicts.get(&cs.call_node))
+                                    == Some(&crate::v2_ai::V2Verdict::MustSafe)
+                                {
+                                    report.abstract_interp_suppressed += 1;
+                                    continue;
+                                }
                                 let cfg_n = lift_to_cfg(cs.call_node);
                                 if let Some(z) = zone_states.get(&cfg_n) {
                                     match z.check_lt_const(sz_v, arr_sz + 1) {
@@ -2975,7 +2983,8 @@ fn analyze_tu_path_sensitive(
             }
         }
         for (&nid, &verdict) in &fv.null_verdicts {
-            if verdict != crate::v2_ai::V2Verdict::MustBug || already_null_nodes.contains(&nid) {
+            let is_nullable_ret = verdict == crate::v2_ai::V2Verdict::MayBug && fv.nullable_ret_verdicts.contains(&nid);
+            if (verdict != crate::v2_ai::V2Verdict::MustBug && !is_nullable_ret) || already_null_nodes.contains(&nid) {
                 continue;
             }
             if (nid as usize) < s.node_span.len() {
@@ -2984,16 +2993,21 @@ fn analyze_tu_path_sensitive(
                     continue;
                 }
                 report.null_deref_findings += 1;
+                let (msg, conf) = if verdict == crate::v2_ai::V2Verdict::MustBug {
+                    ("Null pointer dereference: pointer expression is provably null on this path".to_string(), Confidence::Must)
+                } else {
+                    ("Potential null pointer dereference: unchecked return from nullable function".to_string(), Confidence::May)
+                };
                 report.findings.push(
                     Finding::new(
                         "CWE-476-NULL-DEREF",
-                        "Null pointer dereference: pointer expression is provably null on this path".to_string(),
+                        msg,
                         file_uri.clone(),
                         sp.start_byte,
                         sp.len,
                         NodeId(node_base + nid),
                     )
-                    .with_confidence(Confidence::Must),
+                    .with_confidence(conf),
                 );
             }
         }
