@@ -636,6 +636,10 @@ pub fn run_ifds_taint(
                 }
                 return Vec::new();
             }
+            // Entry-to-ParamDecl edges added by `normal_succs` must only carry positional `FACT_PARAM_BASE + idx` facts.
+            if self.fn_params.contains_key(&src) && self.param_index_of_node.contains_key(&dst) {
+                return Vec::new();
+            }
             // Normal intra-procedural dataflow: adopt destination variable/access-path symbol if present
             let dst_sym = self.node_sym_fact.get(dst as usize).copied().unwrap_or(FACT_ANY);
             if dst_sym != FACT_ANY {
@@ -681,20 +685,7 @@ pub fn run_ifds_taint(
                     }
                 }
             }
-            if out.is_empty() && f == FACT_ANY {
-                // Expression-level taint flowing into call_node: bind to available param indices (capped at 4)
-                for &(arg_idx, _, _) in args.iter().take(4) {
-                    if (arg_idx as usize) < params.len()
-                        && (arg_idx as u32) < 1022
-                        && !self.v2_bounded_call_args.contains(&(call, arg_idx))
-                    {
-                        let pf = IfdsFact::Fact(FACT_PARAM_BASE + arg_idx as u32);
-                        if !out.contains(&pf) {
-                            out.push(pf);
-                        }
-                    }
-                }
-            }
+            let _ = params;
             out
         }
         fn return_flow(&self, call: u32, _callee_exit: u32, _ret_site: u32, d: IfdsFact<u32>) -> Vec<IfdsFact<u32>> {

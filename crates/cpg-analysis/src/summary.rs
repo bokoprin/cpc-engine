@@ -714,7 +714,8 @@ pub fn compute_function_summaries_with_db(
                 return true;
             }
         }
-        caller.guarded_vars.contains(t)
+        let _ = caller;
+        false
     };
     for f in &all_fns {
         for (callee, args, _) in &f.calls {

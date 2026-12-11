@@ -2703,10 +2703,15 @@ fn analyze_tu_path_sensitive(
                             let is_uam = moved_from_nodes.contains(&free_nid);
                             if !is_uam {
                                 let v2_uaf_verdict = v2_by_fn.get(&fn_id).and_then(|fv| {
-                                    fv.uaf_verdicts.get(&orig_nid).copied().or_else(|| {
-                                        let p = ast_parent.get(orig_nid as usize).copied().unwrap_or(u32::MAX);
-                                        if p != u32::MAX { fv.uaf_verdicts.get(&p).copied() } else { None }
-                                    })
+                                    let mut cur = orig_nid;
+                                    for _ in 0..5 {
+                                        if let Some(&vd) = fv.uaf_verdicts.get(&cur) {
+                                            return Some(vd);
+                                        }
+                                        cur = ast_parent.get(cur as usize).copied().unwrap_or(u32::MAX);
+                                        if cur == u32::MAX { break; }
+                                    }
+                                    fv.uaf_verdicts.get(&cfg_u).copied()
                                 });
                                 if v2_uaf_verdict == Some(crate::v2_ai::V2Verdict::MustSafe) {
                                     report.abstract_interp_suppressed += 1;

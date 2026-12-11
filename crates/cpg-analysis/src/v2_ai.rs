@@ -511,6 +511,21 @@ impl AbstractState {
             return;
         }
         self.vars.insert(name.to_string(), cur);
+        if cur.is_proven_zero() || cur.is_proven_nonzero() {
+            let is_zero = cur.is_proven_zero();
+            let mut cleared = Vec::new();
+            for (pv, (gv, free_when_nz)) in &self.heap_free_guards {
+                if gv == name && ((*free_when_nz && is_zero) || (!*free_when_nz && !is_zero)) {
+                    cleared.push(pv.clone());
+                }
+            }
+            for pv in cleared {
+                if self.get_heap_var(&pv) == HeapState::MaybeFreed {
+                    self.heap_vars.remove(&pv);
+                }
+                self.heap_free_guards.remove(&pv);
+            }
+        }
     }
 
     fn refine_field(&mut self, fkey: &str, refine_fn: impl FnOnce(&mut AbstractVal)) {
@@ -1145,22 +1160,6 @@ fn refine_origin_with_val(state: &mut AbstractState, origin: &ValOrigin, f: impl
     match origin {
         ValOrigin::Var(v) => {
             state.refine_var(v, f);
-            let cv = state.vars.get(v).copied().unwrap_or(AbstractVal::TOP);
-            if cv.is_proven_zero() || cv.is_proven_nonzero() {
-                let is_zero = cv.is_proven_zero();
-                let mut cleared = Vec::new();
-                for (pv, (gv, free_when_nz)) in &state.heap_free_guards {
-                    if gv == v && ((*free_when_nz && is_zero) || (!*free_when_nz && !is_zero)) {
-                        cleared.push(pv.clone());
-                    }
-                }
-                for pv in cleared {
-                    if state.get_heap_var(&pv) == HeapState::MaybeFreed {
-                        state.heap_vars.remove(&pv);
-                    }
-                    state.heap_free_guards.remove(&pv);
-                }
-            }
         }
         ValOrigin::Field { base_var, field_key } => {
             let key = if let Some(b) = base_var {
@@ -2467,8 +2466,16 @@ fn step_block(
                 if inst.dst_val != SYM_NONE {
                     let mut v = state.get_val(inst.src1_val);
                     if is_unsigned && v.iv.lo < 0 {
-                        v.iv.lo = 0;
-                        v.reduce();
+                        if v.iv.hi < 0 {
+                            let nz = v.nonzero || v.iv.hi < 0;
+                            v = AbstractVal::unsigned_top();
+                            v.nonzero = nz;
+                            v.reduce();
+                        } else {
+                            v.iv.lo = 0;
+                            v.iv.hi = MAX_B;
+                            v.reduce();
+                        }
                     }
                     state.vals.insert(inst.dst_val, v);
                     if let Some(orig) = state.origins.get(&inst.src1_val).cloned() {
@@ -3437,8 +3444,16 @@ fn step_block(
                     base
                 };
                 if is_unsigned && ret_val.iv.lo < 0 {
-                    ret_val.iv.lo = 0;
-                    ret_val.reduce();
+                    if ret_val.iv.hi < 0 {
+                        let nz = ret_val.nonzero || ret_val.iv.hi < 0;
+                        ret_val = AbstractVal::unsigned_top();
+                        ret_val.nonzero = nz;
+                        ret_val.reduce();
+                    } else {
+                        ret_val.iv.lo = 0;
+                        ret_val.iv.hi = MAX_B;
+                        ret_val.reduce();
+                    }
                 }
 
                 // 1-CFA Context-Sensitive Callee Specialization (small intra-TU callees with refined call-site args)
@@ -3686,7 +3701,7 @@ pub fn analyze_function_ssa(
     summaries: Option<&FunctionSummaries>,
     rel_summaries: &V2RelationalSummaries,
 ) -> (V2FunctionVerdicts, Vec<(AbstractVal, FxHashMap<String, AbstractVal>)>) {
-    analyze_function_ssa_with_collector(shard, fn_id, blocks, edges, summaries, rel_summaries, None, None, None)
+    analyze_function_ssa_with_collector(shard, fn_id, blocks, edges, summaries, rel_summaries, None, None, None, None)
 }
 
 fn analyze_function_ssa_with_collector(
@@ -3696,6 +3711,7 @@ fn analyze_function_ssa_with_collector(
     edges: &[&SsaEdgeMeta],
     summaries: Option<&FunctionSummaries>,
     rel_summaries: &V2RelationalSummaries,
+    cfa_ctx: Option<&mut OneCfaCtx<'_>>,
     call_arg_collector: Option<&mut FxHashMap<(String, u16), AbstractVal>>,
     call_arg_field_collector: Option<&mut FxHashMap<(String, u16, String), AbstractVal>>,
     field_write_collector: Option<&mut FxHashMap<String, AbstractVal>>,
@@ -3708,7 +3724,7 @@ fn analyze_function_ssa_with_collector(
         summaries,
         rel_summaries,
         None,
-        None,
+        cfa_ctx,
         call_arg_collector,
         call_arg_field_collector,
         field_write_collector,
@@ -4194,9 +4210,13 @@ pub fn compute_v2_relational_summaries(
             let mut mutated_vars: FxHashSet<String> = FxHashSet::default();
             for inst in &shard.ssa_insts {
                 if inst.op == SsaOp::Store as u8 {
-                    let s = shard.symbol_str(inst.sym_id);
-                    if !s.is_empty() {
-                        mutated_vars.insert(s.to_string());
+                    let is_decl_init = (inst.cpg_node as usize) < shard.node_kind.len()
+                        && shard.node_kind[inst.cpg_node as usize] == cpg_core::NodeKind::VarDecl as u8;
+                    if !is_decl_init {
+                        let s = shard.symbol_str(inst.sym_id);
+                        if !s.is_empty() {
+                            mutated_vars.insert(s.to_string());
+                        }
                     }
                 }
             }
@@ -4384,6 +4404,29 @@ pub fn compute_v2_relational_summaries(
                 fn_edges.entry(e.enclosing_fn).or_default().push(e);
             }
 
+            let mut fn_name_to_id: FxHashMap<String, u32> = FxHashMap::default();
+            for &fid in fn_blocks.keys() {
+                let idx = fid as usize;
+                if idx < shard.node_sym.len() {
+                    let raw = shard.symbol_str(shard.node_sym[idx].0);
+                    if !raw.is_empty() {
+                        let is_static = idx < shard.node_flags.len()
+                            && (shard.node_flags[idx] & cpg_core::NodeFlags::IS_STATIC) != 0;
+                        if is_static {
+                            fn_name_to_id.insert(format!("{}::{raw}", shard.tu_name), fid);
+                        } else {
+                            fn_name_to_id.insert(raw.to_string(), fid);
+                        }
+                    }
+                }
+            }
+            let mut cfa = OneCfaCtx {
+                fn_name_to_id: &fn_name_to_id,
+                fn_blocks: &fn_blocks,
+                fn_edges: &fn_edges,
+                cache: FxHashMap::default(),
+                depth: 0,
+            };
             let mut tu_call_args: FxHashMap<(String, u16), AbstractVal> = FxHashMap::default();
             let mut tu_call_arg_fields: FxHashMap<(String, u16, String), AbstractVal> = FxHashMap::default();
             let collect_topdown = pass >= 2;
@@ -4431,6 +4474,7 @@ pub fn compute_v2_relational_summaries(
                     edges,
                     summaries,
                     &prev_rel,
+                    Some(&mut cfa),
                     if collect_topdown { Some(&mut tu_call_args) } else { None },
                     if collect_topdown { Some(&mut tu_call_arg_fields) } else { None },
                     if collect_topdown { Some(&mut global_field_writes) } else { None },
