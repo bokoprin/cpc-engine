@@ -2672,7 +2672,9 @@ fn analyze_tu_path_sensitive(
                                     continue;
                                 }
                             }
-                            if is_uam && cfg_reassigns.get(&cfg_u).is_some_and(|vs| vs.contains(&v)) {
+                            if (is_uam || zero_assigned_vars.contains(v))
+                                && cfg_reassigns.get(&cfg_u).is_some_and(|vs| vs.contains(&v))
+                            {
                                 continue;
                             }
                             if reported_uaf.insert((orig_nid, v)) && reported_uaf_var.insert(v) {

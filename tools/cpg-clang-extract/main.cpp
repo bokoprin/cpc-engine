@@ -43,8 +43,7 @@
 using namespace clang;
 
 static inline int64_t safeSExt64(const llvm::APInt &ap) {
-    if (ap.getBitWidth() <= 64) return ap.getSExtValue();
-    if (ap.getMinSignedBits() <= 64) return ap.getSExtValue();
+    if (ap.isSignedIntN(64)) return ap.getSExtValue();
     return ap.isNegative() ? INT64_MIN : INT64_MAX;
 }
 static inline uint64_t safeZExt64(const llvm::APInt &ap) {
@@ -590,8 +589,10 @@ static int64_t eval_const_int(const Expr* E, const ASTContext& Ctx) {
     Expr::EvalResult res;
     if (E->EvaluateAsInt(res, Ctx)) {
         const llvm::APSInt& iv = res.Val.getInt();
-        if (iv.isSigned() ? iv.isSignedIntN(64) : iv.isIntN(64)) {
-            return iv.getExtValue();
+        if (iv.isSigned()) {
+            if (iv.isSignedIntN(64)) return iv.getSExtValue();
+        } else {
+            if (iv.isIntN(64)) return static_cast<int64_t>(iv.getZExtValue());
         }
     }
     return NO_INT_VAL;
