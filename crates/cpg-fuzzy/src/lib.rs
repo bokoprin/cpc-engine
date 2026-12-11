@@ -1066,7 +1066,7 @@ impl<'a> FuzzyLowerCtx<'a> {
                                         && !an_no_nt.split('[').next().unwrap_or("").contains('('))
                                     || decl_full.contains("*[");
                                 if vtxt.contains("nothrow") {
-                                    Some(if is_arr { "heap_arr_null@" } else { "heap@" })
+                                    Some(if is_arr { "heap_arr_null@" } else { "heap_new_null@" })
                                 } else if is_arr {
                                     Some("heap_arr@")
                                 } else {
@@ -3677,7 +3677,7 @@ impl<'a> FuzzyLowerCtx<'a> {
                         let is_arr = rhs_no_nothrow.contains('[')
                             && !rhs_no_nothrow.split('[').next().unwrap_or("").contains('(');
                         if rhs_raw_str.contains("nothrow") {
-                            Some(if is_arr { "heap_arr_null@" } else { "heap@" })
+                            Some(if is_arr { "heap_arr_null@" } else { "heap_new_null@" })
                         } else if is_arr {
                             Some("heap_arr@")
                         } else {
@@ -3719,7 +3719,7 @@ impl<'a> FuzzyLowerCtx<'a> {
                         let is_arr = rhs_no_nothrow.contains('[')
                             && !rhs_no_nothrow.split('[').next().unwrap_or("").contains('(');
                         let tag = if rhs_raw_str.contains("nothrow") {
-                            if is_arr { "heap_arr_null@" } else { "heap@" }
+                            if is_arr { "heap_arr_null@" } else { "heap_new_null@" }
                         } else if is_arr {
                             "heap_arr@"
                         } else {

@@ -291,6 +291,9 @@ fn analyze_tu_path_sensitive(
                     }
                 } else if rhs.starts_with("heap_new@") {
                     alloc_kind_by_fn.entry(pc.enclosing_fn).or_default().insert(v, 1);
+                } else if rhs.starts_with("heap_new_null@") {
+                    heap_alloc_vars_by_fn.entry(pc.enclosing_fn).or_default().insert(v);
+                    alloc_kind_by_fn.entry(pc.enclosing_fn).or_default().insert(v, 1);
                 } else if rhs.starts_with("heap_arr@") {
                     alloc_kind_by_fn.entry(pc.enclosing_fn).or_default().insert(v, 2);
                 } else if rhs.starts_with("heap_arr_null@") {
@@ -1649,7 +1652,12 @@ fn analyze_tu_path_sensitive(
                             && summaries.nonzero_invariants.contains(inv_key);
                         let v2_div_verdict = v2_by_fn
                             .get(&fn_id)
-                            .and_then(|fv| fv.div_verdicts.get(&gm.node_id).copied());
+                            .and_then(|fv| {
+                                fv.div_verdicts.get(&gm.node_id).copied().or_else(|| {
+                                    let par = ast_parent.get(gm.node_id as usize).copied().unwrap_or(u32::MAX);
+                                    if par != u32::MAX { fv.div_verdicts.get(&par).copied() } else { None }
+                                })
+                            });
                         if v2_div_verdict == Some(crate::v2_ai::V2Verdict::MustSafe) {
                             report.guarded_false_positives_suppressed += 1;
                             report.abstract_interp_suppressed += 1;
@@ -2846,6 +2854,12 @@ fn analyze_tu_path_sensitive(
     for fv in v2_by_fn.values() {
         for (&nid, &verdict) in &fv.oob_verdicts {
             if verdict == crate::v2_ai::V2Verdict::MustSafe || already_oob_nodes.contains(&nid) {
+                continue;
+            }
+            if verdict == crate::v2_ai::V2Verdict::MayBug
+                && (nid as usize) < s.node_flags.len()
+                && (s.node_flags[nid as usize] & NodeFlags::IS_MACRO_EXPANDED) != 0
+            {
                 continue;
             }
             if (nid as usize) < s.node_span.len() {

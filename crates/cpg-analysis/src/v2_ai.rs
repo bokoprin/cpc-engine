@@ -2111,7 +2111,7 @@ fn step_block(
                                     merge_verdict(oob_verdicts, inst.cpg_node, V2Verdict::MustSafe);
                                 } else if idx_v.iv.lo >= cap || idx_v.iv.hi < 0 {
                                     merge_verdict(oob_verdicts, inst.cpg_node, V2Verdict::MustBug);
-                                } else if (idx_v.iv.hi >= cap && idx_v.iv.hi <= cap.saturating_add(64) && idx_v.iv.lo >= 0)
+                                } else if (idx_v.iv.hi == cap && idx_v.iv.lo >= 0)
                                     || (idx_v.iv.lo < 0 && idx_v.iv.lo >= -16 && idx_v.iv.hi < cap && idx_v.iv.hi >= 0)
                                 {
                                     merge_verdict(oob_verdicts, inst.cpg_node, V2Verdict::MayBug);
@@ -2642,19 +2642,29 @@ fn step_block(
                             }
                         }
                         _ => {
-                            state.fields.clear();
-                            state.heap_fields.clear();
+                            let call_recv = if inst.type_sym != SYM_NONE {
+                                shard.symbol_str(inst.type_sym)
+                            } else {
+                                ""
+                            };
+                            let unrelated_cpp_recv = !call_recv.is_empty() && call_recv != "this";
+                            if unrelated_cpp_recv {
+                                state.fields.retain(|k, _| k.starts_with("this::"));
+                                state.heap_fields.retain(|k, _| k.starts_with("this::"));
+                            } else {
+                                state.fields.clear();
+                                state.heap_fields.clear();
+                            }
                             state.nonnull_exprs.clear();
                         }
                     }
                 }
 
-                // Standard assertion calls refine their condition argument to truthy
-                if matches!(
+                // Standard and project assertion calls (`assert`, `*_assert`, `*Assert`, `CHECK`, etc.) refine their condition to truthy
+                if (matches!(
                     sym,
-                    "assert" | "__assert" | "serverAssert" | "DEBUGASSERT" | "redisAssert"
-                    | "CHECK" | "DCHECK" | "Q_ASSERT" | "g_assert"
-                ) {
+                    "assert" | "__assert" | "DEBUGASSERT" | "CHECK" | "DCHECK" | "Q_ASSERT" | "g_assert"
+                ) || ((sym.ends_with("_assert") || sym.ends_with("Assert")) && !sym.contains("static_assert") && !sym.contains("STATIC_ASSERT"))) {
                     if let Some(&(_, cond_vid)) = arg_vals.iter().find(|(idx, _)| *idx == 0) {
                         refine_branch(state, cond_vid, true, rel_summaries, 0);
                     }

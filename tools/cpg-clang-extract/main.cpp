@@ -42,6 +42,20 @@
 
 using namespace clang;
 
+static inline int64_t safeSExt64(const llvm::APInt &ap) {
+    if (ap.getBitWidth() <= 64) return ap.getSExtValue();
+    if (ap.getMinSignedBits() <= 64) return ap.getSExtValue();
+    return ap.isNegative() ? INT64_MIN : INT64_MAX;
+}
+static inline uint64_t safeZExt64(const llvm::APInt &ap) {
+    return ap.getActiveBits() <= 64 ? ap.getZExtValue() : UINT64_MAX;
+}
+static inline int64_t safeLit64(const llvm::APInt &ap) {
+    if (ap.getActiveBits() <= 64) return static_cast<int64_t>(ap.getZExtValue());
+    return INT64_MAX;
+}
+
+
 namespace {
 
 static constexpr char SHARD_MAGIC[8] = {'T','U','S','H','A','R','D','5'};
@@ -1404,7 +1418,7 @@ class CpgExtractorVisitor {
                     return sv;
                 }
                 if (const auto* il = dyn_cast<IntegerLiteral>(E)) {
-                    int64_t v = il->getValue().getSExtValue();
+                    int64_t v = safeLit64(il->getValue());
                     uint32_t dst = next_val++;
                     emit(SSA_ConstInt, dst, SYM_NONE, SYM_NONE, SYM_NONE, SYM_NONE,
                          v, cpg_nid, fl | SSAF_HasConstVal);
@@ -1444,7 +1458,7 @@ class CpgExtractorVisitor {
                     int64_t sz = 1;
                     Expr::EvalResult er;
                     if (!uett->isValueDependent() && uett->EvaluateAsInt(er, Ctx)) {
-                        sz = er.Val.getInt().getSExtValue();
+                        sz = safeSExt64(er.Val.getInt());
                         if (sz <= 0) sz = 1;
                     }
                     uint32_t dst = next_val++;
@@ -1456,7 +1470,7 @@ class CpgExtractorVisitor {
                 if (const auto* dre = dyn_cast<DeclRefExpr>(E)) {
                     const ValueDecl* d = dre->getDecl();
                     if (const auto* ecd = dyn_cast_or_null<EnumConstantDecl>(d)) {
-                        int64_t ev = ecd->getInitVal().getSExtValue();
+                        int64_t ev = safeSExt64(ecd->getInitVal());
                         uint32_t dst = next_val++;
                         emit(SSA_ConstInt, dst, SYM_NONE, SYM_NONE, SYM_NONE, SYM_NONE,
                              ev, cpg_nid, fl | SSAF_HasConstVal);
@@ -1487,7 +1501,7 @@ class CpgExtractorVisitor {
                             !vd->getType()->isDependentType() && !vd->getInit()->isValueDependent()) {
                             Expr::EvalResult er;
                             if (vd->getInit()->EvaluateAsInt(er, Ctx)) {
-                                cval = er.Val.getInt().getSExtValue();
+                                cval = safeSExt64(er.Val.getInt());
                                 vfl |= SSAF_HasConstVal | SSAF_IsStaticConst;
                             }
                         }
@@ -1693,7 +1707,7 @@ class CpgExtractorVisitor {
                 if (!E->isValueDependent() && E->getType()->isIntegerType()) {
                     Expr::EvalResult er;
                     if (E->EvaluateAsInt(er, Ctx)) {
-                        int64_t cv = er.Val.getInt().getSExtValue();
+                        int64_t cv = safeSExt64(er.Val.getInt());
                         uint32_t dst = next_val++;
                         emit(SSA_ConstInt, dst, SYM_NONE, SYM_NONE, SYM_NONE, SYM_NONE,
                              cv, cpg_nid, fl | SSAF_HasConstVal);
@@ -1720,7 +1734,7 @@ class CpgExtractorVisitor {
                                     if (vd->getType()->isArrayType()) {
                                         int64_t arr_len = 0;
                                         if (const auto* cat = dyn_cast<ConstantArrayType>(vd->getType().getCanonicalType().getTypePtr())) {
-                                            uint64_t sz = cat->getSize().getZExtValue();
+                                            uint64_t sz = safeZExt64(cat->getSize());
                                             if (sz > 0 && sz <= (1ULL << 30)) arr_len = (int64_t)sz;
                                         }
                                         uint32_t av = next_val++;
@@ -1811,7 +1825,7 @@ class CpgExtractorVisitor {
                                 Expr::EvalResult er;
                                 if (cs->getLHS() && !cs->getLHS()->isValueDependent() &&
                                     cs->getLHS()->EvaluateAsInt(er, Ctx)) {
-                                    em.case_val = er.Val.getInt().getSExtValue();
+                                    em.case_val = safeSExt64(er.Val.getInt());
                                 }
                             } else if (isa<DefaultStmt>(lbl)) {
                                 em.edge_kind = 4;
@@ -1828,12 +1842,16 @@ class CpgExtractorVisitor {
     }
 
     void build_clang_cfg(const FunctionDecl* fd, uint32_t fn_nid, size_t cfg_edge_start) {
-        if (!fd || !fd->hasBody()) return;
+        if (!fd || !fd->hasBody() || fd->isInvalidDecl() || fd->isDependentContext()) return;
+        const Stmt* body = fd->getBody();
+        if (!body) return;
+        bool has_err = Ctx.getDiagnostics().hasErrorOccurred();
+        if (Ctx.getDiagnostics().hasFatalErrorOccurred()) return;
         CFG::BuildOptions bo;
-        bo.AddImplicitDtors = true;
+        bo.AddImplicitDtors = !has_err;
         bo.AddTemporaryDtors = false;
         bo.PruneTriviallyFalseEdges = true;
-        bo.AddInitializers = true;
+        bo.AddInitializers = !has_err;
 
         std::unique_ptr<CFG> cfg = CFG::buildCFG(fd, fd->getBody(), &Ctx, bo);
         if (!cfg) return;
@@ -3036,7 +3054,15 @@ class CpgExtractorVisitor {
             }
 
             if (const auto* md = dyn_cast<CXXMethodDecl>(fd)) {
-                for (const CXXMethodDecl* base_m : md->overridden_methods()) {
+                std::queue<const CXXMethodDecl*> ov_q;
+                std::unordered_set<const CXXMethodDecl*> ov_seen;
+                for (const CXXMethodDecl* bm : md->overridden_methods()) {
+                    const CXXMethodDecl* canon_bm = bm->getCanonicalDecl();
+                    if (ov_seen.insert(canon_bm).second) ov_q.push(bm);
+                }
+                while (!ov_q.empty()) {
+                    const CXXMethodDecl* base_m = ov_q.front();
+                    ov_q.pop();
                     InitBinding b{};
                     b.row_idx = -1;
                     b.col_idx = -1;
@@ -3047,6 +3073,10 @@ class CpgExtractorVisitor {
                     b.node_id = nid;
                     b.is_func_ptr = 1;
                     S.init_bindings.push_back(b);
+                    for (const CXXMethodDecl* parent_m : base_m->overridden_methods()) {
+                        const CXXMethodDecl* canon_pm = parent_m->getCanonicalDecl();
+                        if (ov_seen.insert(canon_pm).second) ov_q.push(parent_m);
+                    }
                 }
             }
 
@@ -3158,7 +3188,7 @@ class CpgExtractorVisitor {
                 if (!ety.isNull() && !ety->isIncompleteType() && !ety->isDependentType() &&
                     !Ctx.getDiagnostics().hasUncompilableErrorOccurred()) {
                     uint64_t elem_bytes = Ctx.getTypeSizeInChars(ety).getQuantity();
-                    int64_t total_bytes = static_cast<int64_t>(cat->getSize().getZExtValue() * elem_bytes);
+                    int64_t total_bytes = static_cast<int64_t>(safeZExt64(cat->getSize()) * elem_bytes);
                     GuardMeta gm{total_bytes, nid, current_fn, sym, SYM_NONE, 5, 0, {}};
                     S.guard_metas.push_back(gm);
                 }

@@ -678,7 +678,10 @@ fn main() -> Result<()> {
                     let fb_cmds: Vec<CompileCommand> = missing_idxs.iter().map(|&i| commands[i].clone()).collect();
                     let fuzzy = FuzzyExtractor::new(&project_dir, &commands);
                     let (fb_shards, _, _, _) = fuzzy.extract_all_parallel(&fb_cmds, &cache_dir)?;
-                    for (slot, sh) in missing_idxs.into_iter().zip(fb_shards.into_iter()) {
+                    for (slot, mut sh) in missing_idxs.into_iter().zip(fb_shards.into_iter()) {
+                        for sp in &mut sh.node_span {
+                            sp.file_id = slot as u32;
+                        }
                         final_shards[slot] = Some(sh);
                     }
                 }
@@ -696,6 +699,14 @@ fn main() -> Result<()> {
             }
         }
     };
+
+    // Normalize `node_span.file_id` to each shard's true TU slot (prevents cache/fallback file_id drift)
+    for (slot, sh) in shards.iter_mut().enumerate() {
+        let fid = slot as u32;
+        for sp in &mut sh.node_span {
+            sp.file_id = fid;
+        }
+    }
 
     // 2. Whole-Program Cross-TU Linker + LibraryModelDb + Andersen + SVFG + IFDS + Parallel PathCheck
     let t_deep = Instant::now();

@@ -434,7 +434,11 @@ pub fn link_whole_program(
                 && (b.is_func_ptr == 1 || (b.val_int == NO_INT_VAL && !field_name.starts_with("__")));
             if maybe_fn {
                 let resolved = resolve_fn(t, &val_name, None).or_else(|| {
-                    if b.is_func_ptr == 1 && is_std_extern_fn(&val_name) {
+                    if b.is_func_ptr == 1 && table_name.contains("::") && (b.node_id as usize) < s.node_kind.len()
+                        && s.node_kind[b.node_id as usize] == NodeKind::FunctionDecl as u8
+                    {
+                        Some(base + b.node_id)
+                    } else if b.is_func_ptr == 1 && is_std_extern_fn(&val_name) {
                         Some(get_or_alloc_extern_fn(&val_name, &mut alloc_node))
                     } else {
                         None
@@ -450,6 +454,16 @@ pub fn link_whole_program(
                             .entry(table_name.clone())
                             .or_default()
                             .insert(target_fn);
+                        if table_name.contains("::") {
+                            let parts: Vec<&str> = table_name.split("::").collect();
+                            if parts.len() >= 2 {
+                                let short_cm = format!("{}::{}", parts[parts.len() - 2], parts[parts.len() - 1]);
+                                ptr_key_to_fns
+                                    .entry(short_cm)
+                                    .or_default()
+                                    .insert(target_fn);
+                            }
+                        }
                     }
                     if !field_name.is_empty() && !field_name.starts_with("__") {
                         bare_field_to_fns
@@ -794,6 +808,14 @@ pub fn link_whole_program(
                             None
                         }
                     };
+                    if let Some(ov_set) = ptr_key_to_fns.get(callee_name) {
+                        for &ov_fn in ov_set {
+                            part.indirects.push((call_gid, ov_fn));
+                            if cs.enclosing_fn != u32::MAX {
+                                part.fn_to_callee_fns.push((base + cs.enclosing_fn, ov_fn));
+                            }
+                        }
+                    }
                     if let Some(target_fn) = resolved_target {
                         if cs.enclosing_fn != u32::MAX {
                             part.fn_to_callee_fns.push((base + cs.enclosing_fn, target_fn));
