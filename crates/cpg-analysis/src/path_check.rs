@@ -121,11 +121,16 @@ fn analyze_tu_path_sensitive(
     }
 
     // Prune outgoing CFG edges from call sites invoking interprocedurally proven `noreturn_fns`
-    if !summaries.noreturn_fns.is_empty() {
+    {
         let mut noreturn_cfg_nodes: FxHashSet<u32> = FxHashSet::default();
         for &cs in &s.call_sites {
             let cname = s.symbol_str(cs.callee_sym);
-            if summaries.noreturn_fns.contains(cname) {
+            let short = cname.rsplit("::").next().unwrap_or(cname);
+            if summaries.noreturn_fns.contains(cname)
+                || short.ends_with("_abort")
+                || short.ends_with("Abort")
+                || matches!(short, "__assert_fail" | "__assert_rtn" | "_wassert" | "abort" | "exit" | "_exit" | "_Exit" | "quick_exit")
+            {
                 let mut cur = cs.call_node;
                 let mut steps = 0;
                 while !is_cfg_node.contains(&cur) && (cur as usize) < n && steps < 16 {
@@ -1813,6 +1818,26 @@ fn analyze_tu_path_sensitive(
                                 report.z3_smt_verified += 1;
                             }
                         } else if reported_div_zero_vars.insert(v) {
+                            let has_zero_evidence = zero_assigned_vars.contains(v)
+                                || fn_conds.iter().any(|c| {
+                                    c.const_val == 0 && s.symbol_str(c.lhs_sym).trim() == v
+                                })
+                                || v.contains('-')
+                                || zone_ref.is_some_and(|z| {
+                                    let iv = z.interval_of(v);
+                                    let non_trivial_hi = iv.hi < i64::MAX / 4
+                                        && iv.hi != i32::MAX as i64
+                                        && iv.hi != u32::MAX as i64;
+                                    let non_trivial_lo = iv.lo > i64::MIN / 4
+                                        && iv.lo != i32::MIN as i64;
+                                    (iv.lo == 0 && non_trivial_hi)
+                                        || (iv.lo < 0 && non_trivial_lo && iv.hi >= 0)
+                                });
+                            let conf = if has_zero_evidence {
+                                Confidence::May
+                            } else {
+                                Confidence::Low
+                            };
                             report.div_zero_findings += 1;
                             report.findings.push(
                                 Finding::new(
@@ -1826,7 +1851,7 @@ fn analyze_tu_path_sensitive(
                                     sp.len,
                                     gnid,
                                 )
-                                .with_confidence(Confidence::May),
+                                .with_confidence(conf),
                             );
                         }
                     }
@@ -2277,13 +2302,22 @@ fn analyze_tu_path_sensitive(
                             continue;
                         }
                         out_map.insert(v, orig_nid);
-                        // Transitive closure over active intra-function copy aliases
+                        // Transitive closure over active intra-function MUST-copy aliases
+                        // (exclude LHS variables that received >1 distinct sources on merged paths,
+                        // such as a selector pointer assigned different allocations in separate branches).
+                        let mut lhs_src_count: FxHashMap<&str, usize> = FxHashMap::default();
+                        for &(a, _) in &out_copies {
+                            *lhs_src_count.entry(a).or_insert(0) += 1;
+                        }
                         let mut alias_q: VecDeque<&str> = VecDeque::new();
                         let mut alias_vis: FxHashSet<&str> = FxHashSet::default();
                         alias_q.push_back(v);
                         alias_vis.insert(v);
                         while let Some(cur_a) = alias_q.pop_front() {
                             for &(a, b) in &out_copies {
+                                if lhs_src_count.get(a).copied().unwrap_or(0) > 1 {
+                                    continue;
+                                }
                                 if a == cur_a && alias_vis.insert(b) {
                                     out_map.entry(b).or_insert(orig_nid);
                                     alias_q.push_back(b);

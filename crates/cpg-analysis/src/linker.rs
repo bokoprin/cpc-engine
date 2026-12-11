@@ -729,6 +729,143 @@ pub fn link_whole_program(
     }
 
     // -------------------------------------------------------------------------
+    // Pass 2.5: General Path-Sensitive Dispatch-Table Summaries
+    // Collect 1D/2D function-pointer dispatch tables (`table[idx]` / `table[row][col]`)
+    // and selector functions `S(p0, ..., pk, ...)` returning `table[...][pk + offset]`
+    // so guarded indirect callsites can prune provably unreachable table entries.
+    // Map table_name -> (target_dim: 0 for 1D, 1 for 2D; Vec<(col_or_row_idx, target_fn_gid)>)
+    let mut dispatch_table_cols: FxHashMap<String, (u8, Vec<(i64, u32)>)> = FxHashMap::default();
+    for (table_name, entries) in &all_table_bindings {
+        let mut cols: Vec<(i64, u32)> = Vec::new();
+        let mut is_2d = false;
+        for &(t_idx, _base, b) in entries {
+            if b.is_func_ptr == 0 && b.val_int != NO_INT_VAL {
+                continue;
+            }
+            let idx = if b.col_idx >= 0 {
+                is_2d = true;
+                b.col_idx
+            } else if b.row_idx >= 0 {
+                b.row_idx
+            } else {
+                continue;
+            };
+            let vname = shards[t_idx].symbol_str(b.val_sym);
+            if let Some(tf) = resolve_fn(t_idx, vname, None) {
+                cols.push((idx, tf));
+            }
+        }
+        if !cols.is_empty() {
+            dispatch_table_cols.insert(table_name.clone(), (if is_2d { 1 } else { 0 }, cols));
+        }
+    }
+
+    // Map selector function name -> Vec<(table_name, param_idx, index_offset)>
+    let mut selector_summaries: FxHashMap<String, Vec<(String, usize, i64)>> = FxHashMap::default();
+    if !dispatch_table_cols.is_empty() {
+        use cpg_builder::{SsaOp, NO_INT_VAL};
+        for (t, s) in shards.iter().enumerate() {
+            let base = node_bases[t];
+            let mut insts_by_fn: FxHashMap<u32, Vec<usize>> = FxHashMap::default();
+            for (idx, inst) in s.ssa_insts.iter().enumerate() {
+                if inst.enclosing_fn != u32::MAX {
+                    insts_by_fn.entry(inst.enclosing_fn).or_default().push(idx);
+                }
+            }
+            for (fn_lid, idxs) in insts_by_fn {
+                let Some(fn_name) = fn_id_to_name.get(&(base + fn_lid)) else { continue };
+                let mut param_name_to_idx: FxHashMap<&str, usize> = FxHashMap::default();
+                let mut val_const: FxHashMap<u32, i64> = FxHashMap::default();
+                let mut val_param_off: FxHashMap<u32, (usize, i64)> = FxHashMap::default();
+                let mut val_table: FxHashMap<u32, (String, u8)> = FxHashMap::default();
+                let mut found: Vec<(String, usize, i64)> = Vec::new();
+                for &ii in &idxs {
+                    let inst = &s.ssa_insts[ii];
+                    let op = inst.op;
+                    if op == SsaOp::Param as u8 {
+                        if inst.const_val >= 0 {
+                            let pidx = inst.const_val as usize;
+                            if inst.sym_id != u32::MAX {
+                                param_name_to_idx.insert(s.symbol_str(inst.sym_id), pidx);
+                            }
+                            if inst.dst_val != u32::MAX {
+                                val_param_off.insert(inst.dst_val, (pidx, 0));
+                            }
+                        }
+                    } else if op == SsaOp::ConstInt as u8 {
+                        if inst.dst_val != u32::MAX && inst.const_val != NO_INT_VAL {
+                            val_const.insert(inst.dst_val, inst.const_val);
+                        }
+                    } else if op == SsaOp::Load as u8 {
+                        if inst.dst_val != u32::MAX && inst.sym_id != u32::MAX {
+                            let sym = s.symbol_str(inst.sym_id);
+                            if let Some(&pidx) = param_name_to_idx.get(sym) {
+                                val_param_off.insert(inst.dst_val, (pidx, 0));
+                            } else if inst.const_val != NO_INT_VAL {
+                                val_const.insert(inst.dst_val, inst.const_val);
+                            }
+                        }
+                    } else if op == SsaOp::Copy as u8 {
+                        if inst.dst_val != u32::MAX && inst.src1_val != u32::MAX {
+                            if let Some(&po) = val_param_off.get(&inst.src1_val) {
+                                val_param_off.insert(inst.dst_val, po);
+                            }
+                            if let Some(&c) = val_const.get(&inst.src1_val) {
+                                val_const.insert(inst.dst_val, c);
+                            }
+                            if let Some(tn) = val_table.get(&inst.src1_val).cloned() {
+                                val_table.insert(inst.dst_val, tn);
+                            }
+                        }
+                    } else if op == SsaOp::Add as u8 {
+                        if inst.dst_val != u32::MAX {
+                            if let (Some(&(pidx, off)), Some(&c)) = (val_param_off.get(&inst.src1_val), val_const.get(&inst.src2_val)) {
+                                val_param_off.insert(inst.dst_val, (pidx, off.saturating_add(c)));
+                            } else if let (Some(&c), Some(&(pidx, off))) = (val_const.get(&inst.src1_val), val_param_off.get(&inst.src2_val)) {
+                                val_param_off.insert(inst.dst_val, (pidx, off.saturating_add(c)));
+                            }
+                        }
+                    } else if op == SsaOp::Sub as u8 {
+                        if inst.dst_val != u32::MAX {
+                            if let (Some(&(pidx, off)), Some(&c)) = (val_param_off.get(&inst.src1_val), val_const.get(&inst.src2_val)) {
+                                val_param_off.insert(inst.dst_val, (pidx, off.saturating_sub(c)));
+                            }
+                        }
+                    } else if op == SsaOp::AddrOf as u8 {
+                        if inst.dst_val != u32::MAX {
+                            if inst.sym_id != u32::MAX {
+                                let sym = s.symbol_str(inst.sym_id);
+                                if dispatch_table_cols.contains_key(sym) {
+                                    val_table.insert(inst.dst_val, (sym.to_string(), 0));
+                                }
+                            } else if let Some(td) = val_table.get(&inst.src1_val).cloned() {
+                                val_table.insert(inst.dst_val, td);
+                            }
+                        }
+                    } else if op == SsaOp::Deref as u8 {
+                        if let Some((tn, dim)) = val_table.get(&inst.src1_val).cloned() {
+                            if inst.dst_val != u32::MAX {
+                                val_table.insert(inst.dst_val, (tn.clone(), dim.saturating_add(1)));
+                            }
+                            let target_dim = dispatch_table_cols.get(&tn).map(|(td, _)| *td).unwrap_or(0);
+                            if dim == target_dim {
+                                if let Some(&(pidx, off)) = val_param_off.get(&inst.src2_val) {
+                                    let entry = (tn, pidx, off);
+                                    if !found.contains(&entry) {
+                                        found.push(entry);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if !found.is_empty() {
+                    selector_summaries.insert(fn_name.clone(), found);
+                }
+            }
+        }
+    }
+
     // Pass 3: Parallel Cross-TU Direct Call Linking + Precision Indirect Call Resolution + Interproc DF
     // -------------------------------------------------------------------------
     struct Pass3Part {
@@ -801,7 +938,9 @@ pub fn link_whole_program(
                             if is_overloaded && tf == base + cs.enclosing_fn {
                                 None
                             } else {
-                                part.calls.push((call_gid, tf));
+                                if intra_call_target.get(&cs.call_node) != Some(&tf) {
+                                    part.calls.push((call_gid, tf));
+                                }
                                 Some(tf)
                             }
                         } else {
@@ -919,6 +1058,145 @@ pub fn link_whole_program(
                                 .collect();
                             if !arity_matched.is_empty() {
                                 targets = arity_matched;
+                            }
+                        }
+                    }
+
+                    // Stage 4: Path-Sensitive Dispatch-Table Range Pruning
+                    if targets.len() > 1 && cs.enclosing_fn != u32::MAX && !selector_summaries.is_empty() {
+                        let mut sel_callee_name: Option<String> = None;
+                        for pc in &s.ptr_constraints {
+                            if pc.enclosing_fn == cs.enclosing_fn {
+                                let lhs = strip_fn_ptr_expr(s.symbol_str(pc.lhs_sym));
+                                if lhs == clean_callee || lhs.ends_with(&format!("::{}", clean_callee)) {
+                                    let rhs = s.symbol_str(pc.rhs_sym);
+                                    let rhs_fn = rhs.strip_suffix("::__ret").unwrap_or(rhs);
+                                    if selector_summaries.contains_key(rhs_fn) {
+                                        sel_callee_name = Some(rhs_fn.to_string());
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if sel_callee_name.is_none() {
+                            use cpg_builder::SsaOp;
+                            let mut call_val_to_fn: FxHashMap<u32, String> = FxHashMap::default();
+                            for inst in &s.ssa_insts {
+                                if inst.enclosing_fn != cs.enclosing_fn {
+                                    continue;
+                                }
+                                if inst.op == SsaOp::Call as u8 && inst.dst_val != u32::MAX && inst.sym_id != u32::MAX {
+                                    let cn = s.symbol_str(inst.sym_id);
+                                    if selector_summaries.contains_key(cn) {
+                                        call_val_to_fn.insert(inst.dst_val, cn.to_string());
+                                    }
+                                } else if inst.op == SsaOp::Copy as u8 && inst.dst_val != u32::MAX {
+                                    if let Some(cn) = call_val_to_fn.get(&inst.src1_val).cloned() {
+                                        call_val_to_fn.insert(inst.dst_val, cn);
+                                    }
+                                } else if inst.op == SsaOp::Store as u8 && inst.sym_id != u32::MAX {
+                                    let vn = s.symbol_str(inst.sym_id);
+                                    if vn == clean_callee {
+                                        if let Some(cn) = call_val_to_fn.get(&inst.src2_val) {
+                                            sel_callee_name = Some(cn.clone());
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(sel_fn) = sel_callee_name {
+                            if let Some(sel_tables) = selector_summaries.get(&sel_fn) {
+                                let call_start = s.node_span[cs.call_node as usize].start_byte;
+                                let mut best_sel_call: Option<u32> = None;
+                                let mut best_sel_pos: u32 = 0;
+                                for &sc in &s.call_sites {
+                                    if sc.enclosing_fn == cs.enclosing_fn
+                                        && sc.is_indirect == 0
+                                        && s.symbol_str(sc.callee_sym) == sel_fn
+                                    {
+                                        let sp = s.node_span[sc.call_node as usize].start_byte;
+                                        if sp <= call_start && sp >= best_sel_pos {
+                                            best_sel_pos = sp;
+                                            best_sel_call = Some(sc.call_node);
+                                        }
+                                    }
+                                }
+                                if let Some(sel_call_nid) = best_sel_call {
+                                    let mut arg_exprs: FxHashMap<usize, String> = FxHashMap::default();
+                                    for ca in &s.call_args {
+                                        if ca.call_node == sel_call_nid {
+                                            let asym = s.symbol_str(ca.arg_sym).trim();
+                                            if !asym.is_empty() {
+                                                arg_exprs.insert(ca.arg_index as usize, asym.to_string());
+                                            }
+                                        }
+                                    }
+                                    let mut param_bounds: FxHashMap<usize, (i64, i64)> = FxHashMap::default();
+                                    for &(_, pidx, _) in sel_tables {
+                                        let Some(arg_sym) = arg_exprs.get(&pidx) else { continue };
+                                        let mut lo = i64::MIN / 2;
+                                        let mut hi = i64::MAX / 2;
+                                        for pcond in &s.path_conds {
+                                            if pcond.enclosing_fn != cs.enclosing_fn
+                                                || pcond.const_val == cpg_builder::NO_INT_VAL
+                                            {
+                                                continue;
+                                            }
+                                            if s.symbol_str(pcond.lhs_sym).trim() != arg_sym.as_str() {
+                                                continue;
+                                            }
+                                            if pcond.target_node != u32::MAX && (pcond.target_node as usize) < s.node_span.len() {
+                                                let tsp = s.node_span[pcond.target_node as usize];
+                                                let in_branch = pcond.target_node != pcond.branch_node
+                                                    && call_start >= tsp.start_byte
+                                                    && call_start < tsp.start_byte.saturating_add(tsp.len);
+                                                let post_early_exit = pcond.target_node == pcond.branch_node
+                                                    && call_start >= tsp.start_byte.saturating_add(tsp.len);
+                                                if in_branch || post_early_exit {
+                                                    match pcond.op {
+                                                        0 => hi = hi.min(pcond.const_val.saturating_sub(1)),
+                                                        1 => hi = hi.min(pcond.const_val),
+                                                        2 => lo = lo.max(pcond.const_val.saturating_add(1)),
+                                                        3 => lo = lo.max(pcond.const_val),
+                                                        4 => {
+                                                            lo = lo.max(pcond.const_val);
+                                                            hi = hi.min(pcond.const_val);
+                                                        }
+                                                        _ => {}
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if lo > i64::MIN / 2 || hi < i64::MAX / 2 {
+                                            param_bounds.insert(pidx, (lo, hi));
+                                        }
+                                    }
+                                    if !param_bounds.is_empty() {
+                                        let mut feasible_fns: FxHashSet<u32> = FxHashSet::default();
+                                        for (tname, pidx, off) in sel_tables {
+                                            let Some((_, cols)) = dispatch_table_cols.get(tname) else { continue };
+                                            let (lo, hi) = param_bounds.get(pidx).copied().unwrap_or((i64::MIN / 2, i64::MAX / 2));
+                                            let col_lo = lo.saturating_add(*off);
+                                            let col_hi = hi.saturating_add(*off);
+                                            for &(cidx, tf) in cols {
+                                                if cidx >= col_lo && cidx <= col_hi {
+                                                    feasible_fns.insert(tf);
+                                                }
+                                            }
+                                        }
+                                        if !feasible_fns.is_empty() {
+                                            let pruned: FxHashSet<u32> = targets
+                                                .iter()
+                                                .copied()
+                                                .filter(|gid| feasible_fns.contains(gid))
+                                                .collect();
+                                            if !pruned.is_empty() {
+                                                targets = pruned;
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -1683,8 +1961,8 @@ pub fn link_whole_program(
     summary.points_to_edges = points_to_edges.len();
 
     let extra_edges = vec![
-        GlobalEdgeList { layer_id: EdgeLayer::Call.as_u32(), edges: call_edges },
-        GlobalEdgeList { layer_id: EdgeLayer::IndirectCall.as_u32(), edges: indirect_edges },
+        GlobalEdgeList { layer_id: EdgeLayer::Call.as_u32(), edges: { call_edges.sort_unstable(); call_edges.dedup(); call_edges } },
+        GlobalEdgeList { layer_id: EdgeLayer::IndirectCall.as_u32(), edges: { indirect_edges.sort_unstable(); indirect_edges.dedup(); indirect_edges } },
         GlobalEdgeList { layer_id: EdgeLayer::PointsTo.as_u32(), edges: points_to_edges },
         GlobalEdgeList { layer_id: EdgeLayer::StateTransition.as_u32(), edges: stm_edges },
         GlobalEdgeList { layer_id: EdgeLayer::MsgFlow.as_u32(), edges: msg_edges },

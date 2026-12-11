@@ -1261,6 +1261,18 @@ class CpgExtractorVisitor {
                    n == "BUG_ON" || n == "CHECK" || n == "DCHECK";
         };
 
+        std::unordered_set<const Stmt*> cfg_split_subexprs;
+        for (const CFGBlock* b : order) {
+            const Stmt* t = b->getTerminatorStmt();
+            if (const auto* bo = dyn_cast_or_null<BinaryOperator>(t)) {
+                if (bo->getOpcode() == BO_LOr || bo->getOpcode() == BO_LAnd) {
+                    if (bo->getRHS()) cfg_split_subexprs.insert(bo->getRHS()->IgnoreParenImpCasts());
+                }
+            } else if (const auto* co = dyn_cast_or_null<ConditionalOperator>(t)) {
+                if (co->getTrueExpr()) cfg_split_subexprs.insert(co->getTrueExpr()->IgnoreParenImpCasts());
+                if (co->getFalseExpr()) cfg_split_subexprs.insert(co->getFalseExpr()->IgnoreParenImpCasts());
+            }
+        }
         for (const CFGBlock* b : order) {
             uint32_t bid = b->getBlockID();
             uint32_t inst_start = static_cast<uint32_t>(S.ssa_insts.size());
@@ -1301,8 +1313,9 @@ class CpgExtractorVisitor {
                 }
             }
 
-            std::unordered_map<const Stmt*, uint32_t> val_cache;
 
+            std::unordered_map<const Stmt*, uint32_t> val_cache;
+            bool suppress_verdicts = false;
             std::function<uint32_t(const Expr*, int)> lower_expr;
             std::function<void(const Expr*, uint32_t, uint32_t, int)> emit_store_lvalue;
 
@@ -1360,7 +1373,7 @@ class CpgExtractorVisitor {
                 auto itc = val_cache.find(E);
                 if (itc != val_cache.end()) return itc->second;
 
-                uint32_t cpg_nid = lookup_cpg(E);
+                uint32_t cpg_nid = suppress_verdicts ? SYM_NONE : lookup_cpg(E);
                 uint8_t fl = type_flags(E->getType());
 
                 if (const auto* pe = dyn_cast<ParenExpr>(E)) {
@@ -1465,6 +1478,13 @@ class CpgExtractorVisitor {
                     uint32_t dst = next_val++;
                     emit(SSA_Sizeof, dst, SYM_NONE, SYM_NONE, SYM_NONE, SYM_NONE,
                          sz, cpg_nid, fl | SSAF_IsUnsigned | SSAF_HasConstVal);
+                    val_cache[E] = dst;
+                    return dst;
+                }
+                if (isa<CXXThisExpr>(E)) {
+                    uint32_t dst = next_val++;
+                    emit(SSA_Load, dst, SYM_NONE, SYM_NONE, S.intern("this"), SYM_NONE,
+                         NO_INT_VAL, cpg_nid, fl | SSAF_IsPointer);
                     val_cache[E] = dst;
                     return dst;
                 }
@@ -1636,7 +1656,13 @@ class CpgExtractorVisitor {
                     };
                     uint8_t op = map_binop(bk);
                     uint32_t lv = lower_expr(bo->getLHS(), depth + 1);
+                    bool prev_sup = suppress_verdicts;
+                    if ((bk == BO_LOr || bk == BO_LAnd) && bo->getRHS() &&
+                        cfg_split_subexprs.count(bo->getRHS()->IgnoreParenImpCasts())) {
+                        suppress_verdicts = true;
+                    }
                     uint32_t rv = lower_expr(bo->getRHS(), depth + 1);
+                    suppress_verdicts = prev_sup;
                     if (op != SSA_Nop) {
                         uint32_t dst = next_val++;
                         emit(op, dst, lv, rv, SYM_NONE, SYM_NONE, NO_INT_VAL, cpg_nid, fl);
@@ -1650,10 +1676,27 @@ class CpgExtractorVisitor {
                 }
                 if (const auto* co = dyn_cast<ConditionalOperator>(E)) {
                     uint32_t cv = lower_expr(co->getCond(), depth + 1);
+                    bool prev_sup = suppress_verdicts;
+                    if (co->getTrueExpr() && cfg_split_subexprs.count(co->getTrueExpr()->IgnoreParenImpCasts())) {
+                        suppress_verdicts = true;
+                    }
                     uint32_t tv = lower_expr(co->getTrueExpr(), depth + 1);
+                    suppress_verdicts = prev_sup;
+                    if (co->getFalseExpr() && cfg_split_subexprs.count(co->getFalseExpr()->IgnoreParenImpCasts())) {
+                        suppress_verdicts = true;
+                    }
                     uint32_t fv = lower_expr(co->getFalseExpr(), depth + 1);
+                    suppress_verdicts = prev_sup;
                     uint32_t dst = next_val++;
                     emit(SSA_Select, dst, tv, fv, cv, SYM_NONE, NO_INT_VAL, cpg_nid, fl);
+                    val_cache[E] = dst;
+                    return dst;
+                }
+                if (const auto* de = dyn_cast<CXXDeleteExpr>(E)) {
+                    uint32_t av = lower_expr(de->getArgument(), depth + 1);
+                    uint32_t dst = next_val++;
+                    emit(SSA_CallArg, SYM_NONE, dst, av, SYM_NONE, SYM_NONE, 0, cpg_nid, SSAF_None);
+                    emit(SSA_Call, dst, SYM_NONE, SYM_NONE, S.intern("operator delete"), SYM_NONE, 1, cpg_nid, fl);
                     val_cache[E] = dst;
                     return dst;
                 }
@@ -1663,6 +1706,11 @@ class CpgExtractorVisitor {
                     if (const FunctionDecl* callee = call->getDirectCallee()) {
                         cname = callee->getNameAsString();
                         if (callee->isNoReturn()) cfl |= SSAF_IsNoreturn;
+                    }
+                    if (cname == "__builtin_expect" && call->getNumArgs() >= 1) {
+                        uint32_t av = lower_expr(call->getArg(0), depth + 1);
+                        val_cache[E] = av;
+                        return av;
                     }
                     if (is_nullable_alloc_name(cname)) cfl |= SSAF_IsNullableAlloc;
                     if (is_nonnull_alloc_name(cname)) cfl |= SSAF_IsNonnullAlloc;
@@ -1685,6 +1733,17 @@ class CpgExtractorVisitor {
                                         }
                                     }
                                 }
+                            } else if (const auto* dre = dyn_cast<DeclRefExpr>(a_un)) {
+                                if (const FunctionDecl* callee = call->getDirectCallee()) {
+                                    if (ai < callee->getNumParams()) {
+                                        QualType pt = callee->getParamDecl(ai)->getType();
+                                        if (pt->isLValueReferenceType() && !pt.getNonReferenceType().isConstQualified()) {
+                                            if (dre->getDecl()) {
+                                                out_var_sym = S.intern(dre->getDecl()->getNameAsString());
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                         emit(SSA_CallArg, SYM_NONE, dst, av, out_var_sym, SYM_NONE,
@@ -1692,8 +1751,23 @@ class CpgExtractorVisitor {
                     }
                     uint32_t recv_sym = SYM_NONE;
                     if (const auto* mce = dyn_cast<CXXMemberCallExpr>(call)) {
-                        std::string rname = extract_expr_symbol(mce->getImplicitObjectArgument());
-                        if (!rname.empty()) recv_sym = S.intern(rname);
+                        const Expr* obj_arg = mce->getImplicitObjectArgument();
+                        std::string rname = extract_expr_symbol(obj_arg);
+                        if (!rname.empty()) {
+                            recv_sym = S.intern(rname);
+                        } else if (obj_arg && !isa<CXXThisExpr>(obj_arg->IgnoreParenImpCasts())) {
+                            recv_sym = S.intern("<external_obj>");
+                        }
+                    } else if (const auto* oce = dyn_cast<CXXOperatorCallExpr>(call)) {
+                        if (oce->getNumArgs() >= 1 && isa_and_nonnull<CXXMethodDecl>(oce->getDirectCallee())) {
+                            const Expr* obj_arg = oce->getArg(0);
+                            std::string rname = extract_expr_symbol(obj_arg);
+                            if (!rname.empty() && rname != "this") {
+                                recv_sym = S.intern(rname);
+                            } else if (obj_arg && !isa<CXXThisExpr>(obj_arg->IgnoreParenImpCasts())) {
+                                recv_sym = S.intern("<external_obj>");
+                            }
+                        }
                     }
                     emit(SSA_Call, dst, SYM_NONE, SYM_NONE, S.intern(cname), recv_sym,
                          static_cast<int64_t>(nargs), cpg_nid, cfl);
@@ -2180,6 +2254,20 @@ class CpgExtractorVisitor {
                 active_null_guards = std::move(saved_ln);
                 active_bounds_guards = std::move(saved_lb);
             } else if (const auto* ds = dyn_cast<DoStmt>(St)) {
+                bool is_single_pass = false;
+                if (const Expr* dc = ds->getCond()) {
+                    const Expr* udc = dc->IgnoreParenImpCasts();
+                    if (const auto* bl = dyn_cast<CXXBoolLiteralExpr>(udc)) {
+                        is_single_pass = !bl->getValue();
+                    } else if (eval_const_int(udc, Ctx) == 0) {
+                        is_single_pass = true;
+                    }
+                }
+                if (is_single_pass) {
+                    body_exits = visit_stmt(ds->getBody(), nid, {nid}, cdg_ctrl);
+                    visit_expr(ds->getCond(), nid, false);
+                    return body_exits;
+                }
                 ++loop_depth; body_exits = visit_stmt(ds->getBody(), nid, {nid}, nid); --loop_depth;
                 ++loop_depth; visit_expr(ds->getCond(), nid, false); --loop_depth;
             } else if (const auto* rfs = dyn_cast<CXXForRangeStmt>(St)) {

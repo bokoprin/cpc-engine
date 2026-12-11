@@ -843,6 +843,7 @@ fn main() -> Result<()> {
     all_findings = dedup_findings(all_findings);
     all_findings.retain(|f| {
         finding_matches_profile(&f.rule_id, profile)
+            && (profile != OutputProfile::BugOnly || f.confidence != cpg_io::Confidence::Low)
             && (!exclude_tests || !is_test_like_path(&f.file_uri))
     });
 

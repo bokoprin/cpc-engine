@@ -392,14 +392,41 @@ impl ClangNativeExtractor {
                         }
                     }
 
+                    let batch_failed = !output.status.success();
                     let mut out_shards = Vec::with_capacity(job_outputs.len());
                     for (tu_idx, digest, out_tmp) in job_outputs {
                         if let Ok(f) = File::open(&out_tmp) {
                             if let Ok(shard) = read_tushard_stream(BufReader::with_capacity(256 * 1024, f)) {
-                                if shard.node_kind.len() > 2 {
+                                if !shard.node_kind.is_empty() {
                                     let _ = disk_cache.save(&digest, &shard);
                                     out_shards.push((tu_idx, Some(shard)));
                                     continue;
+                                }
+                            }
+                        }
+                        // Crash isolation: if the batch worker exited abnormally before reaching this TU,
+                        // retry this single TU in an isolated subprocess so one failing TU never cascades.
+                        if batch_failed {
+                            let cmd = &commands[tu_idx];
+                            let mut iso = Command::new(&self.extractor_bin);
+                            iso.arg(&cmd.file)
+                                .arg(&out_tmp)
+                                .arg(tu_idx.to_string())
+                                .args(Self::filter_clang_args(cmd));
+                            if cmd.directory.is_dir() {
+                                iso.current_dir(&cmd.directory);
+                            }
+                            if let Ok(iso_out) = iso.output() {
+                                if iso_out.status.success() {
+                                    if let Ok(f) = File::open(&out_tmp) {
+                                        if let Ok(shard) = read_tushard_stream(BufReader::with_capacity(256 * 1024, f)) {
+                                            if !shard.node_kind.is_empty() {
+                                                let _ = disk_cache.save(&digest, &shard);
+                                                out_shards.push((tu_idx, Some(shard)));
+                                                continue;
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }

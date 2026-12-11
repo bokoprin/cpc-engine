@@ -775,13 +775,10 @@ impl AbstractState {
                 changed = true;
             }
         }
-        for (k, v) in &other.ptr_alias {
-            if !self.ptr_alias.contains_key(k) {
-                self.ptr_alias.insert(k.clone(), v.clone());
-                if !widen {
-                    changed = true;
-                }
-            }
+        let prev_pa_len = self.ptr_alias.len();
+        self.ptr_alias.retain(|k, v| other.ptr_alias.get(k) == Some(v));
+        if self.ptr_alias.len() != prev_pa_len && !widen {
+            changed = true;
         }
         let prev_pas = self.ptr_alloc_size.len();
         self.ptr_alloc_size.retain(|k, v| other.ptr_alloc_size.get(k) == Some(v));
@@ -2679,6 +2676,8 @@ fn step_block(
                         | "errx" | "err" | "longjmp" | "siglongjmp"
                         | "__builtin_trap" | "__builtin_unreachable"
                     )
+                    || sym.ends_with("_abort")
+                    || sym.ends_with("Abort")
                     || summaries.map_or(false, |s| s.noreturn_fns.contains(sym))
                     || rel_summaries.v2_noreturn_fns.contains(&tu_sym)
                     || rel_summaries.v2_noreturn_fns.contains(sym);

@@ -11,6 +11,7 @@ use std::path::Path;
 pub enum Confidence {
     Must,
     May,
+    Low,
 }
 
 impl Default for Confidence {
@@ -24,6 +25,15 @@ impl Confidence {
         match self {
             Self::Must => "must",
             Self::May => "may",
+            Self::Low => "low",
+        }
+    }
+
+    pub fn rank(self) -> u8 {
+        match self {
+            Self::Must => 2,
+            Self::May => 1,
+            Self::Low => 0,
         }
     }
 }
@@ -95,8 +105,8 @@ pub fn dedup_findings(findings: Vec<Finding>) -> Vec<Finding> {
             f.message.clone(),
         );
         if let Some(&idx) = index_by_key.get(&key) {
-            if f.confidence == Confidence::Must && out[idx].confidence != Confidence::Must {
-                out[idx].confidence = Confidence::Must;
+            if f.confidence.rank() > out[idx].confidence.rank() {
+                out[idx].confidence = f.confidence;
             }
             if out[idx].code_flow.is_empty() && !f.code_flow.is_empty() {
                 out[idx].code_flow = f.code_flow;
