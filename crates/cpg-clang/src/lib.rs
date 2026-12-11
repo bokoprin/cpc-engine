@@ -285,6 +285,269 @@ impl ClangNativeExtractor {
             .collect::<Result<Vec<_>>>()?;
         Ok((shards, hits, miss_count, t0.elapsed()))
     }
+
+    /// Best-effort per-TU batched Clang extraction: never fails the whole project if
+    /// individual TUs fail to parse (e.g. OS-specific headers); failed TUs return `None`
+    /// so the caller can fall back to `FuzzyExtractor` only for those specific TUs.
+    pub fn extract_all_batched_best_effort(
+        &self,
+        commands: &[CompileCommand],
+        cache_dir: &std::path::Path,
+    ) -> Result<(Vec<Option<TuShard>>, usize, usize, Duration)> {
+        let t0 = Instant::now();
+        let disk_cache = TuDiskCache::open(cache_dir)?;
+
+        let probes: Vec<(usize, [u8; 32], Option<TuShard>)> = commands
+            .par_iter()
+            .enumerate()
+            .map(|(idx, cmd)| -> Result<_> {
+                let digest = TuCache::hash_tu(cmd)?;
+                let cached = disk_cache.load(&digest)?;
+                Ok((idx, digest, cached))
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        let mut results: Vec<Option<TuShard>> = (0..commands.len()).map(|_| None).collect();
+        let mut misses: Vec<(usize, [u8; 32])> = Vec::new();
+        let mut hits = 0usize;
+
+        for (idx, digest, opt) in probes {
+            if let Some(sh) = opt {
+                results[idx] = Some(sh);
+                hits += 1;
+            } else {
+                misses.push((idx, digest));
+            }
+        }
+
+        let miss_count = misses.len();
+        if !misses.is_empty() {
+            let workers = rayon::current_num_threads().max(1).min(miss_count);
+            let chunk_size = (miss_count + workers - 1) / workers;
+            let pid = std::process::id();
+
+            let extracted_batches: Vec<(Vec<(usize, Option<TuShard>)>, Vec<String>)> = misses
+                .par_chunks(chunk_size)
+                .enumerate()
+                .map(|(w_idx, chunk)| -> Result<(Vec<(usize, Option<TuShard>)>, Vec<String>)> {
+                    let batch_seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+                    let batch_file = std::env::temp_dir()
+                        .join(format!("cpg_batch_{}_{}_{}.tsv", pid, w_idx, batch_seq));
+                    let mut guard = TempFilesGuard(vec![batch_file.clone()]);
+                    let mut job_outputs: Vec<(usize, [u8; 32], PathBuf)> =
+                        Vec::with_capacity(chunk.len());
+                    {
+                        let mut bw = BufWriter::new(File::create(&batch_file)?);
+                        for &(tu_idx, digest) in chunk {
+                            let cmd = &commands[tu_idx];
+                            let shard_seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+                            let out_tmp = std::env::temp_dir().join(format!(
+                                "cpg_bsh_{}_{}_{}_{}.tushard",
+                                pid, w_idx, tu_idx, shard_seq
+                            ));
+                            guard.0.push(out_tmp.clone());
+                            write!(
+                                bw,
+                                "{}\t{}\t{}\t{}",
+                                tu_idx,
+                                escape_tsv_field(&cmd.file.to_string_lossy()),
+                                escape_tsv_field(&out_tmp.to_string_lossy()),
+                                escape_tsv_field(&cmd.directory.to_string_lossy()),
+                            )?;
+                            for a in Self::filter_clang_args(cmd) {
+                                write!(bw, "\t{}", escape_tsv_field(&a))?;
+                            }
+                            writeln!(bw)?;
+                            job_outputs.push((tu_idx, digest, out_tmp));
+                        }
+                        bw.flush()?;
+                    }
+
+                    let output = Command::new(&self.extractor_bin)
+                        .arg("--batch")
+                        .arg(&batch_file)
+                        .output()
+                        .with_context(|| {
+                            format!(
+                                "failed to execute batch worker {}",
+                                self.extractor_bin.display()
+                            )
+                        })?;
+
+                    let mut missing_headers: Vec<String> = Vec::new();
+                    let stderr_s = String::from_utf8_lossy(&output.stderr);
+                    for line in stderr_s.lines() {
+                        if let Some(pos) = line.find("' file not found") {
+                            let prefix = &line[..pos];
+                            if let Some(q) = prefix.rfind('\'') {
+                                let hdr = &prefix[q + 1..];
+                                if !hdr.is_empty()
+                                    && !hdr.starts_with('/')
+                                    && !hdr.contains("..")
+                                    && hdr.len() < 160
+                                {
+                                    missing_headers.push(hdr.to_string());
+                                }
+                            }
+                        }
+                    }
+
+                    let mut out_shards = Vec::with_capacity(job_outputs.len());
+                    for (tu_idx, digest, out_tmp) in job_outputs {
+                        if let Ok(f) = File::open(&out_tmp) {
+                            if let Ok(shard) = read_tushard_stream(BufReader::with_capacity(256 * 1024, f)) {
+                                if shard.node_kind.len() > 2 {
+                                    let _ = disk_cache.save(&digest, &shard);
+                                    out_shards.push((tu_idx, Some(shard)));
+                                    continue;
+                                }
+                            }
+                        }
+                        out_shards.push((tu_idx, None));
+                    }
+                    Ok((out_shards, missing_headers))
+                })
+                .collect::<Result<Vec<_>>>()?;
+
+            let mut all_missing: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+            let mut failed_misses: Vec<(usize, [u8; 32])> = Vec::new();
+            let digest_map: std::collections::HashMap<usize, [u8; 32]> =
+                misses.iter().copied().collect();
+            for (batch, mh) in extracted_batches {
+                for h in mh {
+                    all_missing.insert(h);
+                }
+                for (tu_idx, shard_opt) in batch {
+                    if shard_opt.is_none() {
+                        if let Some(&d) = digest_map.get(&tu_idx) {
+                            failed_misses.push((tu_idx, d));
+                        }
+                    }
+                    results[tu_idx] = shard_opt;
+                }
+            }
+
+            // Step 4: Missing Generated-Header Virtual Stub Fallback (up to 2 passes)
+            // When compile_commands.json is absent and Clang fails on missing build-generated headers
+            // (e.g. config.h, version.h, generated *_config.hpp), synthesize safe empty `#pragma once` stubs
+            // in a temporary `-isystem` directory and retry failed TUs before falling back to Fuzzy!
+            if !failed_misses.is_empty() && !all_missing.is_empty() {
+                let stub_seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+                let stub_dir = std::env::temp_dir().join(format!("cpg_stubs_{}_{}", pid, stub_seq));
+                let _ = std::fs::create_dir_all(&stub_dir);
+                let mut cur_failed = failed_misses;
+                for _pass in 0..2 {
+                    if cur_failed.is_empty() || all_missing.is_empty() {
+                        break;
+                    }
+                    for hdr in &all_missing {
+                        let hp = stub_dir.join(hdr);
+                        if !hp.exists() {
+                            if let Some(par) = hp.parent() {
+                                let _ = std::fs::create_dir_all(par);
+                            }
+                            let _ = std::fs::write(&hp, "#pragma once
+");
+                        }
+                    }
+                    let retry_workers = rayon::current_num_threads().max(1).min(cur_failed.len());
+                    let retry_chunk = (cur_failed.len() + retry_workers - 1) / retry_workers;
+                    let stub_flag = format!("-isystem{}", stub_dir.to_string_lossy());
+                    let retry_batches: Vec<(Vec<(usize, Option<TuShard>)>, Vec<String>)> = cur_failed
+                        .par_chunks(retry_chunk)
+                        .enumerate()
+                        .map(|(w_idx, chunk)| -> Result<(Vec<(usize, Option<TuShard>)>, Vec<String>)> {
+                            let bseq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+                            let bfile = std::env::temp_dir()
+                                .join(format!("cpg_rbatch_{}_{}_{}.tsv", pid, w_idx, bseq));
+                            let mut guard = TempFilesGuard(vec![bfile.clone()]);
+                            let mut jobs: Vec<(usize, [u8; 32], PathBuf)> = Vec::with_capacity(chunk.len());
+                            {
+                                let mut bw = BufWriter::new(File::create(&bfile)?);
+                                for &(tu_idx, digest) in chunk {
+                                    let cmd = &commands[tu_idx];
+                                    let sseq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+                                    let out_tmp = std::env::temp_dir().join(format!(
+                                        "cpg_rbsh_{}_{}_{}_{}.tushard",
+                                        pid, w_idx, tu_idx, sseq
+                                    ));
+                                    guard.0.push(out_tmp.clone());
+                                    write!(
+                                        bw,
+                                        "{}	{}	{}	{}",
+                                        tu_idx,
+                                        escape_tsv_field(&cmd.file.to_string_lossy()),
+                                        escape_tsv_field(&out_tmp.to_string_lossy()),
+                                        escape_tsv_field(&cmd.directory.to_string_lossy()),
+                                    )?;
+                                    for a in Self::filter_clang_args(cmd) {
+                                        write!(bw, "	{}", escape_tsv_field(&a))?;
+                                    }
+                                    write!(bw, "	{}", escape_tsv_field(&stub_flag))?;
+                                    writeln!(bw)?;
+                                    jobs.push((tu_idx, digest, out_tmp));
+                                }
+                                bw.flush()?;
+                            }
+                            let output = Command::new(&self.extractor_bin)
+                                .arg("--batch")
+                                .arg(&bfile)
+                                .output()?;
+                            let mut more_missing = Vec::new();
+                            let stderr_s = String::from_utf8_lossy(&output.stderr);
+                            for line in stderr_s.lines() {
+                                if let Some(pos) = line.find("' file not found") {
+                                    let prefix = &line[..pos];
+                                    if let Some(q) = prefix.rfind('\'') {
+                                        let hdr = &prefix[q + 1..];
+                                        if !hdr.is_empty() && !hdr.starts_with('/') && !hdr.contains("..") && hdr.len() < 160 {
+                                            more_missing.push(hdr.to_string());
+                                        }
+                                    }
+                                }
+                            }
+                            let mut out_shards = Vec::with_capacity(jobs.len());
+                            for (tu_idx, digest, out_tmp) in jobs {
+                                if let Ok(f) = File::open(&out_tmp) {
+                                    if let Ok(shard) = read_tushard_stream(BufReader::with_capacity(256 * 1024, f)) {
+                                        if shard.node_kind.len() > 2 {
+                                            let _ = disk_cache.save(&digest, &shard);
+                                            out_shards.push((tu_idx, Some(shard)));
+                                            continue;
+                                        }
+                                    }
+                                }
+                                out_shards.push((tu_idx, None));
+                            }
+                            Ok((out_shards, more_missing))
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+
+                    let mut next_failed = Vec::new();
+                    let prev_missing_len = all_missing.len();
+                    for (batch, mh) in retry_batches {
+                        for h in mh {
+                            all_missing.insert(h);
+                        }
+                        for (tu_idx, shard_opt) in batch {
+                            if let Some(sh) = shard_opt {
+                                results[tu_idx] = Some(sh);
+                            } else if let Some(&d) = digest_map.get(&tu_idx) {
+                                next_failed.push((tu_idx, d));
+                            }
+                        }
+                    }
+                    cur_failed = next_failed;
+                    if all_missing.len() == prev_missing_len {
+                        break;
+                    }
+                }
+                let _ = std::fs::remove_dir_all(&stub_dir);
+            }
+        }
+
+        Ok((results, hits, miss_count, t0.elapsed()))
+    }
 }
 
 impl Default for ClangNativeExtractor {

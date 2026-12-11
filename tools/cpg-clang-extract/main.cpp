@@ -8,6 +8,7 @@
 // - Static InitListExpr / DesignatedInitExpr bindings for FnPtr tables, Ops structs, and 1D/2D STM tables
 
 #include <clang/AST/ASTConsumer.h>
+#include <clang/Analysis/CFG.h>
 #include <clang/AST/ASTContext.h>
 #include <clang/AST/Expr.h>
 #include <clang/AST/ExprCXX.h>
@@ -28,6 +29,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <limits>
 #include <memory>
@@ -35,13 +37,14 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
+#include <queue>
 #include <vector>
 
 using namespace clang;
 
 namespace {
 
-static constexpr char SHARD_MAGIC[8] = {'T','U','S','H','A','R','D','4'};
+static constexpr char SHARD_MAGIC[8] = {'T','U','S','H','A','R','D','5'};
 static constexpr uint32_t SYM_NONE = 0xFFFFFFFFu;
 static constexpr int64_t NO_INT_VAL = std::numeric_limits<int64_t>::min();
 
@@ -247,6 +250,100 @@ struct SymbolUsrMeta {
 };
 static_assert(sizeof(SymbolUsrMeta) == 16, "SymbolUsrMeta must be 16 bytes");
 
+enum SsaOp : uint8_t {
+    SSA_Nop = 0,
+    SSA_ConstInt = 1,
+    SSA_ConstNull = 2,
+    SSA_Param = 3,
+    SSA_Alloca = 4,
+    SSA_AddrOf = 5,
+    SSA_Load = 6,
+    SSA_Store = 7,
+    SSA_FieldAddr = 8,
+    SSA_FieldLoad = 9,
+    SSA_FieldStore = 10,
+    SSA_Deref = 11,
+    SSA_Copy = 12,
+    SSA_Add = 13,
+    SSA_Sub = 14,
+    SSA_Mul = 15,
+    SSA_Div = 16,
+    SSA_Rem = 17,
+    SSA_BitAnd = 18,
+    SSA_BitOr = 19,
+    SSA_BitXor = 20,
+    SSA_Shl = 21,
+    SSA_Shr = 22,
+    SSA_Neg = 23,
+    SSA_LogNot = 24,
+    SSA_CmpLt = 25,
+    SSA_CmpLe = 26,
+    SSA_CmpGt = 27,
+    SSA_CmpGe = 28,
+    SSA_CmpEq = 29,
+    SSA_CmpNe = 30,
+    SSA_LogAnd = 31,
+    SSA_LogOr = 32,
+    SSA_Select = 33,
+    SSA_Call = 34,
+    SSA_CallArg = 35,
+    SSA_Branch = 36,
+    SSA_Return = 37,
+    SSA_Assume = 38,
+    SSA_Sizeof = 39,
+    SSA_Switch = 40,
+};
+
+enum SsaFlags : uint8_t {
+    SSAF_None = 0,
+    SSAF_IsUnsigned = 1 << 0,
+    SSAF_IsPointer = 1 << 1,
+    SSAF_IsNullableAlloc = 1 << 2,
+    SSAF_IsNonnullAlloc = 1 << 3,
+    SSAF_IsNoreturn = 1 << 4,
+    SSAF_HasConstVal = 1 << 5,
+    SSAF_IsGlobal = 1 << 6,
+    SSAF_IsStaticConst = 1 << 7,
+};
+
+struct SsaBlockMeta {
+    uint32_t enclosing_fn;
+    uint32_t block_id;
+    uint32_t inst_start;
+    uint32_t inst_count;
+    uint8_t is_entry;
+    uint8_t is_exit;
+    uint8_t _pad[6];
+};
+static_assert(sizeof(SsaBlockMeta) == 24, "SsaBlockMeta must be 24 bytes");
+
+struct SsaEdgeMeta {
+    int64_t case_val;
+    uint32_t enclosing_fn;
+    uint32_t src_block;
+    uint32_t dst_block;
+    uint8_t edge_kind; // 0=Uncond, 1=True, 2=False, 3=SwitchCase, 4=SwitchDefault
+    uint8_t _pad[3];
+};
+static_assert(sizeof(SsaEdgeMeta) == 24, "SsaEdgeMeta must be 24 bytes");
+
+struct SsaInstMeta {
+    int64_t const_val;
+    uint32_t enclosing_fn;
+    uint32_t block_id;
+    uint32_t cpg_node;
+    uint32_t dst_val;
+    uint32_t src1_val;
+    uint32_t src2_val;
+    uint32_t sym_id;
+    uint32_t type_sym;
+    uint8_t op;
+    uint8_t flags;
+    uint8_t _pad[6];
+};
+static_assert(sizeof(SsaInstMeta) == 48, "SsaInstMeta must be 48 bytes");
+
+
 struct ShardData {
     std::string tu_name;
     uint32_t tu_file_id = 0;
@@ -280,6 +377,9 @@ struct ShardData {
     std::vector<CallArgMeta> call_args;
     std::vector<PathCondMeta> path_conds;
     std::vector<SymbolUsrMeta> symbol_usrs;
+    std::vector<SsaBlockMeta> ssa_blocks;
+    std::vector<SsaEdgeMeta> ssa_edges;
+    std::vector<SsaInstMeta> ssa_insts;
 
     static std::string sanitize_utf8(const std::string& raw) {
         bool clean = true;
@@ -370,9 +470,65 @@ static std::string canonical_member_key(const MemberExpr* me) {
     return field;
 }
 
+static std::string canonical_field_or_global_key(const Expr* E) {
+    if (!E) return "";
+    const Expr* cur = E->IgnoreParenImpCasts();
+    while (const auto* cc = dyn_cast_or_null<ExplicitCastExpr>(cur)) {
+        cur = cc->getSubExpr()->IgnoreParenImpCasts();
+    }
+    if (!cur) return "";
+    if (const auto* me = dyn_cast<MemberExpr>(cur)) {
+        std::string ck = canonical_member_key(me);
+        if (ck.find("::") != std::string::npos) return ck;
+        return "";
+    }
+    if (const auto* ase = dyn_cast<ArraySubscriptExpr>(cur)) {
+        const Expr* base = ase->getBase()->IgnoreParenImpCasts();
+        if (const auto* dre_a = dyn_cast_or_null<DeclRefExpr>(base)) {
+            if (const auto* vd_a = dyn_cast_or_null<VarDecl>(dre_a->getDecl())) {
+                if (vd_a->hasGlobalStorage() && vd_a->getType().isConstQualified()) {
+                    std::string vn = vd_a->getNameAsString();
+                    if (!vn.empty()) return "global::" + vn;
+                }
+            }
+        }
+    }
+    if (const auto* dre = dyn_cast<DeclRefExpr>(cur)) {
+        if (const auto* vd = dyn_cast_or_null<VarDecl>(dre->getDecl())) {
+            if (vd->hasGlobalStorage()) {
+                std::string vn = vd->getNameAsString();
+                if (!vn.empty()) return "global::" + vn;
+            }
+        }
+    }
+    return "";
+}
+
+static std::string extract_expr_symbol(const Expr* E);
+
+static std::string extract_arg_symbol(const Expr* E) {
+    if (!E) return "";
+    const Expr* cur = E->IgnoreParenImpCasts();
+    while (const auto* cc = dyn_cast<ExplicitCastExpr>(cur)) {
+        cur = cc->getSubExpr()->IgnoreParenImpCasts();
+    }
+    if (const auto* uo = dyn_cast<UnaryOperator>(cur)) {
+        if (uo->getOpcode() == UO_Deref) {
+            std::string sub = extract_arg_symbol(uo->getSubExpr());
+            return sub.empty() ? "" : ("*" + sub);
+        }
+    }
+    return extract_expr_symbol(cur);
+}
+
 static std::string extract_expr_symbol(const Expr* E) {
     E = strip_expr(E);
     if (!E) return "";
+    if (const auto* bo = dyn_cast<BinaryOperator>(E)) {
+        if (bo->getOpcode() == BO_Assign) {
+            return extract_expr_symbol(bo->getLHS());
+        }
+    }
     if (const auto* dre = dyn_cast<DeclRefExpr>(E)) {
         if (const auto* d = dre->getDecl()) return d->getNameAsString();
     }
@@ -403,31 +559,47 @@ static const ValueDecl* extract_base_decl(const Expr* E) {
     return nullptr;
 }
 
+static bool is_const_float_nonneg(const Expr* E, bool& is_zero_out) {
+    is_zero_out = false;
+    if (!E) return false;
+    const Expr* c = E->IgnoreParenImpCasts();
+    if (const auto* fl = dyn_cast<FloatingLiteral>(c)) {
+        double d = fl->getValueAsApproximateDouble();
+        if (d == 0.0) { is_zero_out = true; return true; }
+        return d > 0.0;
+    }
+    return false;
+}
+
 static int64_t eval_const_int(const Expr* E, const ASTContext& Ctx) {
     if (!E || E->isValueDependent()) return NO_INT_VAL;
     Expr::EvalResult res;
     if (E->EvaluateAsInt(res, Ctx)) {
         const llvm::APSInt& iv = res.Val.getInt();
-        if (iv.isRepresentableByInt64()) {
+        if (iv.isSigned() ? iv.isSignedIntN(64) : iv.isIntN(64)) {
             return iv.getExtValue();
         }
     }
     return NO_INT_VAL;
 }
 
-enum AllocKind { AK_None = 0, AK_NullableHeap = 1, AK_CppNew = 2 };
+enum AllocKind { AK_None = 0, AK_NullableHeap = 1, AK_CppNew = 2, AK_CppNewArr = 3, AK_DynCastPtr = 4 };
 
 static AllocKind classify_alloc_expr(const Expr* E) {
     E = strip_expr(E);
     if (!E) return AK_None;
-    if (isa<CXXNewExpr>(E)) return AK_CppNew;
+    if (const auto* ne = dyn_cast<CXXNewExpr>(E)) {
+        return ne->isArray() ? AK_CppNewArr : AK_CppNew;
+    }
+    if (const auto* dc = dyn_cast<CXXDynamicCastExpr>(E)) {
+        if (dc->getType()->isPointerType()) return AK_DynCastPtr;
+    }
     if (const auto* ce = dyn_cast<CallExpr>(E)) {
         if (const auto* dc = ce->getDirectCallee()) {
             std::string cn = dc->getNameAsString();
             if (cn == "malloc" || cn == "calloc" || cn == "realloc" ||
                 cn == "strdup" || cn == "strndup" || cn == "aligned_alloc" ||
                 cn == "valloc" || cn == "pvalloc" || cn == "memalign" ||
-                cn == "xmalloc" || cn == "xcalloc" || cn == "xrealloc" ||
                 cn == "cJSON_malloc") {
                 return AK_NullableHeap;
             }
@@ -493,16 +665,112 @@ static bool stmt_definitely_exits(const Stmt* st) {
     return false;
 }
 
+static bool is_expr_provably_nonzero(const Expr* E, ASTContext& Ctx, int depth = 0) {
+    if (!E || depth > 5) return false;
+    int64_t cv = eval_const_int(E, Ctx);
+    if (cv != NO_INT_VAL && cv != 0) return true;
+    const Expr* u = E->IgnoreParenImpCasts();
+    if (!u) return false;
+    if (isa<UnaryExprOrTypeTraitExpr>(u)) return true;
+    if (const auto* ec = dyn_cast<ExplicitCastExpr>(u)) {
+        return is_expr_provably_nonzero(ec->getSubExpr(), Ctx, depth + 1);
+    }
+    if (const auto* co = dyn_cast<ConditionalOperator>(u)) {
+        const Expr* ce = co->getCond()->IgnoreParenImpCasts();
+        const Expr* te = co->getTrueExpr()->IgnoreParenImpCasts();
+        const Expr* fe = co->getFalseExpr()->IgnoreParenImpCasts();
+        bool t_nz = is_expr_provably_nonzero(te, Ctx, depth + 1);
+        bool f_nz = is_expr_provably_nonzero(fe, Ctx, depth + 1);
+        if (t_nz && f_nz) return true;
+        std::string cs = extract_expr_symbol(ce);
+        std::string ts = extract_expr_symbol(te);
+        std::string fs = extract_expr_symbol(fe);
+        // `x ? x : nz` or `x ? nz : x`
+        if ((!cs.empty() && cs == ts && f_nz) || (!cs.empty() && cs == fs && t_nz)) return true;
+        // `!x ? nz : x`
+        if (const auto* uo = dyn_cast_or_null<UnaryOperator>(ce)) {
+            if (uo->getOpcode() == UO_LNot) {
+                std::string inner = extract_expr_symbol(uo->getSubExpr());
+                if (!inner.empty() && inner == fs && t_nz) return true;
+            }
+        }
+        // `(x == 0 ? nz : x)`, `(x <= 0 ? nz : x)`, `(x != 0 ? x : nz)`, `MAX(a, 1)` = `(a > 1 ? a : 1)` / `(a < 1 ? 1 : a)`
+        if (const auto* cbo = dyn_cast_or_null<BinaryOperator>(ce)) {
+            auto opc = cbo->getOpcode();
+            int64_t rv = eval_const_int(cbo->getRHS(), Ctx);
+            int64_t lv = eval_const_int(cbo->getLHS(), Ctx);
+            std::string ls = extract_expr_symbol(cbo->getLHS());
+            std::string rs = extract_expr_symbol(cbo->getRHS());
+            // `x == 0 ? nz : x` / `x <= 0 ? nz : x` / `x < 1 ? nz : x` / `MAX(x, k)` = `x < k ? k : x`
+            if (t_nz && !fs.empty() && fs == ls && rv != NO_INT_VAL) {
+                if ((opc == BO_EQ && rv == 0) || (opc == BO_LE && rv >= 0) || (opc == BO_LT && rv >= 1)) return true;
+            }
+            // `x != 0 ? x : nz` / `x > 0 ? x : nz` / `x >= 1 ? x : nz` / `MAX(x, k)` = `x > k ? x : k`
+            if (f_nz && !ts.empty() && ts == ls && rv != NO_INT_VAL) {
+                if ((opc == BO_NE && rv == 0) || (opc == BO_GT && rv >= 0) || (opc == BO_GE && rv >= 1)) return true;
+            }
+            // Symmetric constant on LHS: `0 == x ? nz : x`, `1 > x ? 1 : x`, `1 < x ? x : 1`
+            if (t_nz && !fs.empty() && fs == rs && lv != NO_INT_VAL) {
+                if ((opc == BO_EQ && lv == 0) || (opc == BO_GE && lv >= 0) || (opc == BO_GT && lv >= 1)) return true;
+            }
+            if (f_nz && !ts.empty() && ts == rs && lv != NO_INT_VAL) {
+                if ((opc == BO_NE && lv == 0) || (opc == BO_LT && lv >= 0) || (opc == BO_LE && lv >= 1)) return true;
+            }
+            // General `MAX(expr, pos_const)`: `(expr > k ? expr : k)` even when `expr` is complex (no simple symbol)
+            if (f_nz && (opc == BO_GT || opc == BO_GE) && rv != NO_INT_VAL && rv >= 1) return true;
+            if (t_nz && (opc == BO_LT || opc == BO_LE) && rv != NO_INT_VAL && rv >= 1) return true;
+            if (f_nz && (opc == BO_LT || opc == BO_LE) && lv != NO_INT_VAL && lv >= 1) return true;
+            if (t_nz && (opc == BO_GT || opc == BO_GE) && lv != NO_INT_VAL && lv >= 1) return true;
+        }
+    } else if (const auto* bco = dyn_cast<BinaryConditionalOperator>(u)) {
+        if (is_expr_provably_nonzero(bco->getFalseExpr(), Ctx, depth + 1)) return true;
+    } else if (const auto* bo = dyn_cast<BinaryOperator>(u)) {
+        if (bo->getOpcode() == BO_Or) {
+            int64_t lv = eval_const_int(bo->getLHS(), Ctx);
+            int64_t rv = eval_const_int(bo->getRHS(), Ctx);
+            if ((lv != NO_INT_VAL && lv != 0) || (rv != NO_INT_VAL && rv != 0)) return true;
+        } else if (bo->getOpcode() == BO_Add) {
+            int64_t lv = eval_const_int(bo->getLHS(), Ctx);
+            int64_t rv = eval_const_int(bo->getRHS(), Ctx);
+            bool l_uns = bo->getLHS()->getType()->isUnsignedIntegerType();
+            bool r_uns = bo->getRHS()->getType()->isUnsignedIntegerType();
+            if ((l_uns && rv != NO_INT_VAL && rv > 0) || (r_uns && lv != NO_INT_VAL && lv > 0)) {
+                return true;
+            }
+        } else if (bo->getOpcode() == BO_Shl) {
+            int64_t lv = eval_const_int(bo->getLHS(), Ctx);
+            if (lv != NO_INT_VAL && lv > 0) return true;
+        } else if (bo->getOpcode() == BO_Mul) {
+            if (is_expr_provably_nonzero(bo->getLHS(), Ctx, depth + 1)
+                && is_expr_provably_nonzero(bo->getRHS(), Ctx, depth + 1)) {
+                return true;
+            }
+        }
+    }
+    if (const auto* ce = dyn_cast<CallExpr>(u)) {
+        if (const auto* dc = ce->getDirectCallee()) {
+            std::string cn = dc->getNameAsString();
+            if (cn == "getpagesize" || cn == "sysconf") {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 class CpgExtractorVisitor {
     ASTContext& Ctx;
     SourceManager& SM;
     ShardData& S;
     std::unordered_map<const Decl*, uint32_t> decl_nodes;
+    std::unordered_map<const Stmt*, uint32_t> stmt_to_nid;
+    std::unordered_map<const Stmt*, uint32_t> expr_to_nid;
     std::unordered_map<std::string, uint32_t> func_nodes;
     uint32_t current_fn = SYM_NONE;
     std::string current_fn_name;
     uint32_t current_switch_cond = SYM_NONE;
     uint32_t lock_seq = 0;
+    int loop_depth = 0;
 
     struct RaiiVarEntry {
         uint32_t var_sym;
@@ -516,6 +784,8 @@ class CpgExtractorVisitor {
     std::unordered_set<std::string> active_null_guards;
     std::unordered_set<std::string> active_bounds_guards;
     std::unordered_map<std::string, std::vector<std::string>> active_mul_factors;
+    std::unordered_set<std::string> nonzero_const_vars;
+    std::unordered_set<std::string> maybe_zero_vars;
 
     void push_nonnull_guard_with_factors(const std::string& v, std::vector<std::string>& out) {
         if (v.empty()) return;
@@ -689,9 +959,26 @@ class CpgExtractorVisitor {
                 else_bounds.insert(else_bounds.end(), eb1.begin(), eb1.end());
                 return;
             }
-            if (op == BO_NE || op == BO_EQ) {
+            if (op == BO_Assign) {
                 std::string l = extract_expr_symbol(bo->getLHS());
-                std::string r = extract_expr_symbol(bo->getRHS());
+                if (!l.empty()) {
+                    push_nonnull_guard_with_factors(l, then_null);
+                    GuardMeta gm{0, if_nid, current_fn, S.intern(l), SYM_NONE, 0, 1, {}};
+                    S.guard_metas.push_back(gm);
+                }
+                return;
+            }
+            if (op == BO_NE || op == BO_EQ) {
+                auto sym_or_assign_lhs = [](const Expr* e) -> std::string {
+                    if (!e) return "";
+                    const Expr* c = e->IgnoreParenImpCasts();
+                    if (const auto* abo = dyn_cast<BinaryOperator>(c)) {
+                        if (abo->getOpcode() == BO_Assign) return extract_expr_symbol(abo->getLHS());
+                    }
+                    return extract_expr_symbol(e);
+                };
+                std::string l = sym_or_assign_lhs(bo->getLHS());
+                std::string r = sym_or_assign_lhs(bo->getRHS());
                 int64_t lv = eval_const_int(bo->getLHS(), Ctx);
                 int64_t rv = eval_const_int(bo->getRHS(), Ctx);
                 bool r_zero = (rv == 0 || bo->getRHS()->isNullPointerConstant(Ctx, Expr::NPC_ValueDependentIsNull));
@@ -714,11 +1001,43 @@ class CpgExtractorVisitor {
             } else if (op == BO_LT || op == BO_LE || op == BO_GT || op == BO_GE) {
                 std::string l = extract_expr_symbol(bo->getLHS());
                 int64_t rv = eval_const_int(bo->getRHS(), Ctx);
-                if (!l.empty() && rv != NO_INT_VAL) {
-                    if (op == BO_GT && rv >= 0) then_bounds.push_back(l);
-                    else if (op == BO_LE && rv <= 0) else_bounds.push_back(l);
-                    else { then_bounds.push_back(l); else_bounds.push_back(l); }
-                    GuardMeta gm{rv, if_nid, current_fn, S.intern(l), SYM_NONE, 1, 1, {}};
+                bool rf_zero = false;
+                bool rf_nonneg = (rv == NO_INT_VAL) && is_const_float_nonneg(bo->getRHS(), rf_zero);
+                // Unsigned upper-bound arithmetic proof: `u < n` (or `n > u`) with unsigned `u` implies `n >= 1` (`n != 0`)!
+                if (op == BO_LT) {
+                    std::string r_sym = extract_expr_symbol(bo->getRHS());
+                    if (!r_sym.empty()
+                        && (bo->getLHS()->getType()->isUnsignedIntegerType()
+                            || bo->getRHS()->getType()->isUnsignedIntegerType())) {
+                        then_null.push_back(r_sym);
+                        then_bounds.push_back(r_sym);
+                    }
+                } else if (op == BO_GT) {
+                    if (!l.empty()
+                        && (bo->getLHS()->getType()->isUnsignedIntegerType()
+                            || bo->getRHS()->getType()->isUnsignedIntegerType())) {
+                        then_null.push_back(l);
+                        then_bounds.push_back(l);
+                    }
+                }
+                if (!l.empty() && (rv != NO_INT_VAL || rf_nonneg)) {
+                    if (op == BO_GT && (rv >= 0 || rf_nonneg)) {
+                        then_bounds.push_back(l);
+                        then_null.push_back(l);
+                    } else if (op == BO_LE && ((rv != NO_INT_VAL && rv >= 0) || rf_nonneg)) {
+                        else_bounds.push_back(l);
+                        else_null.push_back(l);
+                    } else if (op == BO_GE && ((rv != NO_INT_VAL && rv >= 1) || (rf_nonneg && !rf_zero))) {
+                        then_bounds.push_back(l);
+                        then_null.push_back(l);
+                    } else if (op == BO_LT && ((rv != NO_INT_VAL && rv >= 1) || (rf_nonneg && !rf_zero))) {
+                        else_bounds.push_back(l);
+                        else_null.push_back(l);
+                    } else if (rv != NO_INT_VAL) {
+                        then_bounds.push_back(l);
+                        else_bounds.push_back(l);
+                    }
+                    GuardMeta gm{rv != NO_INT_VAL ? rv : 0, if_nid, current_fn, S.intern(l), SYM_NONE, 1, 1, {}};
                     S.guard_metas.push_back(gm);
                 }
                 // Detect unsigned wraparound zero/minus-one guard: `(unsigned)x + 1u <= 1u` or `< 2u`
@@ -767,7 +1086,7 @@ class CpgExtractorVisitor {
         int64_t col_idx,
         int depth
     ) {
-        if (!ILE || depth > 4) return;
+        if (!ILE || depth > 8) return;
         QualType qt = ILE->getType().getCanonicalType();
         const RecordDecl* RD = qt->isRecordType() ? qt->getAsRecordDecl() : nullptr;
         std::string rec_name;
@@ -845,6 +1164,812 @@ class CpgExtractorVisitor {
         }
     }
 
+    /// Replaces ad-hoc AST CFG edges for `fd` with Clang's true compiler-generated CFG
+    /// (`clang::CFG::buildCFG`), giving exact `goto`, `switch`, `break`, `continue`,
+    /// short-circuit, `noreturn` pruning, C++ exception, and implicit RAII dtor flow.
+
+    /// V2 Unified SSA IR Lowering: lowers `clang::CFG::buildCFG` blocks, statements,
+    /// expressions, and terminators directly into 3-address SSA IR (`SsaBlockMeta`,
+    /// `SsaEdgeMeta`, `SsaInstMeta`) for the V2 Reduced-Product Abstract Interpreter.
+    void lower_clang_cfg_to_ssa(
+        const FunctionDecl* fd,
+        uint32_t fn_nid,
+        const CFG& cfg,
+        const std::unordered_set<const CFGBlock*>& reachable,
+        const std::vector<const CFGBlock*>& order
+    ) {
+        const CFGBlock* entry = &cfg.getEntry();
+        const CFGBlock* exit_blk = &cfg.getExit();
+        uint32_t next_val = 1;
+
+        auto type_flags = [&](QualType qt) -> uint8_t {
+            uint8_t fl = SSAF_None;
+            if (qt.isNull()) return fl;
+            QualType can = qt.getCanonicalType();
+            if (can->isPointerType() || can->isReferenceType() || can->isArrayType()) {
+                fl |= SSAF_IsPointer;
+            }
+            if (can->isUnsignedIntegerType()) {
+                fl |= SSAF_IsUnsigned;
+            }
+            return fl;
+        };
+
+        auto lookup_cpg = [&](const Stmt* st) -> uint32_t {
+            if (!st) return SYM_NONE;
+            auto ite = expr_to_nid.find(st);
+            if (ite != expr_to_nid.end()) return ite->second;
+            auto it = stmt_to_nid.find(st);
+            if (it != stmt_to_nid.end()) return it->second;
+            if (const auto* ewc = dyn_cast<ExprWithCleanups>(st)) {
+                auto it2 = stmt_to_nid.find(ewc->getSubExpr());
+                if (it2 != stmt_to_nid.end()) return it2->second;
+            }
+            if (const auto* ex = dyn_cast<Expr>(st)) {
+                auto it3 = stmt_to_nid.find(ex->IgnoreParens());
+                if (it3 != stmt_to_nid.end()) return it3->second;
+            }
+            return SYM_NONE;
+        };
+
+        auto field_canon_sym = [&](const MemberExpr* me) -> uint32_t {
+            if (!me) return SYM_NONE;
+            const ValueDecl* md = me->getMemberDecl();
+            if (!md) return SYM_NONE;
+            std::string fname = md->getNameAsString();
+            if (fname.empty()) return SYM_NONE;
+            if (const auto* fd_mem = dyn_cast<FieldDecl>(md)) {
+                if (const RecordDecl* rd = fd_mem->getParent()) {
+                    std::string rname = rd->getNameAsString();
+                    if (!rname.empty()) {
+                        return S.intern(rname + "::" + fname);
+                    }
+                }
+            }
+            return S.intern(fname);
+        };
+
+        auto is_nullable_alloc_name = [](const std::string& n) -> bool {
+            return n == "malloc" || n == "calloc" || n == "realloc" || n == "strdup" ||
+                   n == "strndup" || n == "fopen" || n == "fdopen" || n == "popen" ||
+                   n == "aligned_alloc" || n == "valloc" || n == "pvalloc" || n == "memalign" ||
+                   n == "getenv" || n == "strchr" || n == "strrchr" || n == "strstr" ||
+                   n == "memchr" || n == "bsearch";
+        };
+        auto is_nonnull_alloc_name = [](const std::string& n) -> bool {
+            return n == "xmalloc" || n == "xcalloc" || n == "xrealloc" || n == "xstrdup" ||
+                   n == "emalloc" || n == "ecalloc" || n == "zmalloc" || n == "zcalloc" ||
+                   n == "alloca" || n == "__builtin_alloca" || n == "operator new";
+        };
+        auto is_assume_name = [](const std::string& n) -> bool {
+            return n == "__builtin_assume" || n == "assert" || n == "__assert_fail" ||
+                   n == "BUG_ON" || n == "CHECK" || n == "DCHECK";
+        };
+
+        for (const CFGBlock* b : order) {
+            uint32_t bid = b->getBlockID();
+            uint32_t inst_start = static_cast<uint32_t>(S.ssa_insts.size());
+
+            auto emit = [&](uint8_t op, uint32_t dst, uint32_t s1, uint32_t s2,
+                            uint32_t sym, uint32_t tsym, int64_t cval,
+                            uint32_t cpg_nid, uint8_t fl) {
+                SsaInstMeta inst{};
+                inst.const_val = cval;
+                inst.enclosing_fn = fn_nid;
+                inst.block_id = bid;
+                inst.cpg_node = cpg_nid;
+                inst.dst_val = dst;
+                inst.src1_val = s1;
+                inst.src2_val = s2;
+                inst.sym_id = sym;
+                inst.type_sym = tsym;
+                inst.op = op;
+                inst.flags = fl;
+                S.ssa_insts.push_back(inst);
+            };
+
+            // Entry block: materialize function parameters into SSA + var store
+            if (b == entry) {
+                unsigned pidx = 0;
+                for (const ParmVarDecl* pvd : fd->parameters()) {
+                    std::string pname = pvd ? pvd->getNameAsString() : "";
+                    if (!pname.empty()) {
+                        uint32_t psym = S.intern(pname);
+                        uint32_t pv = next_val++;
+                        uint8_t fl = type_flags(pvd->getType());
+                        emit(SSA_Param, pv, SYM_NONE, SYM_NONE, psym, SYM_NONE,
+                             static_cast<int64_t>(pidx), SYM_NONE, fl);
+                        emit(SSA_Store, SYM_NONE, SYM_NONE, pv, psym, SYM_NONE,
+                             NO_INT_VAL, SYM_NONE, fl);
+                    }
+                    ++pidx;
+                }
+            }
+
+            std::unordered_map<const Stmt*, uint32_t> val_cache;
+
+            std::function<uint32_t(const Expr*, int)> lower_expr;
+            std::function<void(const Expr*, uint32_t, uint32_t, int)> emit_store_lvalue;
+
+            emit_store_lvalue = [&](const Expr* lhs, uint32_t val, uint32_t cpg_nid, int depth) {
+                if (!lhs || depth > 24) return;
+                lhs = lhs->IgnoreParens();
+                if (const auto* dre = dyn_cast<DeclRefExpr>(lhs)) {
+                    if (const auto* vd = dyn_cast<VarDecl>(dre->getDecl())) {
+                        std::string vname = vd->getNameAsString();
+                        if (!vname.empty()) {
+                            uint8_t fl = type_flags(vd->getType());
+                            if (vd->hasGlobalStorage() && !vd->isStaticLocal()) fl |= SSAF_IsGlobal;
+                            emit(SSA_Store, SYM_NONE, SYM_NONE, val, S.intern(vname), SYM_NONE,
+                                 NO_INT_VAL, cpg_nid, fl);
+                        }
+                    }
+                    return;
+                }
+                if (const auto* me = dyn_cast<MemberExpr>(lhs)) {
+                    uint32_t fsym = field_canon_sym(me);
+                    uint8_t fl = type_flags(me->getType());
+                    if (me->isArrow()) {
+                        uint32_t bv = lower_expr(me->getBase(), depth + 1);
+                        emit(SSA_FieldStore, SYM_NONE, bv, val, fsym, SYM_NONE,
+                             1, cpg_nid, fl | SSAF_IsPointer);
+                    } else {
+                        uint32_t bv = lower_expr(me->getBase(), depth + 1);
+                        emit(SSA_FieldStore, SYM_NONE, bv, val, fsym, SYM_NONE,
+                             0, cpg_nid, fl);
+                    }
+                    return;
+                }
+                if (const auto* uo = dyn_cast<UnaryOperator>(lhs)) {
+                    if (uo->getOpcode() == UO_Deref) {
+                        uint32_t pv = lower_expr(uo->getSubExpr(), depth + 1);
+                        emit(SSA_Deref, SYM_NONE, pv, SYM_NONE, SYM_NONE, SYM_NONE,
+                             1, lookup_cpg(uo), SSAF_IsPointer);
+                        emit(SSA_Store, SYM_NONE, pv, val, SYM_NONE, SYM_NONE,
+                             NO_INT_VAL, cpg_nid, type_flags(uo->getType()));
+                    }
+                    return;
+                }
+                if (const auto* ase = dyn_cast<ArraySubscriptExpr>(lhs)) {
+                    const Expr* base = ase->getBase();
+                    uint32_t bv = lower_expr(base, depth + 1);
+                    uint32_t iv = lower_expr(ase->getIdx(), depth + 1);
+                    int64_t is_ptr_base = (base && base->IgnoreParenImpCasts()->getType()->isPointerType()) ? 1 : 0;
+                    emit(SSA_Deref, SYM_NONE, bv, iv, SYM_NONE, SYM_NONE,
+                         is_ptr_base, lookup_cpg(ase), is_ptr_base ? SSAF_IsPointer : 0);
+                }
+            };
+
+            lower_expr = [&](const Expr* E, int depth) -> uint32_t {
+                if (!E || depth > 24) return SYM_NONE;
+                auto itc = val_cache.find(E);
+                if (itc != val_cache.end()) return itc->second;
+
+                uint32_t cpg_nid = lookup_cpg(E);
+                uint8_t fl = type_flags(E->getType());
+
+                if (const auto* pe = dyn_cast<ParenExpr>(E)) {
+                    uint32_t v = lower_expr(pe->getSubExpr(), depth + 1);
+                    val_cache[E] = v;
+                    return v;
+                }
+                if (const auto* ewc = dyn_cast<ExprWithCleanups>(E)) {
+                    uint32_t v = lower_expr(ewc->getSubExpr(), depth + 1);
+                    val_cache[E] = v;
+                    return v;
+                }
+                if (const auto* mte = dyn_cast<MaterializeTemporaryExpr>(E)) {
+                    uint32_t v = lower_expr(mte->getSubExpr(), depth + 1);
+                    val_cache[E] = v;
+                    return v;
+                }
+                if (const auto* bte = dyn_cast<CXXBindTemporaryExpr>(E)) {
+                    uint32_t v = lower_expr(bte->getSubExpr(), depth + 1);
+                    val_cache[E] = v;
+                    return v;
+                }
+                if (const auto* ce = dyn_cast<CastExpr>(E)) {
+                    CastKind ck = ce->getCastKind();
+                    if (ck == CK_NullToPointer || ck == CK_NullToMemberPointer) {
+                        uint32_t dst = next_val++;
+                        emit(SSA_ConstNull, dst, SYM_NONE, SYM_NONE, SYM_NONE, SYM_NONE,
+                             0, cpg_nid, fl | SSAF_IsPointer | SSAF_HasConstVal);
+                        val_cache[E] = dst;
+                        return dst;
+                    }
+                    if (ck == CK_ArrayToPointerDecay || ck == CK_FunctionToPointerDecay) {
+                        uint32_t sv = lower_expr(ce->getSubExpr(), depth + 1);
+                        uint32_t dst = next_val++;
+                        uint32_t sym = SYM_NONE;
+                        if (const auto* dre = dyn_cast<DeclRefExpr>(ce->getSubExpr()->IgnoreParens())) {
+                            if (dre->getDecl()) sym = S.intern(dre->getDecl()->getNameAsString());
+                        }
+                        emit(SSA_AddrOf, dst, sv, SYM_NONE, sym, SYM_NONE,
+                             NO_INT_VAL, cpg_nid, fl | SSAF_IsPointer);
+                        val_cache[E] = dst;
+                        return dst;
+                    }
+                    uint32_t sv = lower_expr(ce->getSubExpr(), depth + 1);
+                    if (sv == SYM_NONE) { val_cache[E] = SYM_NONE; return SYM_NONE; }
+                    // Preserve unsigned/pointer cast semantics
+                    if (ck == CK_IntegralCast || ck == CK_BitCast || ck == CK_PointerToIntegral ||
+                        ck == CK_IntegralToPointer) {
+                        uint32_t dst = next_val++;
+                        emit(SSA_Copy, dst, sv, SYM_NONE, SYM_NONE, SYM_NONE,
+                             NO_INT_VAL, cpg_nid, fl);
+                        val_cache[E] = dst;
+                        return dst;
+                    }
+                    val_cache[E] = sv;
+                    return sv;
+                }
+                if (const auto* il = dyn_cast<IntegerLiteral>(E)) {
+                    int64_t v = il->getValue().getSExtValue();
+                    uint32_t dst = next_val++;
+                    emit(SSA_ConstInt, dst, SYM_NONE, SYM_NONE, SYM_NONE, SYM_NONE,
+                         v, cpg_nid, fl | SSAF_HasConstVal);
+                    val_cache[E] = dst;
+                    return dst;
+                }
+                if (const auto* cl = dyn_cast<CharacterLiteral>(E)) {
+                    int64_t v = static_cast<int64_t>(cl->getValue());
+                    uint32_t dst = next_val++;
+                    emit(SSA_ConstInt, dst, SYM_NONE, SYM_NONE, SYM_NONE, SYM_NONE,
+                         v, cpg_nid, fl | SSAF_HasConstVal);
+                    val_cache[E] = dst;
+                    return dst;
+                }
+                if (const auto* bl = dyn_cast<CXXBoolLiteralExpr>(E)) {
+                    uint32_t dst = next_val++;
+                    emit(SSA_ConstInt, dst, SYM_NONE, SYM_NONE, SYM_NONE, SYM_NONE,
+                         bl->getValue() ? 1 : 0, cpg_nid, fl | SSAF_HasConstVal);
+                    val_cache[E] = dst;
+                    return dst;
+                }
+                if (isa<CXXNullPtrLiteralExpr>(E) || isa<GNUNullExpr>(E)) {
+                    uint32_t dst = next_val++;
+                    emit(SSA_ConstNull, dst, SYM_NONE, SYM_NONE, SYM_NONE, SYM_NONE,
+                         0, cpg_nid, fl | SSAF_IsPointer | SSAF_HasConstVal);
+                    val_cache[E] = dst;
+                    return dst;
+                }
+                if (isa<StringLiteral>(E)) {
+                    uint32_t dst = next_val++;
+                    emit(SSA_AddrOf, dst, SYM_NONE, SYM_NONE, SYM_NONE, SYM_NONE,
+                         1, cpg_nid, fl | SSAF_IsPointer);
+                    val_cache[E] = dst;
+                    return dst;
+                }
+                if (const auto* uett = dyn_cast<UnaryExprOrTypeTraitExpr>(E)) {
+                    int64_t sz = 1;
+                    Expr::EvalResult er;
+                    if (!uett->isValueDependent() && uett->EvaluateAsInt(er, Ctx)) {
+                        sz = er.Val.getInt().getSExtValue();
+                        if (sz <= 0) sz = 1;
+                    }
+                    uint32_t dst = next_val++;
+                    emit(SSA_Sizeof, dst, SYM_NONE, SYM_NONE, SYM_NONE, SYM_NONE,
+                         sz, cpg_nid, fl | SSAF_IsUnsigned | SSAF_HasConstVal);
+                    val_cache[E] = dst;
+                    return dst;
+                }
+                if (const auto* dre = dyn_cast<DeclRefExpr>(E)) {
+                    const ValueDecl* d = dre->getDecl();
+                    if (const auto* ecd = dyn_cast_or_null<EnumConstantDecl>(d)) {
+                        int64_t ev = ecd->getInitVal().getSExtValue();
+                        uint32_t dst = next_val++;
+                        emit(SSA_ConstInt, dst, SYM_NONE, SYM_NONE, SYM_NONE, SYM_NONE,
+                             ev, cpg_nid, fl | SSAF_HasConstVal);
+                        val_cache[E] = dst;
+                        return dst;
+                    }
+                    if (isa_and_nonnull<FunctionDecl>(d)) {
+                        uint32_t dst = next_val++;
+                        emit(SSA_AddrOf, dst, SYM_NONE, SYM_NONE, S.intern(d->getNameAsString()),
+                             SYM_NONE, 1, cpg_nid, fl | SSAF_IsPointer);
+                        val_cache[E] = dst;
+                        return dst;
+                    }
+                    if (const auto* vd = dyn_cast_or_null<VarDecl>(d)) {
+                        std::string vname = vd->getNameAsString();
+                        uint32_t vsym = S.intern(vname);
+                        uint32_t dst = next_val++;
+                        if (vd->getType()->isArrayType()) {
+                            emit(SSA_AddrOf, dst, SYM_NONE, SYM_NONE, vsym, SYM_NONE,
+                                 1, cpg_nid, fl | SSAF_IsPointer);
+                            val_cache[E] = dst;
+                            return dst;
+                        }
+                        uint8_t vfl = fl;
+                        if (vd->hasGlobalStorage() && !vd->isStaticLocal()) vfl |= SSAF_IsGlobal;
+                        int64_t cval = NO_INT_VAL;
+                        if (vd->getType().isConstQualified() && vd->hasInit() &&
+                            !vd->getType()->isDependentType() && !vd->getInit()->isValueDependent()) {
+                            Expr::EvalResult er;
+                            if (vd->getInit()->EvaluateAsInt(er, Ctx)) {
+                                cval = er.Val.getInt().getSExtValue();
+                                vfl |= SSAF_HasConstVal | SSAF_IsStaticConst;
+                            }
+                        }
+                        emit(SSA_Load, dst, SYM_NONE, SYM_NONE, vsym, SYM_NONE,
+                             cval, cpg_nid, vfl);
+                        val_cache[E] = dst;
+                        return dst;
+                    }
+                    return SYM_NONE;
+                }
+                if (const auto* me = dyn_cast<MemberExpr>(E)) {
+                    uint32_t fsym = field_canon_sym(me);
+                    uint32_t bv = lower_expr(me->getBase(), depth + 1);
+                    uint32_t dst = next_val++;
+                    int64_t is_arrow = me->isArrow() ? 1 : 0;
+                    uint8_t mfl = fl;
+                    if (me->getType()->isArrayType()) {
+                        // Address of embedded array member `s->arr` is non-null if `s` is non-null
+                        emit(SSA_FieldAddr, dst, bv, SYM_NONE, fsym, SYM_NONE,
+                             is_arrow, cpg_nid, mfl | SSAF_IsPointer);
+                    } else {
+                        emit(SSA_FieldLoad, dst, bv, SYM_NONE, fsym, SYM_NONE,
+                             is_arrow, cpg_nid, mfl);
+                    }
+                    val_cache[E] = dst;
+                    return dst;
+                }
+                if (const auto* ase = dyn_cast<ArraySubscriptExpr>(E)) {
+                    const Expr* base = ase->getBase();
+                    uint32_t bv = lower_expr(base, depth + 1);
+                    uint32_t iv = lower_expr(ase->getIdx(), depth + 1);
+                    uint32_t dst = next_val++;
+                    int64_t is_ptr_base = (base && base->IgnoreParenImpCasts()->getType()->isPointerType()) ? 1 : 0;
+                    emit(SSA_Deref, dst, bv, iv, SYM_NONE, SYM_NONE,
+                         is_ptr_base, cpg_nid, fl);
+                    val_cache[E] = dst;
+                    return dst;
+                }
+                if (const auto* uo = dyn_cast<UnaryOperator>(E)) {
+                    UnaryOperatorKind uk = uo->getOpcode();
+                    if (uk == UO_AddrOf) {
+                        const Expr* sub = uo->getSubExpr()->IgnoreParens();
+                        uint32_t sym = SYM_NONE;
+                        if (const auto* dre = dyn_cast<DeclRefExpr>(sub)) {
+                            if (dre->getDecl()) sym = S.intern(dre->getDecl()->getNameAsString());
+                        }
+                        uint32_t dst = next_val++;
+                        emit(SSA_AddrOf, dst, SYM_NONE, SYM_NONE, sym, SYM_NONE,
+                             1, cpg_nid, fl | SSAF_IsPointer);
+                        val_cache[E] = dst;
+                        return dst;
+                    }
+                    if (uk == UO_Deref) {
+                        uint32_t sv = lower_expr(uo->getSubExpr(), depth + 1);
+                        uint32_t dst = next_val++;
+                        emit(SSA_Deref, dst, sv, SYM_NONE, SYM_NONE, SYM_NONE,
+                             1, cpg_nid, fl);
+                        val_cache[E] = dst;
+                        return dst;
+                    }
+                    if (uk == UO_PreInc || uk == UO_PostInc || uk == UO_PreDec || uk == UO_PostDec) {
+                        uint32_t vold = lower_expr(uo->getSubExpr(), depth + 1);
+                        uint32_t vone = next_val++;
+                        emit(SSA_ConstInt, vone, SYM_NONE, SYM_NONE, SYM_NONE, SYM_NONE,
+                             1, cpg_nid, SSAF_HasConstVal);
+                        uint32_t vnew = next_val++;
+                        uint8_t aop = (uk == UO_PreInc || uk == UO_PostInc) ? SSA_Add : SSA_Sub;
+                        emit(aop, vnew, vold, vone, SYM_NONE, SYM_NONE,
+                             NO_INT_VAL, cpg_nid, fl);
+                        emit_store_lvalue(uo->getSubExpr(), vnew, cpg_nid, depth + 1);
+                        uint32_t res = (uk == UO_PreInc || uk == UO_PreDec) ? vnew : vold;
+                        val_cache[E] = res;
+                        return res;
+                    }
+                    uint32_t sv = lower_expr(uo->getSubExpr(), depth + 1);
+                    if (uk == UO_Plus) {
+                        val_cache[E] = sv;
+                        return sv;
+                    }
+                    if (uk == UO_Minus) {
+                        uint32_t dst = next_val++;
+                        emit(SSA_Neg, dst, sv, SYM_NONE, SYM_NONE, SYM_NONE, NO_INT_VAL, cpg_nid, fl);
+                        val_cache[E] = dst;
+                        return dst;
+                    }
+                    if (uk == UO_LNot) {
+                        uint32_t dst = next_val++;
+                        emit(SSA_LogNot, dst, sv, SYM_NONE, SYM_NONE, SYM_NONE, NO_INT_VAL, cpg_nid, fl);
+                        val_cache[E] = dst;
+                        return dst;
+                    }
+                    val_cache[E] = sv;
+                    return sv;
+                }
+                if (const auto* bo = dyn_cast<BinaryOperator>(E)) {
+                    BinaryOperatorKind bk = bo->getOpcode();
+                    if (bk == BO_Comma) {
+                        (void)lower_expr(bo->getLHS(), depth + 1);
+                        uint32_t rv = lower_expr(bo->getRHS(), depth + 1);
+                        val_cache[E] = rv;
+                        return rv;
+                    }
+                    if (bk == BO_Assign) {
+                        uint32_t rv = lower_expr(bo->getRHS(), depth + 1);
+                        emit_store_lvalue(bo->getLHS(), rv, cpg_nid, depth + 1);
+                        val_cache[E] = rv;
+                        return rv;
+                    }
+                    auto map_binop = [](BinaryOperatorKind k) -> uint8_t {
+                        switch (k) {
+                            case BO_Add: case BO_AddAssign: return SSA_Add;
+                            case BO_Sub: case BO_SubAssign: return SSA_Sub;
+                            case BO_Mul: case BO_MulAssign: return SSA_Mul;
+                            case BO_Div: case BO_DivAssign: return SSA_Div;
+                            case BO_Rem: case BO_RemAssign: return SSA_Rem;
+                            case BO_And: case BO_AndAssign: return SSA_BitAnd;
+                            case BO_Or:  case BO_OrAssign:  return SSA_BitOr;
+                            case BO_Xor: case BO_XorAssign: return SSA_BitXor;
+                            case BO_Shl: case BO_ShlAssign: return SSA_Shl;
+                            case BO_Shr: case BO_ShrAssign: return SSA_Shr;
+                            case BO_LT: return SSA_CmpLt;
+                            case BO_LE: return SSA_CmpLe;
+                            case BO_GT: return SSA_CmpGt;
+                            case BO_GE: return SSA_CmpGe;
+                            case BO_EQ: return SSA_CmpEq;
+                            case BO_NE: return SSA_CmpNe;
+                            case BO_LAnd: return SSA_LogAnd;
+                            case BO_LOr:  return SSA_LogOr;
+                            default: return SSA_Nop;
+                        }
+                    };
+                    uint8_t op = map_binop(bk);
+                    uint32_t lv = lower_expr(bo->getLHS(), depth + 1);
+                    uint32_t rv = lower_expr(bo->getRHS(), depth + 1);
+                    if (op != SSA_Nop) {
+                        uint32_t dst = next_val++;
+                        emit(op, dst, lv, rv, SYM_NONE, SYM_NONE, NO_INT_VAL, cpg_nid, fl);
+                        if (bo->isCompoundAssignmentOp()) {
+                            emit_store_lvalue(bo->getLHS(), dst, cpg_nid, depth + 1);
+                        }
+                        val_cache[E] = dst;
+                        return dst;
+                    }
+                    return SYM_NONE;
+                }
+                if (const auto* co = dyn_cast<ConditionalOperator>(E)) {
+                    uint32_t cv = lower_expr(co->getCond(), depth + 1);
+                    uint32_t tv = lower_expr(co->getTrueExpr(), depth + 1);
+                    uint32_t fv = lower_expr(co->getFalseExpr(), depth + 1);
+                    uint32_t dst = next_val++;
+                    emit(SSA_Select, dst, tv, fv, cv, SYM_NONE, NO_INT_VAL, cpg_nid, fl);
+                    val_cache[E] = dst;
+                    return dst;
+                }
+                if (const auto* call = dyn_cast<CallExpr>(E)) {
+                    std::string cname;
+                    uint8_t cfl = fl;
+                    if (const FunctionDecl* callee = call->getDirectCallee()) {
+                        cname = callee->getNameAsString();
+                        if (callee->isNoReturn()) cfl |= SSAF_IsNoreturn;
+                    }
+                    if (is_nullable_alloc_name(cname)) cfl |= SSAF_IsNullableAlloc;
+                    if (is_nonnull_alloc_name(cname)) cfl |= SSAF_IsNonnullAlloc;
+                    uint32_t dst = next_val++;
+                    uint32_t nargs = call->getNumArgs();
+                    uint32_t arg0_val = SYM_NONE;
+                    for (unsigned ai = 0; ai < nargs; ++ai) {
+                        const Expr* arg = call->getArg(ai);
+                        uint32_t av = lower_expr(arg, depth + 1);
+                        if (ai == 0) arg0_val = av;
+                        uint32_t out_var_sym = SYM_NONE;
+                        if (arg) {
+                            const Expr* a_un = arg->IgnoreParenImpCasts();
+                            if (const auto* uo = dyn_cast<UnaryOperator>(a_un)) {
+                                if (uo->getOpcode() == UO_AddrOf) {
+                                    const Expr* inner = uo->getSubExpr()->IgnoreParens();
+                                    if (const auto* dre = dyn_cast<DeclRefExpr>(inner)) {
+                                        if (dre->getDecl()) {
+                                            out_var_sym = S.intern(dre->getDecl()->getNameAsString());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        emit(SSA_CallArg, SYM_NONE, dst, av, out_var_sym, SYM_NONE,
+                             static_cast<int64_t>(ai), cpg_nid, SSAF_None);
+                    }
+                    uint32_t recv_sym = SYM_NONE;
+                    if (const auto* mce = dyn_cast<CXXMemberCallExpr>(call)) {
+                        std::string rname = extract_expr_symbol(mce->getImplicitObjectArgument());
+                        if (!rname.empty()) recv_sym = S.intern(rname);
+                    }
+                    emit(SSA_Call, dst, SYM_NONE, SYM_NONE, S.intern(cname), recv_sym,
+                         static_cast<int64_t>(nargs), cpg_nid, cfl);
+                    if (is_assume_name(cname) && arg0_val != SYM_NONE) {
+                        emit(SSA_Assume, SYM_NONE, arg0_val, SYM_NONE, SYM_NONE, SYM_NONE,
+                             1, cpg_nid, SSAF_None);
+                    }
+                    val_cache[E] = dst;
+                    return dst;
+                }
+                // Fallback: compile-time constant expression evaluation
+                if (!E->isValueDependent() && E->getType()->isIntegerType()) {
+                    Expr::EvalResult er;
+                    if (E->EvaluateAsInt(er, Ctx)) {
+                        int64_t cv = er.Val.getInt().getSExtValue();
+                        uint32_t dst = next_val++;
+                        emit(SSA_ConstInt, dst, SYM_NONE, SYM_NONE, SYM_NONE, SYM_NONE,
+                             cv, cpg_nid, fl | SSAF_HasConstVal);
+                        val_cache[E] = dst;
+                        return dst;
+                    }
+                }
+                return SYM_NONE;
+            };
+
+            // Lower all CFGElements in block order
+            if (b != entry && b != exit_blk) {
+                for (const CFGElement& elem : *b) {
+                    if (auto cs = elem.getAs<CFGStmt>()) {
+                        const Stmt* st = cs->getStmt();
+                        if (!st) continue;
+                        if (const auto* ds = dyn_cast<DeclStmt>(st)) {
+                            for (const Decl* d : ds->decls()) {
+                                if (const auto* vd = dyn_cast<VarDecl>(d)) {
+                                    std::string vname = vd->getNameAsString();
+                                    if (vname.empty()) continue;
+                                    uint32_t vsym = S.intern(vname);
+                                    uint8_t vfl = type_flags(vd->getType());
+                                    if (vd->getType()->isArrayType()) {
+                                        int64_t arr_len = 0;
+                                        if (const auto* cat = dyn_cast<ConstantArrayType>(vd->getType().getCanonicalType().getTypePtr())) {
+                                            uint64_t sz = cat->getSize().getZExtValue();
+                                            if (sz > 0 && sz <= (1ULL << 30)) arr_len = (int64_t)sz;
+                                        }
+                                        uint32_t av = next_val++;
+                                        emit(SSA_Alloca, av, SYM_NONE, SYM_NONE, vsym, SYM_NONE,
+                                             arr_len, lookup_cpg(st), vfl | SSAF_IsPointer);
+                                        emit(SSA_Store, SYM_NONE, SYM_NONE, av, vsym, SYM_NONE,
+                                             NO_INT_VAL, lookup_cpg(st), vfl | SSAF_IsPointer);
+                                    } else if (const Expr* init = vd->getInit()) {
+                                        uint32_t iv = lower_expr(init, 0);
+                                        if (iv != SYM_NONE) {
+                                            emit(SSA_Store, SYM_NONE, SYM_NONE, iv, vsym, SYM_NONE,
+                                                 NO_INT_VAL, lookup_cpg(st), vfl);
+                                        }
+                                    }
+                                }
+                            }
+                        } else if (const auto* rs = dyn_cast<ReturnStmt>(st)) {
+                            uint32_t rv = SYM_NONE;
+                            if (const Expr* re = rs->getRetValue()) {
+                                rv = lower_expr(re, 0);
+                            }
+                            emit(SSA_Return, SYM_NONE, rv, SYM_NONE, SYM_NONE, SYM_NONE,
+                                 NO_INT_VAL, lookup_cpg(rs), SSAF_None);
+                        } else if (const auto* ex = dyn_cast<Expr>(st)) {
+                            (void)lower_expr(ex, 0);
+                        }
+                    }
+                }
+            }
+
+            // Terminator + outgoing CFG edges
+            const Stmt* term = b->getTerminatorStmt();
+            bool is_two_way_branch = false;
+            bool is_switch = false;
+            if (term) {
+                const Expr* cond = nullptr;
+                if (const auto* ifs = dyn_cast<IfStmt>(term)) { cond = ifs->getCond(); is_two_way_branch = true; }
+                else if (const auto* ws = dyn_cast<WhileStmt>(term)) { cond = ws->getCond(); is_two_way_branch = true; }
+                else if (const auto* fs = dyn_cast<ForStmt>(term)) { cond = fs->getCond(); is_two_way_branch = true; }
+                else if (const auto* ds = dyn_cast<DoStmt>(term)) { cond = ds->getCond(); is_two_way_branch = true; }
+                else if (const auto* co = dyn_cast<ConditionalOperator>(term)) { cond = co->getCond(); is_two_way_branch = true; }
+                else if (const auto* bo = dyn_cast<BinaryOperator>(term)) {
+                    if (bo->getOpcode() == BO_LAnd || bo->getOpcode() == BO_LOr) {
+                        cond = bo->getLHS();
+                        is_two_way_branch = true;
+                    }
+                } else if (const auto* sw = dyn_cast<SwitchStmt>(term)) {
+                    cond = sw->getCond();
+                    is_switch = true;
+                }
+                if (cond) {
+                    uint32_t cv = lower_expr(cond, 0);
+                    if (is_switch) {
+                        emit(SSA_Switch, SYM_NONE, cv, SYM_NONE, SYM_NONE, SYM_NONE,
+                             NO_INT_VAL, lookup_cpg(term), SSAF_None);
+                    } else if (is_two_way_branch) {
+                        emit(SSA_Branch, SYM_NONE, cv, SYM_NONE, SYM_NONE, SYM_NONE,
+                             NO_INT_VAL, lookup_cpg(term), SSAF_None);
+                    }
+                }
+            }
+
+            uint32_t inst_count = static_cast<uint32_t>(S.ssa_insts.size()) - inst_start;
+            SsaBlockMeta bm{};
+            bm.enclosing_fn = fn_nid;
+            bm.block_id = bid;
+            bm.inst_start = inst_start;
+            bm.inst_count = inst_count;
+            bm.is_entry = (b == entry) ? 1 : 0;
+            bm.is_exit = (b == exit_blk) ? 1 : 0;
+            S.ssa_blocks.push_back(bm);
+
+            size_t succ_idx = 0;
+            for (const CFGBlock::AdjacentBlock& succ : b->succs()) {
+                const CFGBlock* sb = succ.getReachableBlock();
+                if (sb && reachable.count(sb)) {
+                    SsaEdgeMeta em{};
+                    em.case_val = NO_INT_VAL;
+                    em.enclosing_fn = fn_nid;
+                    em.src_block = bid;
+                    em.dst_block = sb->getBlockID();
+                    if (is_two_way_branch) {
+                        em.edge_kind = (succ_idx == 0) ? 1 : 2;
+                    } else if (is_switch) {
+                        if (const Stmt* lbl = sb->getLabel()) {
+                            if (const auto* cs = dyn_cast<CaseStmt>(lbl)) {
+                                em.edge_kind = 3;
+                                Expr::EvalResult er;
+                                if (cs->getLHS() && !cs->getLHS()->isValueDependent() &&
+                                    cs->getLHS()->EvaluateAsInt(er, Ctx)) {
+                                    em.case_val = er.Val.getInt().getSExtValue();
+                                }
+                            } else if (isa<DefaultStmt>(lbl)) {
+                                em.edge_kind = 4;
+                            }
+                        }
+                    } else {
+                        em.edge_kind = 0;
+                    }
+                    S.ssa_edges.push_back(em);
+                }
+                ++succ_idx;
+            }
+        }
+    }
+
+    void build_clang_cfg(const FunctionDecl* fd, uint32_t fn_nid, size_t cfg_edge_start) {
+        if (!fd || !fd->hasBody()) return;
+        CFG::BuildOptions bo;
+        bo.AddImplicitDtors = true;
+        bo.AddTemporaryDtors = false;
+        bo.PruneTriviallyFalseEdges = true;
+        bo.AddInitializers = true;
+
+        std::unique_ptr<CFG> cfg = CFG::buildCFG(fd, fd->getBody(), &Ctx, bo);
+        if (!cfg) return;
+
+        const CFGBlock* entry = &cfg->getEntry();
+        const CFGBlock* exit_blk = &cfg->getExit();
+        if (!entry) return;
+
+        // 1. BFS from entry to collect reachable blocks (true Clang dead-code pruning).
+        std::unordered_set<const CFGBlock*> reachable;
+        std::vector<const CFGBlock*> order;
+        std::queue<const CFGBlock*> q;
+        reachable.insert(entry);
+        q.push(entry);
+        while (!q.empty()) {
+            const CFGBlock* b = q.front();
+            q.pop();
+            order.push_back(b);
+            for (const CFGBlock::AdjacentBlock& succ : b->succs()) {
+                const CFGBlock* sb = succ.getReachableBlock();
+                if (sb && reachable.insert(sb).second) {
+                    q.push(sb);
+                }
+            }
+        }
+
+        auto lookup_stmt = [&](const Stmt* st) -> uint32_t {
+            if (!st) return SYM_NONE;
+            auto it = stmt_to_nid.find(st);
+            if (it != stmt_to_nid.end()) return it->second;
+            if (const auto* ewc = dyn_cast<ExprWithCleanups>(st)) {
+                auto itc = stmt_to_nid.find(ewc->getSubExpr());
+                if (itc != stmt_to_nid.end()) return itc->second;
+                st = ewc->getSubExpr();
+            }
+            if (const auto* ex = dyn_cast<Expr>(st)) {
+                auto it2 = stmt_to_nid.find(ex->IgnoreParens());
+                if (it2 != stmt_to_nid.end()) return it2->second;
+                auto it3 = stmt_to_nid.find(ex->IgnoreParenImpCasts());
+                if (it3 != stmt_to_nid.end()) return it3->second;
+            }
+            return SYM_NONE;
+        };
+
+        // 2. Map each reachable CFGBlock to its ordered CPG node IDs.
+        std::unordered_map<const CFGBlock*, std::vector<uint32_t>> blk_nids;
+        std::vector<std::pair<uint32_t, uint32_t>> new_edges;
+        std::unordered_set<uint64_t> seen_edges;
+        auto push_edge = [&](uint32_t u, uint32_t v) {
+            if (u == SYM_NONE || v == SYM_NONE || u == v) return;
+            uint64_t k = (uint64_t(u) << 32) | uint64_t(v);
+            if (seen_edges.insert(k).second) {
+                new_edges.emplace_back(u, v);
+            }
+        };
+
+        for (const CFGBlock* b : order) {
+            if (b == entry || b == exit_blk) continue;
+            auto& nids = blk_nids[b];
+            if (const Stmt* lbl = b->getLabel()) {
+                uint32_t lnid = lookup_stmt(lbl);
+                if (lnid != SYM_NONE) nids.push_back(lnid);
+            }
+            for (const CFGElement& elem : *b) {
+                if (auto cs = elem.getAs<CFGStmt>()) {
+                    uint32_t nid = lookup_stmt(cs->getStmt());
+                    if (nid != SYM_NONE && (nids.empty() || nids.back() != nid)) {
+                        nids.push_back(nid);
+                    }
+                }
+            }
+            if (const Stmt* term = b->getTerminatorStmt()) {
+                uint32_t tnid = lookup_stmt(term);
+                if (tnid != SYM_NONE && (nids.empty() || nids.back() != tnid)) {
+                    nids.push_back(tnid);
+                }
+            }
+            for (size_t i = 1; i < nids.size(); ++i) {
+                push_edge(nids[i - 1], nids[i]);
+            }
+        }
+
+        // 3. Connect block exits to reachable non-empty successor block entries.
+        auto find_next_entries = [&](const CFGBlock* start_blk, std::vector<uint32_t>& out_entries) {
+            std::unordered_set<const CFGBlock*> vis;
+            std::queue<const CFGBlock*> bq;
+            for (const CFGBlock::AdjacentBlock& succ : start_blk->succs()) {
+                const CFGBlock* sb = succ.getReachableBlock();
+                if (sb && sb != exit_blk && reachable.count(sb) && vis.insert(sb).second) {
+                    bq.push(sb);
+                }
+            }
+            while (!bq.empty()) {
+                const CFGBlock* cur = bq.front();
+                bq.pop();
+                auto it = blk_nids.find(cur);
+                if (it != blk_nids.end() && !it->second.empty()) {
+                    out_entries.push_back(it->second.front());
+                } else {
+                    for (const CFGBlock::AdjacentBlock& succ : cur->succs()) {
+                        const CFGBlock* sb = succ.getReachableBlock();
+                        if (sb && sb != exit_blk && reachable.count(sb) && vis.insert(sb).second) {
+                            bq.push(sb);
+                        }
+                    }
+                }
+            }
+        };
+
+        std::vector<uint32_t> targets;
+        for (const CFGBlock* b : order) {
+            if (b == exit_blk) continue;
+            uint32_t src_nid = SYM_NONE;
+            if (b == entry) {
+                src_nid = fn_nid;
+            } else {
+                auto it = blk_nids.find(b);
+                if (it != blk_nids.end() && !it->second.empty()) {
+                    src_nid = it->second.back();
+                }
+            }
+            if (src_nid == SYM_NONE) continue;
+            targets.clear();
+            find_next_entries(b, targets);
+            for (uint32_t dst_nid : targets) {
+                push_edge(src_nid, dst_nid);
+            }
+        }
+
+        if (!new_edges.empty()) {
+            S.edges_cfg.resize(cfg_edge_start);
+            S.edges_cfg.insert(S.edges_cfg.end(), new_edges.begin(), new_edges.end());
+        }
+        lower_clang_cfg_to_ssa(fd, fn_nid, *cfg, reachable, order);
+    }
+
     /// Visits `St` and returns the list of non-terminating CFG exit nodes.
     std::vector<uint32_t> visit_stmt(
         const Stmt* St,
@@ -860,13 +1985,12 @@ class CpgExtractorVisitor {
 
         if (const auto* cs = dyn_cast<CompoundStmt>(St)) {
             uint32_t nid = S.add_node(NK_BlockStmt, flags, SYM_NONE, SYM_NONE, sp);
+            stmt_to_nid[St] = nid;
             S.edges_ast.emplace_back(parent_ast, nid);
             connect_cfg(prev_cfg, nid);
             if (cdg_ctrl != SYM_NONE) S.edges_cdg.emplace_back(cdg_ctrl, nid);
 
             raii_scopes.emplace_back();
-            auto saved_null = active_null_guards;
-            auto saved_bounds = active_bounds_guards;
             std::vector<uint32_t> cur{nid};
             for (const Stmt* child : cs->body()) {
                 cur = visit_stmt(child, nid, cur, cdg_ctrl);
@@ -875,13 +1999,12 @@ class CpgExtractorVisitor {
                 emit_raii_dtors_for_scope(raii_scopes.back(), cur.back());
             }
             raii_scopes.pop_back();
-            active_null_guards = std::move(saved_null);
-            active_bounds_guards = std::move(saved_bounds);
             return cur;
         }
 
         if (const auto* ifs = dyn_cast<IfStmt>(St)) {
             uint32_t nid = S.add_node(NK_IfStmt, flags, SYM_NONE, SYM_NONE, sp);
+            stmt_to_nid[St] = nid;
             S.edges_ast.emplace_back(parent_ast, nid);
             connect_cfg(prev_cfg, nid);
             if (cdg_ctrl != SYM_NONE) S.edges_cdg.emplace_back(cdg_ctrl, nid);
@@ -895,11 +2018,23 @@ class CpgExtractorVisitor {
             auto base_bounds = active_bounds_guards;
             for (const auto& g : then_null) active_null_guards.insert(g);
             for (const auto& g : then_bounds) active_bounds_guards.insert(g);
+            size_t cfg_before_then = S.edges_cfg.size();
             auto then_exits = visit_stmt(ifs->getThen(), nid, {nid}, nid);
-            if (!then_exits.empty()) {
+            uint32_t then_entry = SYM_NONE;
+            for (size_t ei = cfg_before_then; ei < S.edges_cfg.size(); ++ei) {
+                if (S.edges_cfg[ei].first == nid) {
+                    then_entry = S.edges_cfg[ei].second;
+                    break;
+                }
+            }
+            if (then_entry != SYM_NONE) {
+                emit_path_conds(ifs->getCond(), nid, then_entry, true);
+            } else if (!then_exits.empty()) {
                 emit_path_conds(ifs->getCond(), nid, then_exits.front(), true);
             }
             bool then_exits_fn = stmt_definitely_exits(ifs->getThen()) || then_exits.empty();
+            auto then_end_null = active_null_guards;
+            auto then_end_bounds = active_bounds_guards;
 
             // Else branch with negative guards
             active_null_guards = base_null;
@@ -908,8 +2043,18 @@ class CpgExtractorVisitor {
             for (const auto& g : else_bounds) active_bounds_guards.insert(g);
             std::vector<uint32_t> else_exits;
             if (ifs->getElse()) {
+                size_t cfg_before_else = S.edges_cfg.size();
                 else_exits = visit_stmt(ifs->getElse(), nid, {nid}, nid);
-                if (!else_exits.empty()) {
+                uint32_t else_entry = SYM_NONE;
+                for (size_t ei = cfg_before_else; ei < S.edges_cfg.size(); ++ei) {
+                    if (S.edges_cfg[ei].first == nid) {
+                        else_entry = S.edges_cfg[ei].second;
+                        break;
+                    }
+                }
+                if (else_entry != SYM_NONE) {
+                    emit_path_conds(ifs->getCond(), nid, else_entry, false);
+                } else if (!else_exits.empty()) {
                     emit_path_conds(ifs->getCond(), nid, else_exits.front(), false);
                 }
             } else {
@@ -918,15 +2063,29 @@ class CpgExtractorVisitor {
             }
             bool else_exits_fn = ifs->getElse() && (stmt_definitely_exits(ifs->getElse()) || else_exits.empty());
 
-            // Restore base guards; if one branch definitely exited (`if (!p) return;`), promote the surviving branch's guards!
-            active_null_guards = base_null;
-            active_bounds_guards = base_bounds;
+            auto else_end_null = active_null_guards;
+            auto else_end_bounds = active_bounds_guards;
+            // Forward dataflow lattice meet:
+            // - If one branch definitely exited (`if (!p) return;`), adopt the surviving branch's end guards.
+            // - If both branches survive (`if (!p) { p = alloc(); if (!p) return; }`), intersect `then_end ∩ else_end`!
             if (then_exits_fn && !else_exits_fn) {
-                for (const auto& g : else_null) active_null_guards.insert(g);
-                for (const auto& g : else_bounds) active_bounds_guards.insert(g);
+                active_null_guards = std::move(else_end_null);
+                active_bounds_guards = std::move(else_end_bounds);
             } else if (else_exits_fn && !then_exits_fn) {
-                for (const auto& g : then_null) active_null_guards.insert(g);
-                for (const auto& g : then_bounds) active_bounds_guards.insert(g);
+                active_null_guards = std::move(then_end_null);
+                active_bounds_guards = std::move(then_end_bounds);
+            } else if (!then_exits_fn && !else_exits_fn) {
+                active_null_guards = base_null;
+                for (const auto& g : then_end_null) {
+                    if (else_end_null.count(g)) active_null_guards.insert(g);
+                }
+                active_bounds_guards = base_bounds;
+                for (const auto& g : then_end_bounds) {
+                    if (else_end_bounds.count(g)) active_bounds_guards.insert(g);
+                }
+            } else {
+                active_null_guards = base_null;
+                active_bounds_guards = base_bounds;
             }
 
             std::vector<uint32_t> merged;
@@ -938,6 +2097,7 @@ class CpgExtractorVisitor {
         if (const auto* sw = dyn_cast<SwitchStmt>(St)) {
             uint32_t cond_sym = S.intern(extract_expr_symbol(sw->getCond()));
             uint32_t nid = S.add_node(NK_SwitchStmt, flags, cond_sym, SYM_NONE, sp);
+            stmt_to_nid[St] = nid;
             S.edges_ast.emplace_back(parent_ast, nid);
             connect_cfg(prev_cfg, nid);
             if (cdg_ctrl != SYM_NONE) S.edges_cdg.emplace_back(cdg_ctrl, nid);
@@ -955,6 +2115,7 @@ class CpgExtractorVisitor {
             std::string sym_s = extract_expr_symbol(cs->getLHS());
             uint32_t csym = S.intern(sym_s);
             uint32_t nid = S.add_node(NK_CaseStmt, flags, csym, SYM_NONE, sp);
+            stmt_to_nid[St] = nid;
             S.edges_ast.emplace_back(parent_ast, nid);
             connect_cfg(prev_cfg, nid);
             if (cdg_ctrl != SYM_NONE) S.edges_cdg.emplace_back(cdg_ctrl, nid);
@@ -966,23 +2127,44 @@ class CpgExtractorVisitor {
 
         if (isa<ForStmt>(St) || isa<WhileStmt>(St) || isa<DoStmt>(St) || isa<CXXForRangeStmt>(St)) {
             uint32_t nid = S.add_node(NK_LoopStmt, flags, SYM_NONE, SYM_NONE, sp);
+            stmt_to_nid[St] = nid;
             S.edges_ast.emplace_back(parent_ast, nid);
             connect_cfg(prev_cfg, nid);
             if (cdg_ctrl != SYM_NONE) S.edges_cdg.emplace_back(cdg_ctrl, nid);
             std::vector<uint32_t> body_exits;
             if (const auto* fs = dyn_cast<ForStmt>(St)) {
                 if (fs->getInit()) visit_stmt(fs->getInit(), nid, {nid}, nid);
-                if (fs->getCond()) visit_expr(fs->getCond(), nid, false);
+                auto saved_ln = active_null_guards;
+                auto saved_lb = active_bounds_guards;
+                if (fs->getCond()) {
+                    std::vector<std::string> tn, en, tb, eb;
+                    collect_cond_guards(fs->getCond(), nid, tn, en, tb, eb);
+                    ++loop_depth; visit_expr(fs->getCond(), nid, false); --loop_depth;
+                    for (const auto& g : tn) active_null_guards.insert(g);
+                    for (const auto& g : tb) active_bounds_guards.insert(g);
+                }
+                ++loop_depth; body_exits = visit_stmt(fs->getBody(), nid, {nid}, nid); --loop_depth;
                 if (fs->getInc()) visit_expr(fs->getInc(), nid, false);
-                body_exits = visit_stmt(fs->getBody(), nid, {nid}, nid);
+                active_null_guards = std::move(saved_ln);
+                active_bounds_guards = std::move(saved_lb);
             } else if (const auto* ws = dyn_cast<WhileStmt>(St)) {
-                visit_expr(ws->getCond(), nid, false);
-                body_exits = visit_stmt(ws->getBody(), nid, {nid}, nid);
+                auto saved_ln = active_null_guards;
+                auto saved_lb = active_bounds_guards;
+                if (ws->getCond()) {
+                    std::vector<std::string> tn, en, tb, eb;
+                    collect_cond_guards(ws->getCond(), nid, tn, en, tb, eb);
+                    ++loop_depth; visit_expr(ws->getCond(), nid, false); --loop_depth;
+                    for (const auto& g : tn) active_null_guards.insert(g);
+                    for (const auto& g : tb) active_bounds_guards.insert(g);
+                }
+                ++loop_depth; body_exits = visit_stmt(ws->getBody(), nid, {nid}, nid); --loop_depth;
+                active_null_guards = std::move(saved_ln);
+                active_bounds_guards = std::move(saved_lb);
             } else if (const auto* ds = dyn_cast<DoStmt>(St)) {
-                body_exits = visit_stmt(ds->getBody(), nid, {nid}, nid);
-                visit_expr(ds->getCond(), nid, false);
+                ++loop_depth; body_exits = visit_stmt(ds->getBody(), nid, {nid}, nid); --loop_depth;
+                ++loop_depth; visit_expr(ds->getCond(), nid, false); --loop_depth;
             } else if (const auto* rfs = dyn_cast<CXXForRangeStmt>(St)) {
-                body_exits = visit_stmt(rfs->getBody(), nid, {nid}, nid);
+                ++loop_depth; body_exits = visit_stmt(rfs->getBody(), nid, {nid}, nid); --loop_depth;
             }
             for (uint32_t e : body_exits) {
                 if (e != SYM_NONE) S.edges_cfg.emplace_back(e, nid);
@@ -1020,6 +2202,7 @@ class CpgExtractorVisitor {
 
         if (const auto* rs = dyn_cast<ReturnStmt>(St)) {
             uint32_t nid = S.add_node(NK_ReturnStmt, flags, SYM_NONE, SYM_NONE, sp);
+            stmt_to_nid[St] = nid;
             S.edges_ast.emplace_back(parent_ast, nid);
             connect_cfg(prev_cfg, nid);
             if (cdg_ctrl != SYM_NONE) S.edges_cdg.emplace_back(cdg_ctrl, nid);
@@ -1033,6 +2216,21 @@ class CpgExtractorVisitor {
             return {}; // Terminates CFG path!
         }
 
+        if (const auto* te = dyn_cast<CXXThrowExpr>(St)) {
+            uint32_t nid = S.add_node(NK_ReturnStmt, flags, S.intern("throw"), SYM_NONE, sp);
+            stmt_to_nid[St] = nid;
+            S.edges_ast.emplace_back(parent_ast, nid);
+            connect_cfg(prev_cfg, nid);
+            if (cdg_ctrl != SYM_NONE) S.edges_cdg.emplace_back(cdg_ctrl, nid);
+            if (te->getSubExpr()) visit_expr(te->getSubExpr(), nid, false);
+            for (auto sit = raii_scopes.rbegin(); sit != raii_scopes.rend(); ++sit) {
+                emit_raii_dtors_for_scope(*sit, nid);
+            }
+            for (uint32_t cnid : active_catch_targets) {
+                S.edges_cfg.emplace_back(nid, cnid);
+            }
+            return {}; // Terminates normal CFG fallthrough
+        }
         if (isa<GotoStmt>(St) || isa<BreakStmt>(St) || isa<ContinueStmt>(St)) {
             return {};
         }
@@ -1042,6 +2240,7 @@ class CpgExtractorVisitor {
             for (const Decl* d : ds->decls()) {
                 uint32_t nid = visit_decl(d, parent_ast);
                 if (nid != SYM_NONE) {
+                    if (stmt_to_nid.find(St) == stmt_to_nid.end()) stmt_to_nid[St] = nid;
                     connect_cfg(cur, nid);
                     if (cdg_ctrl != SYM_NONE) S.edges_cdg.emplace_back(cdg_ctrl, nid);
                     cur = {nid};
@@ -1053,6 +2252,8 @@ class CpgExtractorVisitor {
         if (const auto* ex = dyn_cast<Expr>(St)) {
             uint32_t nid = visit_expr(ex, parent_ast, false);
             if (nid != SYM_NONE) {
+                stmt_to_nid[St] = nid;
+                stmt_to_nid[ex->IgnoreParens()] = nid;
                 connect_cfg(prev_cfg, nid);
                 if (cdg_ctrl != SYM_NONE) S.edges_cdg.emplace_back(cdg_ctrl, nid);
                 if (is_noreturn_call_expr(ex)) {
@@ -1068,6 +2269,16 @@ class CpgExtractorVisitor {
         }
         if (const auto* asms = dyn_cast<AsmStmt>(St)) {
             uint32_t nid = S.add_node(NK_CallExpr, flags | NF_IS_INDIRECT, S.intern("__inline_asm__"), SYM_NONE, sp);
+            if (current_fn != SYM_NONE && loop_depth > 0) {
+                if (const auto* gasm = dyn_cast<GCCAsmStmt>(asms)) {
+                    std::string atxt = gasm->generateAsmString(Ctx);
+                    if (atxt.find("xchg") != std::string::npos || atxt.find("cmpxchg") != std::string::npos) {
+                        GuardMeta hgm{1, nid, current_fn, SYM_NONE, S.intern("__asm_cas__"), 17, 0, {}};
+                        S.guard_metas.push_back(hgm);
+                    }
+                }
+            }
+            stmt_to_nid[St] = nid;
             S.edges_ast.emplace_back(parent_ast, nid);
             connect_cfg(prev_cfg, nid);
             if (cdg_ctrl != SYM_NONE) S.edges_cdg.emplace_back(cdg_ctrl, nid);
@@ -1081,6 +2292,7 @@ class CpgExtractorVisitor {
 
     uint32_t visit_expr(const Expr* E, uint32_t parent_ast, bool is_write_ctx) {
         if (!E) return SYM_NONE;
+        if (isa<UnaryExprOrTypeTraitExpr>(E->IgnoreParenImpCasts())) return SYM_NONE;
         E = E->IgnoreParens();
         uint8_t flags = NF_NONE;
         if (E->getBeginLoc().isMacroID()) flags |= NF_IS_MACRO_EXPANDED;
@@ -1111,6 +2323,7 @@ class CpgExtractorVisitor {
             uint32_t csym = S.intern(callee_name);
             uint32_t nid = S.add_node(NK_CallExpr, flags, csym, ty_sym, sp);
             S.edges_ast.emplace_back(parent_ast, nid);
+            stmt_to_nid[E] = nid;
 
             CallSiteMeta meta{};
             meta.arg0_int = NO_INT_VAL;
@@ -1139,18 +2352,34 @@ class CpgExtractorVisitor {
                 if (arg) {
                     std::string fn_arg;
                     bool fn_ref = is_func_ref(arg, fn_arg);
-                    asym_s = fn_ref ? fn_arg : extract_expr_symbol(arg);
+                    asym_s = fn_ref ? fn_arg : extract_arg_symbol(arg);
                     asym = S.intern(asym_s);
                     aint = fn_ref ? NO_INT_VAL : eval_const_int(arg, Ctx);
                     if (a == 0) { meta.arg0_sym = asym; meta.arg0_int = aint; }
                     else if (a == 1) { meta.arg1_sym = asym; meta.arg1_int = aint; }
                     else if (a == 2) { meta.arg2_sym = asym; meta.arg2_int = aint; }
 
-                    // Emit interprocedural parameter-binding PtrConstraint (`param = actual_arg`)
-                    if (direct && a < direct->getNumParams() && !asym_s.empty()) {
+                    // ISO C/C++: Passing `&var` to a function may initialize/mutate `var` via out-parameter.
+                    const Expr* arg_unw = arg->IgnoreParenImpCasts();
+                    while (const auto* cc_a = dyn_cast_or_null<ExplicitCastExpr>(arg_unw)) {
+                        arg_unw = cc_a->getSubExpr()->IgnoreParenImpCasts();
+                    }
+                    if (const auto* uo_a = dyn_cast_or_null<UnaryOperator>(arg_unw)) {
+                        if (uo_a->getOpcode() == UO_AddrOf) {
+                            std::string addr_v = extract_expr_symbol(uo_a->getSubExpr());
+                            if (!addr_v.empty()) {
+                                GuardMeta agm{1, nid, current_fn, S.intern(addr_v), S.intern("ADDR_PASS"), 7, 1, {}};
+                                S.guard_metas.push_back(agm);
+                            }
+                        }
+                    }
+
+                    // Emit interprocedural parameter-binding PtrConstraint (`callee::param = actual_arg`)
+                    if (direct && a < direct->getNumParams() && !asym_s.empty() && !callee_name.empty()) {
                         std::string pname = direct->getParamDecl(a)->getNameAsString();
                         if (!pname.empty() && (fn_ref || arg->getType()->isPointerType())) {
-                            PtrConstraint pc{nid, current_fn, S.intern(pname), asym, SYM_NONE, static_cast<uint8_t>(fn_ref ? 0 : 1), {}};
+                            std::string scoped_pname = callee_name + "::" + pname;
+                            PtrConstraint pc{nid, current_fn, S.intern(scoped_pname), asym, SYM_NONE, static_cast<uint8_t>(fn_ref ? 0 : 1), {}};
                             S.ptr_constraints.push_back(pc);
                         }
                     }
@@ -1190,18 +2419,55 @@ class CpgExtractorVisitor {
                     S.guard_metas.push_back(gm);
                 } else if (callee_name.find("mutex_lock") != std::string::npos ||
                            callee_name.find("spin_lock") != std::string::npos ||
+                           callee_name.find("spinlock") != std::string::npos ||
                            callee_name.find("mtx_lock") != std::string::npos ||
                            callee_name.find("rwlock_wrlock") != std::string::npos ||
+                           callee_name.find("rwlock_rdlock") != std::string::npos ||
+                           callee_name == "sem_wait" || callee_name == "sem_trywait" ||
+                           callee_name == "EnterCriticalSection" || callee_name == "os_unfair_lock_lock" ||
+                           callee_name == "down_read" || callee_name == "down_write" ||
                            callee_name == "xSemaphoreTake") {
                     LockEventMeta lm{nid, current_fn, meta.arg0_sym, csym, lock_seq++, 0, {}};
                     S.lock_events.push_back(lm);
                 } else if (callee_name.find("mutex_unlock") != std::string::npos ||
                            callee_name.find("spin_unlock") != std::string::npos ||
+                           callee_name.find("spinunlock") != std::string::npos ||
+                           (callee_name.size() >= 7 && callee_name.compare(callee_name.size() - 7, 7, "_unlock") == 0) ||
                            callee_name.find("mtx_unlock") != std::string::npos ||
                            callee_name.find("rwlock_wrunlock") != std::string::npos ||
+                           callee_name.find("rwlock_rdunlock") != std::string::npos ||
+                           callee_name.find("rwlock_unlock") != std::string::npos ||
+                           callee_name == "sem_post" || callee_name == "LeaveCriticalSection" ||
+                           callee_name == "os_unfair_lock_unlock" ||
+                           callee_name == "up_read" || callee_name == "up_write" ||
                            callee_name == "xSemaphoreGive") {
                     LockEventMeta lm{nid, current_fn, meta.arg0_sym, csym, lock_seq++, 1, {}};
                     S.lock_events.push_back(lm);
+                }
+                if (current_fn != SYM_NONE) {
+                    bool is_cas_acq = (callee_name.rfind("__sync_bool_compare_and_swap", 0) == 0 ||
+                                       callee_name.rfind("__sync_val_compare_and_swap", 0) == 0 ||
+                                       callee_name.rfind("__sync_lock_test_and_set", 0) == 0 ||
+                                       callee_name == "__atomic_compare_exchange_n" ||
+                                       callee_name == "__atomic_compare_exchange" ||
+                                       callee_name == "__atomic_exchange_n" ||
+                                       callee_name == "__atomic_test_and_set" ||
+                                       callee_name.find("atomic_compare_exchange") != std::string::npos ||
+                                       callee_name == "atomic_flag_test_and_set" ||
+                                       callee_name == "_InterlockedCompareExchange");
+                    bool is_atom_rel = (callee_name.rfind("__sync_lock_release", 0) == 0 ||
+                                        callee_name == "__atomic_clear" ||
+                                        callee_name == "atomic_flag_clear" ||
+                                        callee_name == "__atomic_store_n" ||
+                                        callee_name == "atomic_store_explicit" ||
+                                        callee_name == "__atomic_fetch_sub");
+                    if (is_cas_acq && (loop_depth > 0 || callee_name.rfind("__sync_lock_test_and_set", 0) == 0 || callee_name == "__atomic_test_and_set" || callee_name == "atomic_flag_test_and_set")) {
+                        GuardMeta hgm{1, nid, current_fn, meta.arg0_sym, csym, 17, 0, {}};
+                        S.guard_metas.push_back(hgm);
+                    } else if (is_atom_rel) {
+                        GuardMeta hgm{2, nid, current_fn, meta.arg0_sym, csym, 17, 0, {}};
+                        S.guard_metas.push_back(hgm);
+                    }
                 }
             }
 
@@ -1224,16 +2490,23 @@ class CpgExtractorVisitor {
             uint32_t op_sym = S.intern(bo->getOpcodeStr().str());
             uint32_t nid = S.add_node(NK_BinaryOp, flags, op_sym, ty_sym, sp);
             S.edges_ast.emplace_back(parent_ast, nid);
+            stmt_to_nid[E] = nid;
             bool assign = bo->isAssignmentOp();
 
             if (((bo->getOpcode() == BO_Div || bo->getOpcode() == BO_DivAssign) &&
                  !bo->getType()->isFloatingType()) ||
                 bo->getOpcode() == BO_Rem || bo->getOpcode() == BO_RemAssign) {
-                std::string rhs_s = extract_expr_symbol(bo->getRHS());
-                int64_t rhs_v = eval_const_int(bo->getRHS(), Ctx);
-                uint8_t guarded = (active_null_guards.count(rhs_s) || active_bounds_guards.count(rhs_s)) ? 1 : 0;
-                GuardMeta gm{rhs_v, nid, current_fn, S.intern(rhs_s), SYM_NONE, 3, guarded, {}};
-                S.guard_metas.push_back(gm);
+                const Expr* rhs_div = bo->getRHS()->IgnoreParenImpCasts();
+                // ISO C/C++: sizeof(...)/alignof(...) and provably non-zero expressions are always >= 1
+                bool skip_div = rhs_div && (isa<UnaryExprOrTypeTraitExpr>(rhs_div) || is_expr_provably_nonzero(rhs_div, Ctx));
+                if (!skip_div) {
+                    std::string rhs_s = extract_expr_symbol(bo->getRHS());
+                    int64_t rhs_v = eval_const_int(bo->getRHS(), Ctx);
+                    uint8_t guarded = (active_null_guards.count(rhs_s) || active_bounds_guards.count(rhs_s) || (nonzero_const_vars.count(rhs_s) && !maybe_zero_vars.count(rhs_s))) ? 1 : 0;
+                    std::string inv_k = canonical_field_or_global_key(bo->getRHS());
+                    GuardMeta gm{rhs_v, nid, current_fn, S.intern(rhs_s), inv_k.empty() ? SYM_NONE : S.intern(inv_k), 3, guarded, {}};
+                    S.guard_metas.push_back(gm);
+                }
             }
 
             uint32_t lhs_nid = visit_expr(bo->getLHS(), nid, assign);
@@ -1260,11 +2533,13 @@ class CpgExtractorVisitor {
             }
 
             if (assign) {
-                // Wire RHS -> LHS Decl in DataFlow!
+                // Wire RHS -> LHS Decl in DataFlow ONLY for direct variable assignment (not `out->field = ...`)
                 if (rhs_nid != SYM_NONE) {
-                    if (const ValueDecl* lvd = extract_base_decl(bo->getLHS())) {
-                        auto it = decl_nodes.find(lvd);
-                        if (it != decl_nodes.end()) S.edges_df.emplace_back(rhs_nid, it->second);
+                    if (const auto* dre_l = dyn_cast<DeclRefExpr>(bo->getLHS()->IgnoreParenImpCasts())) {
+                        if (const ValueDecl* lvd = dre_l->getDecl()) {
+                            auto it = decl_nodes.find(lvd);
+                            if (it != decl_nodes.end()) S.edges_df.emplace_back(rhs_nid, it->second);
+                        }
                     }
                     if (lhs_nid != SYM_NONE) S.edges_df.emplace_back(rhs_nid, lhs_nid);
                 }
@@ -1283,11 +2558,114 @@ class CpgExtractorVisitor {
                 if (const auto* uo_chk = dyn_cast<UnaryOperator>(bo->getLHS()->IgnoreParenImpCasts())) {
                     if (uo_chk->getOpcode() == UO_Deref) is_pointee_write = true;
                 }
+                if (is_pointee_write && bo->getOpcode() == BO_Assign) {
+                    const Expr* rhs_null_chk = bo->getRHS()->IgnoreParenImpCasts();
+                    while (const auto* ec_n = dyn_cast_or_null<ExplicitCastExpr>(rhs_null_chk)) {
+                        rhs_null_chk = ec_n->getSubExpr()->IgnoreParenImpCasts();
+                    }
+                    if (rhs_null_chk && rhs_null_chk->isNullPointerConstant(Ctx, Expr::NPC_ValueDependentIsNull)) {
+                        std::string deref_sym = "*" + extract_expr_symbol(cast<UnaryOperator>(bo->getLHS()->IgnoreParenImpCasts())->getSubExpr());
+                        if (deref_sym.size() > 1) {
+                            GuardMeta ngm{0, nid, current_fn, S.intern(deref_sym), SYM_NONE, 7, 0, {}};
+                            S.guard_metas.push_back(ngm);
+                        }
+                    }
+                }
                 if (!lhs_s.empty() && !is_pointee_write) {
                     GuardMeta gm{0, nid, current_fn, S.intern(lhs_s), SYM_NONE, 7, 0, {}};
                     S.guard_metas.push_back(gm);
-                    if (bo->getOpcode() == BO_Assign) {
+                    // Phase A: Record whole-program struct field & global variable write invariant observation (kind == 16)
+                    std::string inv_lhs_key = canonical_field_or_global_key(bo->getLHS());
+                    if (!inv_lhs_key.empty()) {
+                        QualType lty = bo->getLHS()->getType();
+                        std::string rsym_inv = extract_expr_symbol(bo->getRHS());
+                        if (lty->isIntegerType() || lty->isEnumeralType()) {
+                            int64_t rcv_inv = eval_const_int(bo->getRHS(), Ctx);
+                            bool rhs_nz_inv = false;
+                            if (bo->getOpcode() == BO_Assign) {
+                                rhs_nz_inv = (rcv_inv != NO_INT_VAL && rcv_inv != 0)
+                                    || is_expr_provably_nonzero(bo->getRHS(), Ctx)
+                                    || (!rsym_inv.empty() && (active_null_guards.count(rsym_inv)
+                                        || active_bounds_guards.count(rsym_inv)
+                                        || (nonzero_const_vars.count(rsym_inv) && !maybe_zero_vars.count(rsym_inv))));
+                            } else if (bo->getOpcode() == BO_OrAssign) {
+                                rhs_nz_inv = (rcv_inv != NO_INT_VAL && rcv_inv != 0) || is_expr_provably_nonzero(bo->getRHS(), Ctx);
+                            } else if (bo->getOpcode() == BO_AddAssign && lty->isUnsignedIntegerType()) {
+                                rhs_nz_inv = (rcv_inv != NO_INT_VAL && rcv_inv > 0) || is_expr_provably_nonzero(bo->getRHS(), Ctx);
+                            } else if (bo->getOpcode() == BO_MulAssign || bo->getOpcode() == BO_ShlAssign) {
+                                // Only stays non-zero if already guarded, conservative otherwise
+                                rhs_nz_inv = false;
+                            }
+                            // For interprocedural upgrade in summary.rs: attach rhs symbol or canonical rhs key in aux_sym
+                            std::string aux_inv = canonical_field_or_global_key(bo->getRHS());
+                            if (aux_inv.empty()) aux_inv = rsym_inv;
+                            GuardMeta igm{rhs_nz_inv ? 1 : 0, nid, current_fn, S.intern(inv_lhs_key),
+                                          aux_inv.empty() ? SYM_NONE : S.intern(aux_inv), 16, static_cast<uint8_t>(rhs_nz_inv ? 1 : 0), {}};
+                            S.guard_metas.push_back(igm);
+                        } else if (lty->isPointerType() && bo->getOpcode() == BO_Assign) {
+                            const Expr* rptr = bo->getRHS()->IgnoreParenImpCasts();
+                            bool is_null_p = rptr && (rptr->isNullPointerConstant(Ctx, Expr::NPC_ValueDependentIsNotNull) != Expr::NPCK_NotNull);
+                            bool rhs_nn_p = !is_null_p && rptr && (
+                                isa<StringLiteral>(rptr)
+                                || (isa<UnaryOperator>(rptr) && cast<UnaryOperator>(rptr)->getOpcode() == UO_AddrOf)
+                                || (!rsym_inv.empty() && active_null_guards.count(rsym_inv)));
+                            GuardMeta igm{rhs_nn_p ? 2 : 3, nid, current_fn, S.intern(inv_lhs_key),
+                                          rsym_inv.empty() ? SYM_NONE : S.intern(rsym_inv), 16, static_cast<uint8_t>(rhs_nn_p ? 1 : 0), {}};
+                            S.guard_metas.push_back(igm);
+                        }
+                    }
+                    if (bo->getOpcode() == BO_OrAssign) {
+                        int64_t rhs_cv = eval_const_int(bo->getRHS(), Ctx);
+                        if (rhs_cv != NO_INT_VAL && rhs_cv != 0) {
+                            active_null_guards.insert(lhs_s);
+                            nonzero_const_vars.insert(lhs_s);
+                        }
+                    } else if (bo->getOpcode() == BO_AddAssign
+                               && bo->getLHS()->getType()->isUnsignedIntegerType()) {
+                        int64_t rhs_cv = eval_const_int(bo->getRHS(), Ctx);
+                        if (rhs_cv != NO_INT_VAL && rhs_cv > 0) {
+                            active_null_guards.insert(lhs_s);
+                        }
+                    } else if (bo->getOpcode() == BO_Assign) {
                         active_null_guards.erase(lhs_s);
+                        int64_t rhs_cv = eval_const_int(bo->getRHS(), Ctx);
+                        bool rhs_provably_nonzero = (rhs_cv != NO_INT_VAL && rhs_cv != 0) || is_expr_provably_nonzero(bo->getRHS(), Ctx);
+                        const Expr* rhs_unw_nz = bo->getRHS()->IgnoreParenImpCasts();
+                        if (!rhs_provably_nonzero && rhs_unw_nz) {
+                            // Ternary non-zero sanitizer: `x = x ? x : 1`, `x = c ? nz1 : nz2`, `x = x ?: 1`
+                            if (const auto* co = dyn_cast<ConditionalOperator>(rhs_unw_nz)) {
+                                int64_t tv = eval_const_int(co->getTrueExpr(), Ctx);
+                                int64_t fv = eval_const_int(co->getFalseExpr(), Ctx);
+                                std::string cs = extract_expr_symbol(co->getCond());
+                                std::string ts = extract_expr_symbol(co->getTrueExpr());
+                                std::string fs = extract_expr_symbol(co->getFalseExpr());
+                                if ((tv != NO_INT_VAL && tv != 0 && fv != NO_INT_VAL && fv != 0)
+                                    || (!cs.empty() && cs == ts && fv != NO_INT_VAL && fv != 0)
+                                    || (!cs.empty() && cs == fs && tv != NO_INT_VAL && tv != 0)) {
+                                    rhs_provably_nonzero = true;
+                                }
+                            } else if (const auto* bco = dyn_cast<BinaryConditionalOperator>(rhs_unw_nz)) {
+                                int64_t fv = eval_const_int(bco->getFalseExpr(), Ctx);
+                                if (fv != NO_INT_VAL && fv != 0) {
+                                    rhs_provably_nonzero = true;
+                                }
+                            } else if (const auto* or_bo = dyn_cast<BinaryOperator>(rhs_unw_nz)) {
+                                if (or_bo->getOpcode() == BO_Or) {
+                                    int64_t lv = eval_const_int(or_bo->getLHS(), Ctx);
+                                    int64_t rv = eval_const_int(or_bo->getRHS(), Ctx);
+                                    if ((lv != NO_INT_VAL && lv != 0) || (rv != NO_INT_VAL && rv != 0)) {
+                                        rhs_provably_nonzero = true;
+                                    }
+                                }
+                            }
+                        }
+                        if (rhs_provably_nonzero) {
+                            active_null_guards.insert(lhs_s);
+                            if (!maybe_zero_vars.count(lhs_s)) nonzero_const_vars.insert(lhs_s);
+                        } else {
+                            nonzero_const_vars.erase(lhs_s);
+                            maybe_zero_vars.insert(lhs_s);
+                        }
                         const Expr* rhs_unwrapped = bo->getRHS()->IgnoreParenImpCasts();
                         std::string rhs_sym_cp = extract_expr_symbol(rhs_unwrapped);
                         if (!rhs_sym_cp.empty() && active_null_guards.count(rhs_sym_cp)) {
@@ -1313,6 +2691,9 @@ class CpgExtractorVisitor {
 
                 // Pointer constraints & dynamic function-pointer assignments
                 const Expr* rhs_raw = bo->getRHS()->IgnoreParenImpCasts();
+                while (const auto* ec = dyn_cast<ExplicitCastExpr>(rhs_raw)) {
+                    rhs_raw = ec->getSubExpr()->IgnoreParenImpCasts();
+                }
                 std::string rhs_fn;
                 AllocKind ak = classify_alloc_expr(bo->getRHS());
                 if (is_func_ref(bo->getRHS(), rhs_fn)) {
@@ -1338,9 +2719,9 @@ class CpgExtractorVisitor {
                             pc.rhs_sym = S.intern(extract_expr_symbol(uo_r->getSubExpr()));
                             S.ptr_constraints.push_back(pc);
                         }
-                    } else if (ak != AK_None) {
+                    } else if (ak != AK_None && !is_pointee_write) {
                         pc.kind = 4;
-                        const char* prefix = (ak == AK_CppNew) ? "cppnew@" : "heap@";
+                        const char* prefix = (ak == AK_CppNew) ? "heap_new@" : (ak == AK_CppNewArr) ? "heap_arr@" : (ak == AK_DynCastPtr) ? "heap@dyncast:" : "heap@";
                         pc.rhs_sym = S.intern(std::string(prefix) + std::to_string(S.tu_file_id) + ":" + std::to_string(sp.start_byte));
                         S.ptr_constraints.push_back(pc);
                     } else if (const auto* uo_l = dyn_cast<UnaryOperator>(bo->getLHS()->IgnoreParenImpCasts())) {
@@ -1351,11 +2732,25 @@ class CpgExtractorVisitor {
                             S.ptr_constraints.push_back(pc);
                         }
                     } else if (bo->getLHS()->getType()->isPointerType()) {
-                        std::string rs = extract_expr_symbol(rhs_raw);
-                        if (!rs.empty()) {
-                            pc.kind = 1;
-                            pc.rhs_sym = S.intern(rs);
-                            S.ptr_constraints.push_back(pc);
+                        const Expr* term_rhs = rhs_raw;
+                        while (const auto* inner_bo = dyn_cast_or_null<BinaryOperator>(term_rhs)) {
+                            if (inner_bo->getOpcode() == BO_Assign) {
+                                term_rhs = inner_bo->getRHS()->IgnoreParenImpCasts();
+                                while (const auto* ec2 = dyn_cast_or_null<ExplicitCastExpr>(term_rhs)) {
+                                    term_rhs = ec2->getSubExpr()->IgnoreParenImpCasts();
+                                }
+                            } else {
+                                break;
+                            }
+                        }
+                        bool is_null_rhs = term_rhs && term_rhs->isNullPointerConstant(Ctx, Expr::NPC_ValueDependentIsNull);
+                        if (!is_null_rhs) {
+                            std::string rs = extract_expr_symbol(term_rhs);
+                            if (!rs.empty()) {
+                                pc.kind = 1;
+                                pc.rhs_sym = S.intern(rs);
+                                S.ptr_constraints.push_back(pc);
+                            }
                         }
                     }
                 }
@@ -1363,10 +2758,34 @@ class CpgExtractorVisitor {
             return nid;
         }
 
+        if (const auto* de = dyn_cast<CXXDeleteExpr>(E)) {
+            bool is_arr = de->isArrayForm();
+            uint32_t del_sym = S.intern(is_arr ? "delete[]" : "delete");
+            uint32_t nid = S.add_node(NK_CallExpr, flags, del_sym, SYM_NONE, sp);
+            S.edges_ast.emplace_back(parent_ast, nid);
+            stmt_to_nid[E] = nid;
+            if (de->getArgument()) {
+                visit_expr(de->getArgument(), nid, false);
+                std::string vs = extract_expr_symbol(de->getArgument());
+                if (!vs.empty()) {
+                    GuardMeta gm{};
+                    gm.const_val = is_arr ? 1 : 0;
+                    gm.node_id = nid;
+                    gm.enclosing_fn = current_fn;
+                    gm.var_sym = S.intern(vs);
+                    gm.aux_sym = del_sym;
+                    gm.kind = 4;
+                    gm.is_guarded = 0;
+                    S.guard_metas.push_back(gm);
+                }
+            }
+            return nid;
+        }
         if (const auto* uo = dyn_cast<UnaryOperator>(E)) {
             uint32_t op_sym = S.intern(UnaryOperator::getOpcodeStr(uo->getOpcode()).str());
             uint32_t nid = S.add_node(NK_UnaryOp, flags, op_sym, ty_sym, sp);
             S.edges_ast.emplace_back(parent_ast, nid);
+            expr_to_nid[E] = nid;
             if (uo->getOpcode() == UO_Deref) {
                 std::string target = extract_expr_symbol(uo->getSubExpr());
                 if (!target.empty()) {
@@ -1380,6 +2799,10 @@ class CpgExtractorVisitor {
                 if (!target.empty()) {
                     GuardMeta gm{3, nid, current_fn, S.intern(target), SYM_NONE, 7, 0, {}};
                     S.guard_metas.push_back(gm);
+                    if ((uo->getOpcode() == UO_PreInc || uo->getOpcode() == UO_PostInc)
+                        && uo->getSubExpr()->getType()->isUnsignedIntegerType()) {
+                        active_null_guards.insert(target);
+                    }
                 }
             }
             uint32_t sub = visit_expr(uo->getSubExpr(), nid, uo->isIncrementDecrementOp());
@@ -1398,7 +2821,19 @@ class CpgExtractorVisitor {
                 auto it = decl_nodes.find(vd);
                 if (it != decl_nodes.end()) S.edges_df.emplace_back(it->second, nid);
                 if (const auto* var = dyn_cast<VarDecl>(vd)) {
-                    if (var->hasGlobalStorage() && !var->getType().isConstQualified()) {
+                    QualType vt = var->getType();
+                    bool is_tls = var->getTLSKind() != VarDecl::TLS_None;
+                    bool is_atomic = vt->isAtomicType();
+                    if (!is_atomic) {
+                        std::string vts = vt.getAsString();
+                        if (vts.find("std::atomic") != std::string::npos || vts.find("_Atomic") != std::string::npos) {
+                            is_atomic = true;
+                        }
+                    }
+                    // Exclude const-element arrays (e.g. `static const char table[]`) as well as const globals, TLS, and atomics.
+                    bool is_const_arr = vt->isArrayType() && vt->getArrayElementTypeNoTypeQual() &&
+                                        vt->getAsArrayTypeUnsafe()->getElementType().isConstQualified();
+                    if (var->hasGlobalStorage() && !vt.isConstQualified() && !is_const_arr && !is_tls && !is_atomic) {
                         GlobalAccessMeta gm{nid, current_fn, sym, SYM_NONE, static_cast<uint8_t>(is_write_ctx ? 1 : 0), 1, {}};
                         S.global_accesses.push_back(gm);
                     }
@@ -1428,6 +2863,7 @@ class CpgExtractorVisitor {
         if (const auto* ase = dyn_cast<ArraySubscriptExpr>(E)) {
             uint32_t sym = S.intern(extract_expr_symbol(ase->getBase()));
             uint32_t nid = S.add_node(NK_ArraySubscript, flags, sym, ty_sym, sp);
+            expr_to_nid[ase] = nid;
             S.edges_ast.emplace_back(parent_ast, nid);
             uint32_t b = visit_expr(ase->getBase(), nid, is_write_ctx);
             visit_expr(ase->getIdx(), nid, false);
@@ -1619,12 +3055,39 @@ class CpgExtractorVisitor {
             auto saved_null = active_null_guards;
             auto saved_bounds = active_bounds_guards;
             auto saved_mul = active_mul_factors;
+            auto saved_nzc = nonzero_const_vars;
+            auto saved_mzv = maybe_zero_vars;
             current_fn = nid;
             current_fn_name = scoped_fn;
             active_null_guards.clear();
             active_bounds_guards.clear();
             active_mul_factors.clear();
+            nonzero_const_vars.clear();
+            maybe_zero_vars.clear();
 
+            if (const auto* ctor = dyn_cast<CXXConstructorDecl>(fd)) {
+                if (const auto* parent_rd = ctor->getParent()) {
+                    std::string rname = parent_rd->getNameAsString();
+                    if (!rname.empty()) {
+                        for (const CXXCtorInitializer* ci : ctor->inits()) {
+                            if (ci && ci->isMemberInitializer() && ci->getMember() && ci->getInit()) {
+                                const FieldDecl* mfd = ci->getMember();
+                                const Expr* minit = ci->getInit();
+                                std::string fkey = rname + "::" + mfd->getNameAsString();
+                                QualType mty = mfd->getType();
+                                if (mty->isIntegerType() || mty->isEnumeralType()) {
+                                    int64_t mcv = eval_const_int(minit, Ctx);
+                                    bool mnz = (mcv != NO_INT_VAL && mcv != 0) || is_expr_provably_nonzero(minit, Ctx);
+                                    std::string rsym = extract_expr_symbol(minit);
+                                    GuardMeta igm{mnz ? 1 : 0, nid, nid, S.intern(fkey),
+                                                  rsym.empty() ? SYM_NONE : S.intern(rsym), 16, static_cast<uint8_t>(mnz ? 1 : 0), {}};
+                                    S.guard_metas.push_back(igm);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             for (const ParmVarDecl* p : fd->parameters()) {
                 uint32_t pnid = S.add_node(
                     NK_ParamDecl,
@@ -1637,14 +3100,21 @@ class CpgExtractorVisitor {
                 decl_nodes[p] = pnid;
                 emit_usr(pnid, p, scoped_fn + "::" + p->getNameAsString(), false);
             }
+            auto saved_stmt_map = std::move(stmt_to_nid);
+            stmt_to_nid.clear();
             if (fd->hasBody()) {
+                size_t cfg_edge_start = S.edges_cfg.size();
                 visit_stmt(fd->getBody(), nid, {nid}, SYM_NONE);
+                build_clang_cfg(fd, nid, cfg_edge_start);
             }
+            stmt_to_nid = std::move(saved_stmt_map);
             current_fn = saved_fn;
             current_fn_name = std::move(saved_fn_name);
             active_null_guards = std::move(saved_null);
             active_bounds_guards = std::move(saved_bounds);
             active_mul_factors = std::move(saved_mul);
+            nonzero_const_vars = std::move(saved_nzc);
+            maybe_zero_vars = std::move(saved_mzv);
             return nid;
         }
 
@@ -1695,6 +3165,80 @@ class CpgExtractorVisitor {
             }
 
             if (const Expr* init = vd->getInit()) {
+                if (vd->hasGlobalStorage() && !vname.empty() && (vd->getType()->isIntegerType() || vd->getType()->isEnumeralType())) {
+                    int64_t gcv = eval_const_int(init, Ctx);
+                    if ((gcv != NO_INT_VAL && gcv != 0) || is_expr_provably_nonzero(init, Ctx)) {
+                        GuardMeta igm{1, nid, current_fn, S.intern("global::" + vname), SYM_NONE, 16, 1, {}};
+                        S.guard_metas.push_back(igm);
+                    }
+                } else if (vd->hasGlobalStorage() && !vname.empty()) {
+                    const Expr* init_st = init->IgnoreParenImpCasts();
+                    if (const auto* ile_g = dyn_cast_or_null<InitListExpr>(init_st)) {
+                        if (vd->getType().isConstQualified() && vd->getType()->isConstantArrayType() && ile_g->getNumInits() > 0) {
+                            bool all_nz = true;
+                            for (unsigned ii = 0; ii < ile_g->getNumInits(); ++ii) {
+                                int64_t ev = eval_const_int(ile_g->getInit(ii), Ctx);
+                                if (ev == NO_INT_VAL || ev == 0) { all_nz = false; break; }
+                            }
+                            if (all_nz) {
+                                GuardMeta igm{1, nid, current_fn, S.intern("global::" + vname), SYM_NONE, 16, 1, {}};
+                                S.guard_metas.push_back(igm);
+                            }
+                        }
+                        auto record_struct_ile = [&](const InitListExpr* sile, auto& self_ref, int depth) -> void {
+                            if (!sile || depth > 3) return;
+                            QualType sty = sile->getType().getCanonicalType();
+                            if (const RecordDecl* rd_s = sty->getAsRecordDecl()) {
+                                std::string rname = rd_s->getNameAsString();
+                                if (rname.empty()) {
+                                    if (const TypedefNameDecl* td = rd_s->getTypedefNameForAnonDecl()) rname = td->getNameAsString();
+                                }
+                                if (!rname.empty()) {
+                                    unsigned fidx = 0;
+                                    for (const FieldDecl* fdecl : rd_s->fields()) {
+                                        if (fidx >= sile->getNumInits()) break;
+                                        const Expr* finit = sile->getInit(fidx++);
+                                        if (!finit) continue;
+                                        QualType fty = fdecl->getType();
+                                        if (fty->isIntegerType() || fty->isEnumeralType()) {
+                                            int64_t fcv = eval_const_int(finit, Ctx);
+                                            bool fnz = (fcv != NO_INT_VAL && fcv != 0) || is_expr_provably_nonzero(finit, Ctx);
+                                            GuardMeta igm{fnz ? 1 : 0, nid, current_fn, S.intern(rname + "::" + fdecl->getNameAsString()), SYM_NONE, 16, static_cast<uint8_t>(fnz ? 1 : 0), {}};
+                                            S.guard_metas.push_back(igm);
+                                        } else if (const auto* sub_ile = dyn_cast<InitListExpr>(finit->IgnoreParenImpCasts())) {
+                                            self_ref(sub_ile, self_ref, depth + 1);
+                                        }
+                                    }
+                                }
+                            } else if (sty->isArrayType()) {
+                                for (unsigned ii = 0; ii < sile->getNumInits() && ii < 64; ++ii) {
+                                    if (const auto* elem_ile = dyn_cast_or_null<InitListExpr>(sile->getInit(ii)->IgnoreParenImpCasts())) {
+                                        self_ref(elem_ile, self_ref, depth + 1);
+                                    }
+                                }
+                            }
+                        };
+                        record_struct_ile(ile_g, record_struct_ile, 0);
+                    }
+                }
+                if (current_fn != SYM_NONE && !vd->hasGlobalStorage() && !vname.empty()) {
+                    bool is_ptr_null_init = vd->getType()->isPointerType() &&
+                        (init->isNullPointerConstant(Ctx, Expr::NPC_ValueDependentIsNotNull) != Expr::NPCK_NotNull);
+                    GuardMeta rgm{0, nid, current_fn, sym, is_ptr_null_init ? S.intern("NULL") : SYM_NONE, 7, 0, {}};
+                    S.guard_metas.push_back(rgm);
+                    if (vd->getType()->isPointerType()) {
+                        GuardMeta drgm{0, nid, current_fn, S.intern("*" + vname), SYM_NONE, 7, 0, {}};
+                        S.guard_metas.push_back(drgm);
+                    }
+                    int64_t icv = eval_const_int(init, Ctx);
+                    if ((icv != NO_INT_VAL && icv != 0) || is_expr_provably_nonzero(init, Ctx)) {
+                        active_null_guards.insert(vname);
+                        if (!maybe_zero_vars.count(vname)) nonzero_const_vars.insert(vname);
+                    } else if (icv == 0) {
+                        nonzero_const_vars.erase(vname);
+                        maybe_zero_vars.insert(vname);
+                    }
+                }
                 const Expr* stripped = init->IgnoreParenImpCasts();
                 if (const auto* ile = dyn_cast<InitListExpr>(stripped)) {
                     extract_init_list(sym, nid, ile, -1, -1, 0);
@@ -1715,11 +3259,26 @@ class CpgExtractorVisitor {
                     // Also record Alloc PtrConstraint on `int* p = malloc(...)` / `new T(...)`
                     AllocKind ak = classify_alloc_expr(init);
                     if (ak != AK_None) {
-                        const char* prefix = (ak == AK_CppNew) ? "cppnew@" : "heap@";
+                        const char* prefix = (ak == AK_CppNew) ? "heap_new@" : (ak == AK_CppNewArr) ? "heap_arr@" : (ak == AK_DynCastPtr) ? "heap@dyncast:" : "heap@";
                         PtrConstraint pc{nid, current_fn, sym,
                             S.intern(std::string(prefix) + std::to_string(S.tu_file_id) + ":" + std::to_string(sp.start_byte)),
                             SYM_NONE, 4, {}};
                         S.ptr_constraints.push_back(pc);
+                    } else if (vd->getType()->isPointerType() &&
+                               init->isNullPointerConstant(Ctx, Expr::NPC_ValueDependentIsNotNull) == Expr::NPCK_NotNull) {
+                        const Expr* iraw = init->IgnoreParenCasts();
+                        if (const auto* uo_r = dyn_cast_or_null<UnaryOperator>(iraw)) {
+                            if (uo_r->getOpcode() == UO_AddrOf) {
+                                std::string rs = extract_expr_symbol(uo_r->getSubExpr());
+                                if (!rs.empty()) S.ptr_constraints.push_back(PtrConstraint{nid, current_fn, sym, S.intern(rs), SYM_NONE, 0, {}});
+                            } else if (uo_r->getOpcode() == UO_Deref) {
+                                std::string rs = extract_expr_symbol(uo_r->getSubExpr());
+                                if (!rs.empty()) S.ptr_constraints.push_back(PtrConstraint{nid, current_fn, sym, S.intern(rs), SYM_NONE, 2, {}});
+                            }
+                        } else {
+                            std::string rs = extract_expr_symbol(iraw);
+                            if (!rs.empty()) S.ptr_constraints.push_back(PtrConstraint{nid, current_fn, sym, S.intern(rs), SYM_NONE, 1, {}});
+                        }
                     }
                     std::string vname = vd->getNameAsString();
                     if (!vname.empty()) {
@@ -1867,6 +3426,9 @@ static bool write_tushard_file(const std::string& out_path, const ShardData& S) 
             !write_vec(out, S.call_args) ||
             !write_vec(out, S.path_conds) ||
             !write_vec(out, S.symbol_usrs) ||
+            !write_vec(out, S.ssa_blocks) ||
+            !write_vec(out, S.ssa_edges) ||
+            !write_vec(out, S.ssa_insts) ||
             !out.good()) {
             std::remove(tmp_path.c_str());
             return false;
@@ -2044,7 +3606,7 @@ int main(int argc, const char** argv) {
                 std::error_code ec;
                 std::filesystem::current_path(orig_cwd, ec);
             }
-            if (rc != 0) return rc;
+            if (rc != 0) { std::error_code rm_ec; std::filesystem::remove(out_file, rm_ec); continue; }
         }
         return 0;
     }

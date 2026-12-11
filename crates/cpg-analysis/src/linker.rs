@@ -40,13 +40,80 @@ pub struct LinkedProgram {
     pub summary: LinkSummary,
 }
 
+#[inline]
+fn is_std_extern_fn(name: &str) -> bool {
+    matches!(
+        name,
+        "malloc"
+            | "calloc"
+            | "realloc"
+            | "free"
+            | "memcpy"
+            | "memmove"
+            | "memset"
+            | "strcmp"
+            | "strncmp"
+            | "strcasecmp"
+            | "strncasecmp"
+            | "strlen"
+            | "qsort"
+            | "bsearch"
+    )
+}
+
+#[inline]
+fn is_msg_id_field(field: &str) -> bool {
+    let f = field.to_ascii_lowercase();
+    matches!(
+        f.as_str(),
+        "type" | "id" | "cmd" | "event" | "evt" | "kind" | "opcode" | "msg_id" | "msg_type" | "code"
+    )
+}
+
+#[inline]
+fn is_initial_state_hint(state: &str) -> bool {
+    let u = state.to_ascii_uppercase();
+    u.contains("INIT")
+        || u.contains("IDLE")
+        || u.contains("START")
+        || u.contains("CLOSED")
+        || u.contains("BOOT")
+        || u.contains("RESET")
+}
+
+/// Normalize channel / message variable names (strip `&`, `*`, parens, and macro wrappers like `MACRO(x)`).
+fn normalize_msg_key(raw: &str) -> String {
+    let mut s = strip_fn_ptr_expr(raw).trim();
+    // Unwrap single-argument uppercase macro calls such as `TCPIP_MSG_VAR_REF(msg)`
+    if let Some(open) = s.find('(') {
+        if s.ends_with(')') {
+            let prefix = s[..open].trim();
+            if !prefix.is_empty()
+                && prefix
+                    .chars()
+                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+            {
+                let inner = s[open + 1..s.len() - 1].trim();
+                if !inner.is_empty() && !inner.contains(',') {
+                    s = strip_fn_ptr_expr(inner).trim();
+                }
+            }
+        }
+    }
+    s.to_string()
+}
+
 /// Executes all whole-program cross-TU linking passes over extracted `TuShard`s:
 /// 1. Cross-TU Direct Call linking (`EdgeLayer::Call`)
 /// 2. Function Pointer Tables / Ops structs / Dynamic assignments / Callbacks / C++ vtable (`EdgeLayer::IndirectCall` + `PointsTo`)
 /// 3. STM (State Transition Matrix) 1D/2D table extraction & Dead-State check (`EdgeLayer::StateTransition`)
 /// 4. Message Send/Receive & Event Bus matching (`EdgeLayer::MsgFlow`)
 /// 5. Interprocedural DataFlow (`EdgeLayer::DataFlow`) & Shared Global Concurrency check
-pub fn link_whole_program(shards: &[TuShard], cfg: &AnalysisConfig, andersen: &AndersenResult) -> LinkedProgram {
+pub fn link_whole_program(
+    shards: &[TuShard],
+    cfg: &AnalysisConfig,
+    andersen: &AndersenResult,
+) -> LinkedProgram {
     let mut node_bases = Vec::with_capacity(shards.len() + 1);
     let mut total_tu_nodes = 0usize;
     for s in shards {
@@ -68,6 +135,20 @@ pub fn link_whole_program(shards: &[TuShard], cfg: &AnalysisConfig, andersen: &A
     let mut stm_edges: Vec<(u32, u32)> = Vec::new();
     let mut msg_edges: Vec<(u32, u32)> = Vec::new();
     let mut df_edges: Vec<(u32, u32)> = Vec::new();
+
+    // Pre-index CallArgMeta per shard for arbitrary-index argument lookups (arg_index >= 0)
+    let shard_call_args: Vec<FxHashMap<u32, Vec<(u16, u32, i64)>>> = shards
+        .par_iter()
+        .map(|s| {
+            let mut m: FxHashMap<u32, Vec<(u16, u32, i64)>> = FxHashMap::default();
+            for ca in &s.call_args {
+                m.entry(ca.call_node)
+                    .or_default()
+                    .push((ca.arg_index, ca.arg_sym, ca.arg_int));
+            }
+            m
+        })
+        .collect();
 
     // -------------------------------------------------------------------------
     // Pass 1: Parallel Global Function Definition Index (dense u32 IDs) & Params/Returns
@@ -140,7 +221,15 @@ pub fn link_whole_program(shards: &[TuShard], cfg: &AnalysisConfig, andersen: &A
                     let usr_info = usr_by_node
                         .get(&(local_id as u32))
                         .map(|&(u, sc, us)| (u.to_string(), sc.to_string(), us));
-                    defs.push((name.to_string(), gid, is_def, is_static, arity, param_types, usr_info));
+                    defs.push((
+                        name.to_string(),
+                        gid,
+                        is_def,
+                        is_static,
+                        arity,
+                        param_types,
+                        usr_info,
+                    ));
                 }
             }
             let param_names: Vec<(u32, Vec<String>)> = local_params
@@ -171,7 +260,8 @@ pub fn link_whole_program(shards: &[TuShard], cfg: &AnalysisConfig, andersen: &A
     let mut fn_def_counts: FxHashMap<u32, usize> = FxHashMap::default();
     let mut static_fn_defs: FxHashMap<(usize, u32), u32> = FxHashMap::default();
     let mut overload_fn_defs: FxHashMap<(u32, usize), u32> = FxHashMap::default();
-    let mut overload_typed_defs: FxHashMap<(u32, usize), Vec<(u32, Vec<String>, bool)>> = FxHashMap::default();
+    let mut overload_typed_defs: FxHashMap<(u32, usize), Vec<(u32, Vec<String>, bool)>> =
+        FxHashMap::default();
     let mut usr_fn_defs: FxHashMap<u32, u32> = FxHashMap::default();
     let mut fn_params: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
     let mut fn_param_names: FxHashMap<u32, Vec<String>> = FxHashMap::default();
@@ -245,7 +335,11 @@ pub fn link_whole_program(shards: &[TuShard], cfg: &AnalysisConfig, andersen: &A
         }
     }
 
-    let resolve_fn_typed = |tu_idx: usize, callee_name: &str, arity: Option<usize>, arg_types: Option<&[String]>| -> Option<u32> {
+    let resolve_fn_typed = |tu_idx: usize,
+                            callee_name: &str,
+                            arity: Option<usize>,
+                            arg_types: Option<&[String]>|
+     -> Option<u32> {
         let cid = sym_pool.get(callee_name)?;
         if let Some(&gid) = static_fn_defs.get(&(tu_idx, cid)) {
             return Some(gid);
@@ -258,7 +352,13 @@ pub fn link_whole_program(shards: &[TuShard], cfg: &AnalysisConfig, andersen: &A
                         let score = atypes
                             .iter()
                             .zip(ptypes.iter())
-                            .filter(|(a, p)| !a.is_empty() && !p.is_empty() && (a == p || p.ends_with(a.as_str()) || a.ends_with(p.as_str())))
+                            .filter(|(a, p)| {
+                                !a.is_empty()
+                                    && !p.is_empty()
+                                    && (a == p
+                                        || p.ends_with(a.as_str())
+                                        || a.ends_with(p.as_str()))
+                            })
                             .count();
                         let better = match best {
                             None => true,
@@ -291,25 +391,28 @@ pub fn link_whole_program(shards: &[TuShard], cfg: &AnalysisConfig, andersen: &A
     // -------------------------------------------------------------------------
     // Pass 2: Collect Function Pointer Tables, Ops Structs, vtable Overrides & Dynamic Callbacks
     // -------------------------------------------------------------------------
-    // Key -> set of resolved target function global NodeIds
+    // High-precision qualified keys (`StructType::field`, `table.field`, `fn::var`, exact `table_name`, exact `lhs`)
     let mut ptr_key_to_fns: FxHashMap<String, FxHashSet<u32>> = FxHashMap::default();
+    // Low-precision bare field fallback (`read`, `write`, `init`, `handler`) — only used when no qualified key matches
+    let mut bare_field_to_fns: FxHashMap<String, FxHashSet<u32>> = FxHashMap::default();
     let mut all_table_bindings: BTreeMap<String, Vec<(usize, u32, InitBinding)>> = BTreeMap::new();
     let mut extern_fn_nodes: FxHashMap<String, u32> = FxHashMap::default();
-    let mut get_or_alloc_extern_fn = |name: &str, alloc_node: &mut dyn FnMut(SyntheticNode) -> u32| -> u32 {
-        if let Some(&gid) = extern_fn_nodes.get(name) {
-            gid
-        } else {
-            let gid = alloc_node(SyntheticNode {
-                kind: NodeKind::FunctionDecl,
-                flags: NodeFlags::NONE,
-                sym: name.to_string(),
-                ty: "extern_fn".to_string(),
-                span: Span::default(),
-            });
-            extern_fn_nodes.insert(name.to_string(), gid);
-            gid
-        }
-    };
+    let mut get_or_alloc_extern_fn =
+        |name: &str, alloc_node: &mut dyn FnMut(SyntheticNode) -> u32| -> u32 {
+            if let Some(&gid) = extern_fn_nodes.get(name) {
+                gid
+            } else {
+                let gid = alloc_node(SyntheticNode {
+                    kind: NodeKind::FunctionDecl,
+                    flags: NodeFlags::NONE,
+                    sym: name.to_string(),
+                    ty: "extern_fn".to_string(),
+                    span: Span::default(),
+                });
+                extern_fn_nodes.insert(name.to_string(), gid);
+                gid
+            }
+        };
 
     for (t, s) in shards.iter().enumerate() {
         let base = node_bases[t];
@@ -318,20 +421,20 @@ pub fn link_whole_program(shards: &[TuShard], cfg: &AnalysisConfig, andersen: &A
             let field_name = s.symbol_str(b.field_sym).to_string();
             let val_name = s.symbol_str(b.val_sym).to_string();
 
-            if !table_name.is_empty() {
+            if !table_name.is_empty() && !table_name.contains("::") {
                 all_table_bindings
                     .entry(table_name.clone())
                     .or_default()
                     .push((t, base, b));
             }
 
-            if b.is_func_ptr == 1 && !val_name.is_empty() {
+            // Resolve function pointer bindings even if frontend marked `is_func_ptr == 0`
+            // (e.g. forward-declared or cross-TU function referenced in an initializer list).
+            let maybe_fn = !val_name.is_empty()
+                && (b.is_func_ptr == 1 || (b.val_int == NO_INT_VAL && !field_name.starts_with("__")));
+            if maybe_fn {
                 let resolved = resolve_fn(t, &val_name, None).or_else(|| {
-                    if matches!(
-                        val_name.as_str(),
-                        "malloc" | "calloc" | "realloc" | "free" | "memcpy" | "memmove" | "memset"
-                            | "strcmp" | "strncmp" | "strlen" | "qsort" | "bsearch"
-                    ) {
+                    if b.is_func_ptr == 1 && is_std_extern_fn(&val_name) {
                         Some(get_or_alloc_extern_fn(&val_name, &mut alloc_node))
                     } else {
                         None
@@ -343,11 +446,17 @@ pub fn link_whole_program(shards: &[TuShard], cfg: &AnalysisConfig, andersen: &A
                     points_to_edges.push((tbl_node, target_fn));
 
                     if !table_name.is_empty() {
-                        ptr_key_to_fns.entry(table_name.clone()).or_default().insert(target_fn);
+                        ptr_key_to_fns
+                            .entry(table_name.clone())
+                            .or_default()
+                            .insert(target_fn);
                     }
-                    if !field_name.is_empty() {
-                        ptr_key_to_fns.entry(field_name.clone()).or_default().insert(target_fn);
-                        if !table_name.is_empty() {
+                    if !field_name.is_empty() && !field_name.starts_with("__") {
+                        bare_field_to_fns
+                            .entry(field_name.clone())
+                            .or_default()
+                            .insert(target_fn);
+                        if !table_name.is_empty() && !table_name.contains("::") {
                             ptr_key_to_fns
                                 .entry(format!("{}.{}", table_name, field_name))
                                 .or_default()
@@ -364,11 +473,7 @@ pub fn link_whole_program(shards: &[TuShard], cfg: &AnalysisConfig, andersen: &A
                 let lhs = s.symbol_str(g.var_sym).to_string();
                 let rhs_fn = s.symbol_str(g.rhs_fn_sym);
                 let resolved = resolve_fn(t, rhs_fn, None).or_else(|| {
-                    if matches!(
-                        rhs_fn,
-                        "malloc" | "calloc" | "realloc" | "free" | "memcpy" | "memmove" | "memset"
-                            | "strcmp" | "strncmp" | "strlen"
-                    ) {
+                    if is_std_extern_fn(rhs_fn) {
                         Some(get_or_alloc_extern_fn(rhs_fn, &mut alloc_node))
                     } else {
                         None
@@ -377,11 +482,14 @@ pub fn link_whole_program(shards: &[TuShard], cfg: &AnalysisConfig, andersen: &A
                 if let Some(target_fn) = resolved {
                     points_to_edges.push((base + g.access_node, target_fn));
                     if !lhs.is_empty() {
-                        ptr_key_to_fns.entry(lhs.clone()).or_default().insert(target_fn);
+                        ptr_key_to_fns
+                            .entry(lhs.clone())
+                            .or_default()
+                            .insert(target_fn);
                         for sep in ['.', ':'] {
                             if let Some(field_part) = lhs.rsplit(sep).next() {
-                                if !field_part.is_empty() {
-                                    ptr_key_to_fns
+                                if !field_part.is_empty() && field_part != lhs {
+                                    bare_field_to_fns
                                         .entry(field_part.to_string())
                                         .or_default()
                                         .insert(target_fn);
@@ -389,8 +497,8 @@ pub fn link_whole_program(shards: &[TuShard], cfg: &AnalysisConfig, andersen: &A
                             }
                         }
                         if let Some(field_part) = lhs.rsplit("->").next() {
-                            if !field_part.is_empty() {
-                                ptr_key_to_fns
+                            if !field_part.is_empty() && field_part != lhs {
+                                bare_field_to_fns
                                     .entry(field_part.to_string())
                                     .or_default()
                                     .insert(target_fn);
@@ -409,16 +517,7 @@ pub fn link_whole_program(shards: &[TuShard], cfg: &AnalysisConfig, andersen: &A
         let mut changed = false;
         for (t, s) in shards.iter().enumerate() {
             let base = node_bases[t];
-            let mut call_arg_syms: FxHashMap<u32, Vec<(u16, String)>> = FxHashMap::default();
-            for ca in &s.call_args {
-                let asym = s.symbol_str(ca.arg_sym);
-                if !asym.is_empty() {
-                    call_arg_syms
-                        .entry(ca.call_node)
-                        .or_default()
-                        .push((ca.arg_index, asym.to_string()));
-                }
-            }
+            let call_args_idx = &shard_call_args[t];
 
             for &cs in &s.call_sites {
                 if cs.is_indirect != 0 {
@@ -432,7 +531,7 @@ pub fn link_whole_program(shards: &[TuShard], cfg: &AnalysisConfig, andersen: &A
                     .get(&(base + cs.enclosing_fn))
                     .map(|n| n.as_str())
                     .unwrap_or("");
-                let arity = call_arg_syms.get(&cs.call_node).map(|v| v.len());
+                let arity = call_args_idx.get(&cs.call_node).map(|v| v.len());
                 let Some(callee_fn) = resolve_fn(t, callee_name, arity) else {
                     continue;
                 };
@@ -444,9 +543,12 @@ pub fn link_whole_program(shards: &[TuShard], cfg: &AnalysisConfig, andersen: &A
                 };
 
                 let mut args_iter: Vec<(usize, String)> = Vec::new();
-                if let Some(ca_list) = call_arg_syms.get(&cs.call_node) {
-                    for (idx, asym) in ca_list {
-                        args_iter.push((*idx as usize, asym.clone()));
+                if let Some(ca_list) = call_args_idx.get(&cs.call_node) {
+                    for &(idx, asym_id, _) in ca_list {
+                        let asym = s.symbol_str(asym_id);
+                        if !asym.is_empty() {
+                            args_iter.push((idx as usize, asym.to_string()));
+                        }
                     }
                 } else {
                     for idx in 0..3usize {
@@ -534,12 +636,17 @@ pub fn link_whole_program(shards: &[TuShard], cfg: &AnalysisConfig, andersen: &A
                 if pc.kind == 6 {
                     let fld = s.symbol_str(pc.field_sym);
                     if !fld.is_empty() {
-                        for key in [fld.to_string(), format!("{}.{}", lhs, fld)] {
-                            let entry = ptr_key_to_fns.entry(key).or_default();
-                            for &tf in &rhs_fns {
-                                if entry.insert(tf) {
-                                    changed = true;
-                                }
+                        let qual_key = format!("{}.{}", lhs, fld);
+                        let entry = ptr_key_to_fns.entry(qual_key).or_default();
+                        for &tf in &rhs_fns {
+                            if entry.insert(tf) {
+                                changed = true;
+                            }
+                        }
+                        let b_entry = bare_field_to_fns.entry(fld.to_string()).or_default();
+                        for &tf in &rhs_fns {
+                            if b_entry.insert(tf) {
+                                changed = true;
                             }
                         }
                     }
@@ -560,7 +667,7 @@ pub fn link_whole_program(shards: &[TuShard], cfg: &AnalysisConfig, andersen: &A
                         }
                     }
                     if let Some(fld) = lhs.rsplit("->").next().filter(|f| *f != lhs) {
-                        let e2 = ptr_key_to_fns.entry(fld.to_string()).or_default();
+                        let e2 = bare_field_to_fns.entry(fld.to_string()).or_default();
                         for &tf in &rhs_fns {
                             if e2.insert(tf) {
                                 changed = true;
@@ -575,22 +682,31 @@ pub fn link_whole_program(shards: &[TuShard], cfg: &AnalysisConfig, andersen: &A
         }
     }
 
-    // Also register callbacks from `register_cb_apis` (e.g. `uv_async_init`, `register_handler`)
+    // Register callbacks from `register_cb_apis` (supports arbitrary arg indices via CallArgMeta)
     let mut msg_key_to_callbacks: FxHashMap<String, Vec<u32>> = FxHashMap::default();
     for (t, s) in shards.iter().enumerate() {
         let base = node_bases[t];
+        let call_args_idx = &shard_call_args[t];
         for &cs in &s.call_sites {
             let cname = s.symbol_str(cs.callee_sym);
             for rule in &cfg.register_cb_apis {
                 if cname == rule.func_name {
-                    let cb_sym = get_arg_sym(s, &cs, rule.cb_arg);
-                    let key_sym = get_arg_key(s, &cs, rule.key_arg);
+                    let cb_sym_raw = get_call_arg_sym(s, call_args_idx, &cs, rule.cb_arg);
+                    let cb_sym = strip_fn_ptr_expr(cb_sym_raw);
+                    let key_sym =
+                        normalize_msg_key(&get_call_arg_key(s, call_args_idx, &cs, rule.key_arg));
                     if let Some(target_fn) = resolve_fn(t, cb_sym, None) {
                         let call_gid = base + cs.call_node;
                         points_to_edges.push((call_gid, target_fn));
                         if !key_sym.is_empty() {
-                            ptr_key_to_fns.entry(key_sym.clone()).or_default().insert(target_fn);
-                            msg_key_to_callbacks.entry(key_sym).or_default().push(target_fn);
+                            ptr_key_to_fns
+                                .entry(key_sym.clone())
+                                .or_default()
+                                .insert(target_fn);
+                            msg_key_to_callbacks
+                                .entry(key_sym)
+                                .or_default()
+                                .push(target_fn);
                         }
                     }
                 }
@@ -599,12 +715,13 @@ pub fn link_whole_program(shards: &[TuShard], cfg: &AnalysisConfig, andersen: &A
     }
 
     // -------------------------------------------------------------------------
-    // Pass 3: Parallel Cross-TU Direct Call Linking + Indirect Call Resolution + Positional Interproc DataFlow
+    // Pass 3: Parallel Cross-TU Direct Call Linking + Precision Indirect Call Resolution + Interproc DF
     // -------------------------------------------------------------------------
     struct Pass3Part {
         calls: Vec<(u32, u32)>,
         indirects: Vec<(u32, u32)>,
         dfs: Vec<(u32, u32)>,
+        fn_to_callee_fns: Vec<(u32, u32)>,
     }
 
     let p3_parts: Vec<Pass3Part> = shards
@@ -616,6 +733,7 @@ pub fn link_whole_program(shards: &[TuShard], cfg: &AnalysisConfig, andersen: &A
                 calls: Vec::new(),
                 indirects: Vec::new(),
                 dfs: Vec::new(),
+                fn_to_callee_fns: Vec::new(),
             };
             let mut call_args_map: FxHashMap<u32, Vec<(u16, u32)>> = FxHashMap::default();
             for ca in &s.call_args {
@@ -640,23 +758,32 @@ pub fn link_whole_program(shards: &[TuShard], cfg: &AnalysisConfig, andersen: &A
                 let arity = call_args_map.get(&cs.call_node).map(|v| v.len());
 
                 if cs.is_indirect == 0 {
-                    let arg_types_opt: Option<Vec<String>> = call_args_map.get(&cs.call_node).map(|args| {
-                        let mut sorted = args.clone();
-                        sorted.sort_by_key(|&(idx, _)| idx);
-                        sorted
-                            .iter()
-                            .map(|&(_, arg_gid)| {
-                                let lid = (arg_gid - base) as usize;
-                                normalize_overload_type(s.symbol_str(s.node_type[lid].0))
-                            })
-                            .collect()
-                    });
-                    let resolved_target = if let Some(&intra_t) = intra_call_target.get(&cs.call_node).filter(|_| callee_name.contains("::")) {
+                    let arg_types_opt: Option<Vec<String>> =
+                        call_args_map.get(&cs.call_node).map(|args| {
+                            let mut sorted = args.clone();
+                            sorted.sort_by_key(|&(idx, _)| idx);
+                            sorted
+                                .iter()
+                                .map(|&(_, arg_gid)| {
+                                    let lid = (arg_gid - base) as usize;
+                                    normalize_overload_type(s.symbol_str(s.node_type[lid].0))
+                                })
+                                .collect()
+                        });
+                    let resolved_target = if let Some(&intra_t) = intra_call_target
+                        .get(&cs.call_node)
+                        .filter(|_| callee_name.contains("::"))
+                    {
                         Some(intra_t)
                     } else {
-                        let cand = resolve_fn_typed(t, callee_name, arity, arg_types_opt.as_deref());
+                        let cand =
+                            resolve_fn_typed(t, callee_name, arity, arg_types_opt.as_deref());
                         if let Some(tf) = cand {
-                            let is_overloaded = callee_name.contains("::") && sym_pool.get(callee_name).and_then(|cid| fn_def_counts.get(&cid)).is_some_and(|&c| c > 1);
+                            let is_overloaded = callee_name.contains("::")
+                                && sym_pool
+                                    .get(callee_name)
+                                    .and_then(|cid| fn_def_counts.get(&cid))
+                                    .is_some_and(|&c| c > 1);
                             if is_overloaded && tf == base + cs.enclosing_fn {
                                 None
                             } else {
@@ -668,6 +795,9 @@ pub fn link_whole_program(shards: &[TuShard], cfg: &AnalysisConfig, andersen: &A
                         }
                     };
                     if let Some(target_fn) = resolved_target {
+                        if cs.enclosing_fn != u32::MAX {
+                            part.fn_to_callee_fns.push((base + cs.enclosing_fn, target_fn));
+                        }
                         if let Some(params) = fn_params.get(&target_fn) {
                             if let Some(actual_args) = call_args_map.get(&cs.call_node) {
                                 for &(idx, arg_gid) in actual_args {
@@ -688,6 +818,8 @@ pub fn link_whole_program(shards: &[TuShard], cfg: &AnalysisConfig, andersen: &A
                         }
                     }
                 } else {
+                    // Precision-first indirect call resolution:
+                    // Stage 1: Qualified keys (fn::var, StructType::field, table.field, exact callee, Andersen qualified pts)
                     let mut targets: FxHashSet<u32> = FxHashSet::default();
                     let clean_callee = strip_fn_ptr_expr(callee_name);
                     let enc_fn_name = fn_id_to_name
@@ -705,30 +837,17 @@ pub fn link_whole_program(shards: &[TuShard], cfg: &AnalysisConfig, andersen: &A
                             if let Some(set) = ptr_key_to_fns.get(cand) {
                                 targets.extend(set.iter().copied());
                             }
-                            if let Some(field_only) = cand.rsplit('.').next() {
-                                if let Some(set) = ptr_key_to_fns.get(field_only) {
-                                    targets.extend(set.iter().copied());
-                                }
-                            }
-                            if let Some(field_only) = cand.rsplit("->").next() {
-                                if let Some(set) = ptr_key_to_fns.get(field_only) {
-                                    targets.extend(set.iter().copied());
-                                }
-                            }
-                            if let Some(field_only) = cand.rsplit("::").next() {
-                                if let Some(set) = ptr_key_to_fns.get(field_only) {
+                            // Normalize `a->b` to `a.b` for FieldStore table lookup
+                            if let Some((lhs, fld)) = cand.rsplit_once("->") {
+                                let dot_key = format!("{}.{}", strip_fn_ptr_expr(lhs), fld.trim());
+                                if let Some(set) = ptr_key_to_fns.get(&dot_key) {
                                     targets.extend(set.iter().copied());
                                 }
                             }
                         }
                     }
-                    for key in [
-                        callee_name,
-                        clean_callee,
-                        clean_callee.rsplit("::").next().unwrap_or(""),
-                        clean_callee.rsplit("->").next().unwrap_or(""),
-                        clean_callee.rsplit('.').next().unwrap_or(""),
-                    ] {
+                    // Qualified Andersen points-to (do not mix bare field names if qualified keys already matched)
+                    for key in [callee_name, clean_callee] {
                         if let Some(pts_set) = andersen.pts.get(key) {
                             for target_name in pts_set {
                                 if let Some(target_fn) = resolve_fn(t, target_name, arity) {
@@ -737,6 +856,51 @@ pub fn link_whole_program(shards: &[TuShard], cfg: &AnalysisConfig, andersen: &A
                             }
                         }
                     }
+
+                    // Stage 2: Bare field-name fallback ONLY if no qualified target was resolved
+                    if targets.is_empty() {
+                        for cand in [callee_name, clean_callee] {
+                            for field_only in [
+                                cand.rsplit('.').next().filter(|f| *f != cand),
+                                cand.rsplit("->").next().filter(|f| *f != cand),
+                                cand.rsplit("::").next().filter(|f| *f != cand),
+                            ]
+                            .into_iter()
+                            .flatten()
+                            {
+                                if let Some(set) = bare_field_to_fns.get(field_only) {
+                                    targets.extend(set.iter().copied());
+                                }
+                                if let Some(pts_set) = andersen.pts.get(field_only) {
+                                    for target_name in pts_set {
+                                        if let Some(target_fn) = resolve_fn(t, target_name, arity) {
+                                            targets.insert(target_fn);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Stage 3: Arity filter to prune signature-incompatible false positives
+                    if let Some(ar) = arity {
+                        if targets.len() > 1 {
+                            let arity_matched: FxHashSet<u32> = targets
+                                .iter()
+                                .copied()
+                                .filter(|gid| {
+                                    fn_params
+                                        .get(gid)
+                                        .map(|ps| ps.len() == ar)
+                                        .unwrap_or(true)
+                                })
+                                .collect();
+                            if !arity_matched.is_empty() {
+                                targets = arity_matched;
+                            }
+                        }
+                    }
+
                     for target_fn in targets {
                         part.indirects.push((call_gid, target_fn));
                     }
@@ -746,6 +910,7 @@ pub fn link_whole_program(shards: &[TuShard], cfg: &AnalysisConfig, andersen: &A
         })
         .collect();
 
+    let mut fn_callees: FxHashMap<u32, FxHashSet<u32>> = FxHashMap::default();
     for p in p3_parts {
         summary.cross_tu_direct_calls += p.calls.len();
         summary.indirect_calls_resolved += p.indirects.len();
@@ -753,6 +918,44 @@ pub fn link_whole_program(shards: &[TuShard], cfg: &AnalysisConfig, andersen: &A
         call_edges.extend(p.calls);
         indirect_edges.extend(p.indirects);
         df_edges.extend(p.dfs);
+        for (caller_fn, callee_fn) in p.fn_to_callee_fns {
+            fn_callees.entry(caller_fn).or_default().insert(callee_fn);
+        }
+    }
+
+    // Pre-index symbols written/passed inside each function (for STM action-internal state transitions)
+    let mut fn_rhs_syms: FxHashMap<u32, FxHashSet<String>> = FxHashMap::default();
+    for (t, s) in shards.iter().enumerate() {
+        let base = node_bases[t];
+        for &pc in &s.ptr_constraints {
+            if (pc.kind == 1 || pc.kind == 6) && pc.enclosing_fn != u32::MAX {
+                let rhs = strip_fn_ptr_expr(s.symbol_str(pc.rhs_sym));
+                if !rhs.is_empty() {
+                    fn_rhs_syms
+                        .entry(base + pc.enclosing_fn)
+                        .or_default()
+                        .insert(rhs.to_string());
+                }
+            }
+        }
+        let call_args_idx = &shard_call_args[t];
+        for &cs in &s.call_sites {
+            if cs.enclosing_fn == u32::MAX {
+                continue;
+            }
+            let cname = s.symbol_str(cs.callee_sym).to_ascii_lowercase();
+            if cname.contains("state") || cname.contains("fsm") || cname.contains("stm") {
+                for idx in 0..3usize {
+                    let asym = strip_fn_ptr_expr(get_call_arg_sym(s, call_args_idx, &cs, idx));
+                    if !asym.is_empty() {
+                        fn_rhs_syms
+                            .entry(base + cs.enclosing_fn)
+                            .or_default()
+                            .insert(asym.to_string());
+                    }
+                }
+            }
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -774,32 +977,88 @@ pub fn link_whole_program(shards: &[TuShard], cfg: &AnalysisConfig, andersen: &A
             .count()
             >= 2;
 
-        if matched_rule.is_none() && !has_2d_fn_ptrs {
+        // Structure-based 1D STM auto-detection: >=2 distinct rows with state-like + (next-state or event) fields
+        let mut distinct_rows: FxHashSet<i64> = FxHashSet::default();
+        let mut has_state_fld = false;
+        let mut has_next_or_ev_fld = false;
+        let mut has_fn_ptr_fld = false;
+        for &(t, _, b) in bindings {
+            if b.row_idx >= 0 {
+                distinct_rows.insert(b.row_idx);
+            }
+            let f = shards[t].symbol_str(b.field_sym).to_ascii_lowercase();
+            if matches!(
+                f.as_str(),
+                "cur_state" | "state" | "from" | "from_state" | "src_state" | "current_state"
+            ) {
+                has_state_fld = true;
+            }
+            if matches!(
+                f.as_str(),
+                "next" | "next_state" | "to" | "to_state" | "dst_state" | "event" | "ev" | "evt" | "signal" | "trigger"
+            ) {
+                has_next_or_ev_fld = true;
+            }
+            if b.is_func_ptr == 1 {
+                has_fn_ptr_fld = true;
+            }
+        }
+        let has_1d_stm_shape =
+            distinct_rows.len() >= 2 && has_state_fld && has_next_or_ev_fld && has_fn_ptr_fld;
+
+        if matched_rule.is_none() && !has_2d_fn_ptrs && !has_1d_stm_shape {
             continue;
         }
 
-        summary.stm_tables_detected += 1;
-
-        // Group bindings by `(row_idx, col_idx)` -> one transition cell
+        // Extract designated row/col symbol hints (`__row_sym`, `__col_sym`) emitted for 2D designated initializers
+        let mut row_syms: FxHashMap<i64, String> = FxHashMap::default();
+        let mut col_syms: FxHashMap<i64, String> = FxHashMap::default();
         let mut cells: BTreeMap<(i64, i64), Vec<(usize, u32, InitBinding)>> = BTreeMap::new();
         for &(t, base, b) in bindings {
+            let fname = shards[t].symbol_str(b.field_sym);
+            let vname = shards[t].symbol_str(b.val_sym);
+            if fname == "__row_sym" && b.row_idx >= 0 && !vname.is_empty() {
+                row_syms.insert(b.row_idx, vname.to_string());
+                continue;
+            }
+            if fname == "__col_sym" && b.col_idx >= 0 && !vname.is_empty() {
+                col_syms.insert(b.col_idx, vname.to_string());
+                continue;
+            }
             if b.row_idx >= 0 {
-                cells.entry((b.row_idx, b.col_idx)).or_default().push((t, base, b));
+                cells
+                    .entry((b.row_idx, b.col_idx))
+                    .or_default()
+                    .push((t, base, b));
             }
         }
 
-        let mut state_nodes: FxHashMap<String, u32> = FxHashMap::default();
-        let mut outgoing_states: FxHashMap<String, Vec<String>> = FxHashMap::default();
-        let mut initial_state: Option<String> = None;
+        // First pass over cells to parse fields and collect known states
+        struct ParsedCell {
+            cur_state: String,
+            event_name: String,
+            next_state: String,
+            action_fn: Option<String>,
+            guard_fn: Option<String>,
+        }
+
+        let mut parsed_cells: Vec<ParsedCell> = Vec::new();
+        let mut known_states: FxHashSet<String> = FxHashSet::default();
 
         for ((row, col), cell_bindings) in cells {
             let mut cur_state = if col >= 0 {
-                format!("{}::S{}", table_name, row)
+                row_syms
+                    .get(&row)
+                    .cloned()
+                    .unwrap_or_else(|| format!("{}::S{}", table_name, row))
             } else {
-                String::new()
+                row_syms.get(&row).cloned().unwrap_or_default()
             };
             let mut event_name = if col >= 0 {
-                format!("{}::E{}", table_name, col)
+                col_syms
+                    .get(&col)
+                    .cloned()
+                    .unwrap_or_else(|| format!("{}::E{}", table_name, col))
             } else {
                 String::new()
             };
@@ -810,6 +1069,7 @@ pub fn link_whole_program(shards: &[TuShard], cfg: &AnalysisConfig, andersen: &A
             for &(t, _, b) in &cell_bindings {
                 let s = &shards[t];
                 let fname = s.symbol_str(b.field_sym);
+                let fl = fname.to_ascii_lowercase();
                 let vname = s.symbol_str(b.val_sym);
                 let vstr = if !vname.is_empty() {
                     vname.to_string()
@@ -818,6 +1078,10 @@ pub fn link_whole_program(shards: &[TuShard], cfg: &AnalysisConfig, andersen: &A
                 } else {
                     String::new()
                 };
+                let is_fn_val = b.is_func_ptr == 1
+                    || (!vname.is_empty()
+                        && b.val_int == NO_INT_VAL
+                        && resolve_fn(t, vname, None).is_some());
 
                 if let Some(rule) = matched_rule {
                     if rule.cur_state_field.as_deref() == Some(fname) && !vstr.is_empty() {
@@ -826,20 +1090,27 @@ pub fn link_whole_program(shards: &[TuShard], cfg: &AnalysisConfig, andersen: &A
                         event_name = vstr.clone();
                     } else if rule.next_state_field.as_deref() == Some(fname) && !vstr.is_empty() {
                         next_state = vstr.clone();
-                    } else if rule.action_field.as_deref() == Some(fname) && b.is_func_ptr == 1 {
+                    } else if rule.action_field.as_deref() == Some(fname) && is_fn_val {
                         action_fn = Some(vname.to_string());
-                    } else if rule.guard_field.as_deref() == Some(fname) && b.is_func_ptr == 1 {
+                    } else if rule.guard_field.as_deref() == Some(fname) && is_fn_val {
                         guard_fn = Some(vname.to_string());
-                    } else if b.is_func_ptr == 1 && action_fn.is_none() {
+                    } else if is_fn_val && action_fn.is_none() {
                         action_fn = Some(vname.to_string());
                     }
-                } else if b.is_func_ptr == 1 && action_fn.is_none() {
+                } else if is_fn_val && action_fn.is_none() {
                     action_fn = Some(vname.to_string());
-                } else if fname.contains("next") && !vstr.is_empty() {
+                } else if (fl.contains("next") || fl == "to" || fl == "to_state" || fl == "dst_state")
+                    && !vstr.is_empty()
+                {
                     next_state = vstr.clone();
-                } else if fname.contains("event") && !vstr.is_empty() {
+                } else if (fl.contains("event") || fl == "ev" || fl == "evt" || fl == "signal" || fl == "trigger")
+                    && !vstr.is_empty()
+                {
                     event_name = vstr.clone();
-                } else if fname.contains("state") && cur_state.is_empty() && !vstr.is_empty() {
+                } else if (fl.contains("state") || fl == "from" || fl == "src_state")
+                    && cur_state.is_empty()
+                    && !vstr.is_empty()
+                {
                     cur_state = vstr.clone();
                 }
             }
@@ -847,90 +1118,160 @@ pub fn link_whole_program(shards: &[TuShard], cfg: &AnalysisConfig, andersen: &A
             if cur_state.is_empty() || (next_state.is_empty() && action_fn.is_none()) {
                 continue;
             }
-            if next_state.is_empty() {
-                next_state = cur_state.clone();
-            }
             if event_name.is_empty() {
                 event_name = format!("EV_{}", row);
             }
-            if initial_state.is_none() {
-                initial_state = Some(cur_state.clone());
+            known_states.insert(cur_state.clone());
+            if !next_state.is_empty() {
+                known_states.insert(next_state.clone());
+            }
+            parsed_cells.push(ParsedCell {
+                cur_state,
+                event_name,
+                next_state,
+                action_fn,
+                guard_fn,
+            });
+        }
+
+        // Guard against false-positive non-STM tables (e.g. 1-row structs or 2D lookup tables with no transitions)
+        let has_explicit_non_self = parsed_cells
+            .iter()
+            .any(|c| !c.next_state.is_empty() && c.next_state != c.cur_state);
+        if parsed_cells.len() < 2
+            || (known_states.len() < 2 && !has_explicit_non_self)
+            || (matched_rule.is_none() && !has_1d_stm_shape && !has_explicit_non_self && row_syms.is_empty() && col_syms.is_empty())
+        {
+            continue;
+        }
+
+        summary.stm_tables_detected += 1;
+
+        let mut state_nodes: FxHashMap<String, u32> = FxHashMap::default();
+        let mut outgoing_states: FxHashMap<String, Vec<String>> = FxHashMap::default();
+        let mut first_state: Option<String> = None;
+
+        for cell in parsed_cells {
+            if first_state.is_none() {
+                first_state = Some(cell.cur_state.clone());
             }
 
-            let cur_nid = *state_nodes.entry(cur_state.clone()).or_insert_with(|| {
+            let resolve_stm_fn = |fname: &str| -> Option<u32> {
+                resolve_fn(0, fname, None).or_else(|| {
+                    sym_pool.get(fname).and_then(|cid| {
+                        (0..shards.len()).find_map(|ti| static_fn_defs.get(&(ti, cid)).copied())
+                    })
+                })
+            };
+
+            let action_gid = cell.action_fn.as_deref().and_then(resolve_stm_fn);
+            let guard_gid = cell.guard_fn.as_deref().and_then(resolve_stm_fn);
+
+            // If next_state is omitted in the table, inspect action_fn for internal state assignments
+            let next_states: Vec<String> = if !cell.next_state.is_empty() {
+                vec![cell.next_state.clone()]
+            } else if let Some(agid) = action_gid {
+                let inferred: Vec<String> = fn_rhs_syms
+                    .get(&agid)
+                    .map(|syms| {
+                        syms.iter()
+                            .filter(|sym| known_states.contains(*sym) && *sym != &cell.cur_state)
+                            .cloned()
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if inferred.is_empty() {
+                    vec![cell.cur_state.clone()]
+                } else {
+                    inferred
+                }
+            } else {
+                vec![cell.cur_state.clone()]
+            };
+
+            let cur_nid = *state_nodes.entry(cell.cur_state.clone()).or_insert_with(|| {
                 summary.stm_states += 1;
                 alloc_node(SyntheticNode {
                     kind: NodeKind::State,
                     flags: NodeFlags::NONE,
-                    sym: cur_state.clone(),
+                    sym: cell.cur_state.clone(),
                     ty: table_name.clone(),
                     span: Span::default(),
                 })
             });
 
-            let next_nid = *state_nodes.entry(next_state.clone()).or_insert_with(|| {
-                summary.stm_states += 1;
-                alloc_node(SyntheticNode {
-                    kind: NodeKind::State,
-                    flags: NodeFlags::NONE,
-                    sym: next_state.clone(),
-                    ty: table_name.clone(),
-                    span: Span::default(),
-                })
-            });
-
-            let ev_nid = *stm_event_nodes.entry(event_name.clone()).or_insert_with(|| {
+            let ev_nid = *stm_event_nodes.entry(cell.event_name.clone()).or_insert_with(|| {
                 summary.stm_events += 1;
                 alloc_node(SyntheticNode {
                     kind: NodeKind::Event,
                     flags: NodeFlags::NONE,
-                    sym: event_name.clone(),
+                    sym: cell.event_name.clone(),
                     ty: table_name.clone(),
                     span: Span::default(),
                 })
             });
+            if let Some(short_ev) = cell.event_name.rsplit("::").next() {
+                if short_ev != cell.event_name {
+                    stm_event_nodes.entry(short_ev.to_string()).or_insert(ev_nid);
+                }
+            }
 
-            let trans_label = format!("{} --[{}]--> {}", cur_state, event_name, next_state);
-            let trans_nid = alloc_node(SyntheticNode {
-                kind: NodeKind::StmTransition,
-                flags: NodeFlags::NONE,
-                sym: trans_label,
-                ty: table_name.clone(),
-                span: Span::default(),
-            });
-            summary.stm_transitions += 1;
-
-            stm_edges.push((cur_nid, trans_nid));
-            stm_edges.push((ev_nid, trans_nid));
-            stm_edges.push((trans_nid, next_nid));
-            outgoing_states
-                .entry(cur_state)
-                .or_default()
-                .push(next_state);
-
-            if let Some(afn) = action_fn {
-                let opt_gid = resolve_fn(0, &afn, None).or_else(|| {
-                    sym_pool.get(&afn).and_then(|cid| {
-                        (0..shards.len()).find_map(|ti| static_fn_defs.get(&(ti, cid)).copied())
+            for next_st in next_states {
+                let next_nid = *state_nodes.entry(next_st.clone()).or_insert_with(|| {
+                    summary.stm_states += 1;
+                    alloc_node(SyntheticNode {
+                        kind: NodeKind::State,
+                        flags: NodeFlags::NONE,
+                        sym: next_st.clone(),
+                        ty: table_name.clone(),
+                        span: Span::default(),
                     })
                 });
-                if let Some(fn_gid) = opt_gid {
+
+                let trans_label = format!("{} --[{}]--> {}", cell.cur_state, cell.event_name, next_st);
+                let trans_nid = alloc_node(SyntheticNode {
+                    kind: NodeKind::StmTransition,
+                    flags: NodeFlags::NONE,
+                    sym: trans_label,
+                    ty: table_name.clone(),
+                    span: Span::default(),
+                });
+                summary.stm_transitions += 1;
+
+                stm_edges.push((cur_nid, trans_nid));
+                stm_edges.push((ev_nid, trans_nid));
+                stm_edges.push((trans_nid, next_nid));
+                outgoing_states
+                    .entry(cell.cur_state.clone())
+                    .or_default()
+                    .push(next_st);
+
+                if let Some(fn_gid) = action_gid {
                     indirect_edges.push((trans_nid, fn_gid));
                     summary.indirect_calls_resolved += 1;
                 }
-            }
-            if let Some(gfn) = guard_fn {
-                let opt_gid = resolve_fn(0, &gfn, None).or_else(|| {
-                    sym_pool.get(&gfn).and_then(|cid| {
-                        (0..shards.len()).find_map(|ti| static_fn_defs.get(&(ti, cid)).copied())
-                    })
-                });
-                if let Some(fn_gid) = opt_gid {
+                if let Some(fn_gid) = guard_gid {
                     indirect_edges.push((trans_nid, fn_gid));
                     summary.indirect_calls_resolved += 1;
                 }
             }
         }
+
+        // Smarter initial state selection:
+        // 1) Explicit `rule.initial_state` from config
+        // 2) State name matching INIT/IDLE/START/CLOSED/BOOT/RESET
+        // 3) Fallback to first valid cell's cur_state
+        let initial_state = matched_rule
+            .and_then(|r| r.initial_state.as_ref())
+            .filter(|s| state_nodes.contains_key(*s))
+            .cloned()
+            .or_else(|| {
+                state_nodes
+                    .keys()
+                    .find(|s| is_initial_state_hint(s))
+                    .cloned()
+            })
+            .or(first_state);
 
         // Dead-state reachability check from initial state
         if let Some(init) = initial_state {
@@ -958,24 +1299,67 @@ pub fn link_whole_program(shards: &[TuShard], cfg: &AnalysisConfig, andersen: &A
     // -------------------------------------------------------------------------
     // Pass 5: Message Send/Receive & Async Event Bus Linking (`EdgeLayer::MsgFlow`)
     // -------------------------------------------------------------------------
-    // Collect switch cases by `(case_sym)` and `(case_int)` for message dispatchers
-    let mut case_by_key: FxHashMap<String, Vec<u32>> = FxHashMap::default();
+    // 5a. Collect recv_apis channel bindings and receiver dispatch scope (recv_fns + 1-hop callees)
     let mut recv_fns: FxHashSet<u32> = FxHashSet::default();
+    let mut recv_chan_to_nodes: FxHashMap<String, Vec<u32>> = FxHashMap::default();
     for (t, s) in shards.iter().enumerate() {
         let base = node_bases[t];
+        let call_args_idx = &shard_call_args[t];
         for &cs in &s.call_sites {
             let cname = s.symbol_str(cs.callee_sym);
-            if cfg.recv_apis.iter().any(|r| r.func_name == cname) && cs.enclosing_fn != u32::MAX {
-                recv_fns.insert(base + cs.enclosing_fn);
+            for rule in &cfg.recv_apis {
+                if cname != rule.func_name {
+                    continue;
+                }
+                if cs.enclosing_fn != u32::MAX {
+                    recv_fns.insert(base + cs.enclosing_fn);
+                }
+                let chan_key =
+                    normalize_msg_key(&get_call_arg_key(s, call_args_idx, &cs, rule.channel_arg));
+                if !chan_key.is_empty() {
+                    recv_chan_to_nodes
+                        .entry(chan_key)
+                        .or_default()
+                        .push(base + cs.call_node);
+                }
             }
         }
+    }
+
+    let mut recv_dispatch_fns: FxHashSet<u32> = recv_fns.clone();
+    for &rfn in &recv_fns {
+        if let Some(callees) = fn_callees.get(&rfn) {
+            recv_dispatch_fns.extend(callees.iter().copied());
+        }
+    }
+
+    // 5b. Index switch cases: receiver-scoped (sym + INT) vs global fallback (symbolic only)
+    let mut recv_scoped_case_by_key: FxHashMap<String, Vec<u32>> = FxHashMap::default();
+    let mut global_case_by_key: FxHashMap<String, Vec<u32>> = FxHashMap::default();
+    for (t, s) in shards.iter().enumerate() {
+        let base = node_bases[t];
         for &sc in &s.switch_cases {
+            let enc_gid = if sc.enclosing_fn != u32::MAX {
+                Some(base + sc.enclosing_fn)
+            } else {
+                None
+            };
+            let in_recv_scope = enc_gid.is_some_and(|g| recv_dispatch_fns.contains(&g));
             let csym = s.symbol_str(sc.case_sym);
             if !csym.is_empty() {
-                case_by_key.entry(csym.to_string()).or_default().push(base + sc.case_node);
+                if in_recv_scope {
+                    recv_scoped_case_by_key
+                        .entry(csym.to_string())
+                        .or_default()
+                        .push(base + sc.case_node);
+                }
+                global_case_by_key
+                    .entry(csym.to_string())
+                    .or_default()
+                    .push(base + sc.case_node);
             }
-            if sc.case_int != NO_INT_VAL {
-                case_by_key
+            if sc.case_int != NO_INT_VAL && in_recv_scope {
+                recv_scoped_case_by_key
                     .entry(format!("INT:{}", sc.case_int))
                     .or_default()
                     .push(base + sc.case_node);
@@ -983,77 +1367,229 @@ pub fn link_whole_program(shards: &[TuShard], cfg: &AnalysisConfig, andersen: &A
         }
     }
 
-    let mut msg_channel_nodes: FxHashMap<String, u32> = FxHashMap::default();
+    // 5c. Index struct-member message ID assignments per function (`msg->type = MSG_X`, `msg.id = CMD_Y`)
+    let mut fn_struct_msg_ids: FxHashMap<(u32, String), Vec<String>> = FxHashMap::default();
     for (t, s) in shards.iter().enumerate() {
         let base = node_bases[t];
+        for &pc in &s.ptr_constraints {
+            if pc.kind == 6 && pc.enclosing_fn != u32::MAX {
+                let fld = s.symbol_str(pc.field_sym);
+                if is_msg_id_field(fld) {
+                    let base_var = normalize_msg_key(s.symbol_str(pc.lhs_sym));
+                    let rhs = strip_fn_ptr_expr(s.symbol_str(pc.rhs_sym));
+                    if !base_var.is_empty() && !rhs.is_empty() {
+                        fn_struct_msg_ids
+                            .entry((base + pc.enclosing_fn, base_var))
+                            .or_default()
+                            .push(rhs.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    // 5d. Detect 1-hop thin send wrappers (functions calling a send_api with a channel/msg_id)
+    let mut send_wrapper_chan: FxHashMap<u32, Vec<(String, String)>> = FxHashMap::default();
+    for (t, s) in shards.iter().enumerate() {
+        let base = node_bases[t];
+        let call_args_idx = &shard_call_args[t];
         for &cs in &s.call_sites {
+            if cs.enclosing_fn == u32::MAX {
+                continue;
+            }
             let cname = s.symbol_str(cs.callee_sym);
             for rule in &cfg.send_apis {
                 if cname != rule.func_name {
                     continue;
                 }
-                let primary_key = if let Some(mid_arg) = rule.msg_id_arg {
-                    get_arg_key(s, &cs, mid_arg)
+                let chan_key =
+                    normalize_msg_key(&get_call_arg_key(s, call_args_idx, &cs, rule.channel_arg));
+                let raw_primary = if let Some(mid_arg) = rule.msg_id_arg {
+                    normalize_msg_key(&get_call_arg_key(s, call_args_idx, &cs, mid_arg))
                 } else {
-                    get_arg_key(s, &cs, rule.channel_arg)
+                    chan_key.clone()
+                };
+                if !chan_key.is_empty() || !raw_primary.is_empty() {
+                    send_wrapper_chan
+                        .entry(base + cs.enclosing_fn)
+                        .or_default()
+                        .push((chan_key, raw_primary));
+                }
+            }
+        }
+    }
+
+    let mut msg_channel_nodes: FxHashMap<String, u32> = FxHashMap::default();
+    let mut seen_msg_edges: FxHashSet<(u32, u32)> = FxHashSet::default();
+
+    let mut emit_msg_flow = |sender_gid: u32,
+                             hub_key: &str,
+                             api_name: &str,
+                             receivers: &[u32],
+                             alloc_node: &mut dyn FnMut(SyntheticNode) -> u32| {
+        if receivers.is_empty() || hub_key.is_empty() {
+            return;
+        }
+        let hub_nid = *msg_channel_nodes
+            .entry(hub_key.to_string())
+            .or_insert_with(|| {
+                summary.msg_channels += 1;
+                alloc_node(SyntheticNode {
+                    kind: NodeKind::MsgChannel,
+                    flags: NodeFlags::NONE,
+                    sym: hub_key.to_string(),
+                    ty: api_name.to_string(),
+                    span: Span::default(),
+                })
+            });
+        if seen_msg_edges.insert((sender_gid, hub_nid)) {
+            msg_edges.push((sender_gid, hub_nid));
+            summary.msg_flow_edges += 1;
+        }
+        for &r_gid in receivers {
+            if seen_msg_edges.insert((hub_nid, r_gid)) {
+                msg_edges.push((hub_nid, r_gid));
+                summary.msg_flow_edges += 1;
+            }
+        }
+    };
+
+    for (t, s) in shards.iter().enumerate() {
+        let base = node_bases[t];
+        let call_args_idx = &shard_call_args[t];
+        for &cs in &s.call_sites {
+            let cname = s.symbol_str(cs.callee_sym);
+            let enc_gid = if cs.enclosing_fn != u32::MAX {
+                Some(base + cs.enclosing_fn)
+            } else {
+                None
+            };
+
+            let mut matched_direct_send = false;
+            for rule in &cfg.send_apis {
+                if cname != rule.func_name {
+                    continue;
+                }
+                matched_direct_send = true;
+                let chan_key =
+                    normalize_msg_key(&get_call_arg_key(s, call_args_idx, &cs, rule.channel_arg));
+                let primary_key = if let Some(mid_arg) = rule.msg_id_arg {
+                    normalize_msg_key(&get_call_arg_key(s, call_args_idx, &cs, mid_arg))
+                } else {
+                    chan_key.clone()
                 };
                 let int_key = rule
                     .msg_id_arg
                     .or(Some(rule.channel_arg))
-                    .and_then(|idx| get_arg_int(&cs, idx))
+                    .and_then(|idx| get_call_arg_int(call_args_idx, &cs, idx))
                     .map(|v| format!("INT:{}", v));
-                let chan_key = get_arg_key(s, &cs, rule.channel_arg);
 
-                let mut receivers: Vec<u32> = Vec::new();
+                // Collect candidate message IDs: direct primary_key + struct-member backtracked IDs (`msg->type = ...`)
+                let mut msg_id_keys: Vec<String> = Vec::new();
                 if !primary_key.is_empty() {
-                    if let Some(cases) = case_by_key.get(&primary_key) {
-                        receivers.extend(cases.iter().copied());
-                    }
-                    if let Some(cbs) = msg_key_to_callbacks.get(&primary_key) {
-                        receivers.extend(cbs.iter().copied());
-                    }
-                    if let Some(&ev_nid) = stm_event_nodes.get(&primary_key) {
-                        receivers.push(ev_nid);
-                    }
+                    msg_id_keys.push(primary_key.clone());
                 }
-                if receivers.is_empty() {
-                    if let Some(ref ik) = int_key {
-                        if let Some(cases) = case_by_key.get(ik) {
-                            receivers.extend(cases.iter().copied());
+                if let Some(eg) = enc_gid {
+                    if !primary_key.is_empty() {
+                        if let Some(fids) = fn_struct_msg_ids.get(&(eg, primary_key.clone())) {
+                            for fid in fids {
+                                if !msg_id_keys.contains(fid) {
+                                    msg_id_keys.push(fid.clone());
+                                }
+                            }
                         }
                     }
                 }
-                if !chan_key.is_empty() && chan_key != primary_key {
-                    if let Some(cbs) = msg_key_to_callbacks.get(&chan_key) {
+
+                let mut receivers: Vec<u32> = Vec::new();
+                let mut resolved_hub_key = String::new();
+
+                for mk in &msg_id_keys {
+                    let prev_len = receivers.len();
+                    if let Some(cases) = recv_scoped_case_by_key.get(mk) {
+                        receivers.extend(cases.iter().copied());
+                    } else if let Some(cases) = global_case_by_key.get(mk) {
+                        receivers.extend(cases.iter().copied());
+                    }
+                    if let Some(cbs) = msg_key_to_callbacks.get(mk) {
                         receivers.extend(cbs.iter().copied());
+                    }
+                    if let Some(&ev_nid) = stm_event_nodes.get(mk) {
+                        receivers.push(ev_nid);
+                    }
+                    if receivers.len() > prev_len && resolved_hub_key.is_empty() {
+                        resolved_hub_key = mk.clone();
+                    }
+                }
+
+                if receivers.is_empty() {
+                    if let Some(ref ik) = int_key {
+                        if let Some(cases) = recv_scoped_case_by_key.get(ik) {
+                            receivers.extend(cases.iter().copied());
+                            if !receivers.is_empty() {
+                                resolved_hub_key = ik.clone();
+                            }
+                        }
+                    }
+                }
+
+                // Direct channel match against `recv_apis` and `register_cb_apis`
+                if !chan_key.is_empty() {
+                    if let Some(r_nodes) = recv_chan_to_nodes.get(&chan_key) {
+                        receivers.extend(r_nodes.iter().copied());
+                        if resolved_hub_key.is_empty() {
+                            resolved_hub_key = chan_key.clone();
+                        }
+                    }
+                    if chan_key != primary_key {
+                        if let Some(cbs) = msg_key_to_callbacks.get(&chan_key) {
+                            receivers.extend(cbs.iter().copied());
+                            if resolved_hub_key.is_empty() {
+                                resolved_hub_key = chan_key.clone();
+                            }
+                        }
                     }
                 }
 
                 if !receivers.is_empty() {
-                    let hub_key = if !primary_key.is_empty() {
+                    let hub_key = if !resolved_hub_key.is_empty() {
+                        resolved_hub_key
+                    } else if !primary_key.is_empty() {
                         primary_key
                     } else if let Some(ik) = int_key {
                         ik
                     } else {
                         chan_key
                     };
-                    let hub_nid = *msg_channel_nodes.entry(hub_key.clone()).or_insert_with(|| {
-                        summary.msg_channels += 1;
-                        alloc_node(SyntheticNode {
-                            kind: NodeKind::MsgChannel,
-                            flags: NodeFlags::NONE,
-                            sym: hub_key.clone(),
-                            ty: cname.to_string(),
-                            span: Span::default(),
-                        })
-                    });
+                    emit_msg_flow(base + cs.call_node, &hub_key, cname, &receivers, &mut alloc_node);
+                }
+            }
 
-                    let sender_gid = base + cs.call_node;
-                    msg_edges.push((sender_gid, hub_nid));
-                    summary.msg_flow_edges += 1;
-                    for r_gid in receivers {
-                        msg_edges.push((hub_nid, r_gid));
-                        summary.msg_flow_edges += 1;
+            // 1-hop thin send wrapper lifting: if calling a function that wraps a `send_api`
+            if !matched_direct_send && cs.is_indirect == 0 {
+                if let Some(callee_gid) = resolve_fn(t, cname, None) {
+                    if let Some(wrapped) = send_wrapper_chan.get(&callee_gid) {
+                        for (w_chan, _) in wrapped {
+                            if w_chan.is_empty() {
+                                continue;
+                            }
+                            let mut receivers: Vec<u32> = Vec::new();
+                            if let Some(r_nodes) = recv_chan_to_nodes.get(w_chan) {
+                                receivers.extend(r_nodes.iter().copied());
+                            }
+                            if let Some(cbs) = msg_key_to_callbacks.get(w_chan) {
+                                receivers.extend(cbs.iter().copied());
+                            }
+                            if !receivers.is_empty() {
+                                emit_msg_flow(
+                                    base + cs.call_node,
+                                    w_chan,
+                                    cname,
+                                    &receivers,
+                                    &mut alloc_node,
+                                );
+                            }
+                        }
                     }
                 }
             }
@@ -1160,17 +1696,55 @@ fn get_arg_int(cs: &CallSiteMeta, idx: usize) -> Option<i64> {
     if v == NO_INT_VAL { None } else { Some(v) }
 }
 
-fn get_arg_key(s: &TuShard, cs: &CallSiteMeta, idx: usize) -> String {
-    let sym = get_arg_sym(s, cs, idx);
+/// Arbitrary-index argument symbol lookup (prefers `CallArgMeta`, falls back to `CallSiteMeta.arg0..2`).
+fn get_call_arg_sym<'a>(
+    s: &'a TuShard,
+    call_args_idx: &FxHashMap<u32, Vec<(u16, u32, i64)>>,
+    cs: &CallSiteMeta,
+    idx: usize,
+) -> &'a str {
+    if let Some(list) = call_args_idx.get(&cs.call_node) {
+        if let Some(&(_, sym_id, _)) = list.iter().find(|&&(i, _, _)| i as usize == idx) {
+            let sym = s.symbol_str(sym_id);
+            if !sym.is_empty() {
+                return sym;
+            }
+        }
+    }
+    get_arg_sym(s, cs, idx)
+}
+
+/// Arbitrary-index argument integer constant lookup (prefers `CallArgMeta`, falls back to `CallSiteMeta.arg0..2`).
+fn get_call_arg_int(
+    call_args_idx: &FxHashMap<u32, Vec<(u16, u32, i64)>>,
+    cs: &CallSiteMeta,
+    idx: usize,
+) -> Option<i64> {
+    if let Some(list) = call_args_idx.get(&cs.call_node) {
+        if let Some(&(_, _, iv)) = list.iter().find(|&&(i, _, _)| i as usize == idx) {
+            if iv != NO_INT_VAL {
+                return Some(iv);
+            }
+        }
+    }
+    get_arg_int(cs, idx)
+}
+
+fn get_call_arg_key(
+    s: &TuShard,
+    call_args_idx: &FxHashMap<u32, Vec<(u16, u32, i64)>>,
+    cs: &CallSiteMeta,
+    idx: usize,
+) -> String {
+    let sym = get_call_arg_sym(s, call_args_idx, cs, idx);
     if !sym.is_empty() {
         return sym.to_string();
     }
-    if let Some(v) = get_arg_int(cs, idx) {
+    if let Some(v) = get_call_arg_int(call_args_idx, cs, idx) {
         return format!("INT:{}", v);
     }
     String::new()
 }
-
 
 fn normalize_overload_type(ty: &str) -> String {
     ty.replace("const ", "")
@@ -1231,7 +1805,7 @@ fn strip_fn_ptr_expr(mut s: &str) -> &str {
 mod tests {
     use super::*;
     use crate::points_to::solve_andersen_points_to;
-    use cpg_builder::{CallSiteMeta, PtrConstraint, TuShardBuilder};
+    use cpg_builder::{CallArgMeta, CallSiteMeta, InitBinding, PtrConstraint, SwitchCaseMeta, TuShardBuilder};
     use cpg_core::{EdgeLayer, NodeFlags, NodeKind, Span, SymbolId};
 
     #[test]
@@ -1309,15 +1883,131 @@ mod tests {
         let andersen = solve_andersen_points_to(&shards);
         let linked = link_whole_program(&shards, &AnalysisConfig::default(), &andersen);
         let ind_edges = &linked.extra_edges.iter().find(|e| e.layer_id == EdgeLayer::IndirectCall.as_u32()).unwrap().edges;
-        assert!(
-            ind_edges.contains(&(cb_call.0, my_cb.0)),
-            "expected cb_call -> my_cb indirect edge, got {:?}",
-            ind_edges
-        );
-        assert!(
-            ind_edges.contains(&(w_call.0, my_cb.0)),
-            "expected (*D->writer) -> my_cb indirect edge, got {:?}",
-            ind_edges
-        );
+        assert!(ind_edges.contains(&(cb_call.0, my_cb.0)));
+        assert!(ind_edges.contains(&(w_call.0, my_cb.0)));
+    }
+
+    #[test]
+    fn type_qualified_indirect_call_avoids_bare_field_collision() {
+        let mut b = TuShardBuilder::with_capacity("ops.c", 32, 32);
+        let sp = Span { file_id: 0, start_byte: 0, len: 10 };
+        let tu = b.add_node(NodeKind::TranslationUnit, NodeFlags::IS_DEFINITION, SymbolId::NONE, SymbolId::NONE, sp);
+
+        let fn_a_sym = b.intern("drv_a_read");
+        let fn_a = b.add_node(NodeKind::FunctionDecl, NodeFlags::IS_DEFINITION, fn_a_sym, SymbolId::NONE, sp);
+        let fn_b_sym = b.intern("drv_b_read");
+        let fn_b = b.add_node(NodeKind::FunctionDecl, NodeFlags::IS_DEFINITION, fn_b_sym, SymbolId::NONE, sp);
+        b.add_edge(EdgeLayer::Ast, tu, fn_a);
+        b.add_edge(EdgeLayer::Ast, tu, fn_b);
+
+        let read_sym = b.intern("read");
+        let drv_a_read = b.intern("DrvA::read");
+        let drv_b_read = b.intern("DrvB::read");
+        b.add_init_binding(InitBinding {
+            row_idx: 0, col_idx: -1, val_int: NO_INT_VAL,
+            table_sym: drv_a_read.0, field_sym: read_sym.0, val_sym: fn_a_sym.0,
+            node_id: tu.0, is_func_ptr: 1, _pad: [0; 7],
+        });
+        b.add_init_binding(InitBinding {
+            row_idx: 0, col_idx: -1, val_int: NO_INT_VAL,
+            table_sym: drv_b_read.0, field_sym: read_sym.0, val_sym: fn_b_sym.0,
+            node_id: tu.0, is_func_ptr: 1, _pad: [0; 7],
+        });
+
+        let caller_sym = b.intern("caller");
+        let caller = b.add_node(NodeKind::FunctionDecl, NodeFlags::IS_DEFINITION, caller_sym, SymbolId::NONE, sp);
+        let call_a = b.add_node(NodeKind::CallExpr, NodeFlags::IS_INDIRECT, drv_a_read, SymbolId::NONE, sp);
+        b.add_edge(EdgeLayer::Ast, tu, caller);
+        b.add_edge(EdgeLayer::Ast, caller, call_a);
+        b.add_call_site(CallSiteMeta {
+            arg0_int: NO_INT_VAL, arg1_int: NO_INT_VAL, arg2_int: NO_INT_VAL,
+            call_node: call_a.0, enclosing_fn: caller.0, callee_sym: drv_a_read.0,
+            arg0_sym: u32::MAX, arg1_sym: u32::MAX, arg2_sym: u32::MAX,
+            is_indirect: 1, _pad: [0; 7],
+        });
+
+        let shards = vec![b.finish()];
+        let andersen = solve_andersen_points_to(&shards);
+        let linked = link_whole_program(&shards, &AnalysisConfig::default(), &andersen);
+        let ind_edges = &linked.extra_edges.iter().find(|e| e.layer_id == EdgeLayer::IndirectCall.as_u32()).unwrap().edges;
+        assert!(ind_edges.contains(&(call_a.0, fn_a.0)));
+        assert!(!ind_edges.contains(&(call_a.0, fn_b.0)), "must not collide across structs: {:?}", ind_edges);
+    }
+
+    #[test]
+    fn msg_flow_links_struct_msg_type_and_recv_channel_and_arg3() {
+        let mut b = TuShardBuilder::with_capacity("ipc.c", 64, 64);
+        let sp = Span { file_id: 0, start_byte: 0, len: 10 };
+        let tu = b.add_node(NodeKind::TranslationUnit, NodeFlags::IS_DEFINITION, SymbolId::NONE, SymbolId::NONE, sp);
+
+        // Sender sets `msg->type = TCPIP_MSG_INPKT` then calls `sys_mbox_post(&tcpip_mbox, msg)`
+        let sender_sym = b.intern("tcpip_inpkt");
+        let sender = b.add_node(NodeKind::FunctionDecl, NodeFlags::IS_DEFINITION, sender_sym, SymbolId::NONE, sp);
+        let post_sym = b.intern("sys_mbox_post");
+        let post_call = b.add_node(NodeKind::CallExpr, NodeFlags::NONE, post_sym, SymbolId::NONE, sp);
+        let mbox_arg_sym = b.intern("&tcpip_mbox");
+        let msg_sym = b.intern("msg");
+        let type_sym = b.intern("type");
+        let inpkt_sym = b.intern("TCPIP_MSG_INPKT");
+        b.add_edge(EdgeLayer::Ast, tu, sender);
+        b.add_edge(EdgeLayer::Ast, sender, post_call);
+        b.add_ptr_constraint(PtrConstraint {
+            node_id: post_call.0, enclosing_fn: sender.0,
+            lhs_sym: msg_sym.0, rhs_sym: inpkt_sym.0, field_sym: type_sym.0,
+            kind: 6, _pad: [0; 3],
+        });
+        b.add_call_site(CallSiteMeta {
+            arg0_int: NO_INT_VAL, arg1_int: NO_INT_VAL, arg2_int: NO_INT_VAL,
+            call_node: post_call.0, enclosing_fn: sender.0, callee_sym: post_sym.0,
+            arg0_sym: mbox_arg_sym.0, arg1_sym: msg_sym.0, arg2_sym: u32::MAX,
+            is_indirect: 0, _pad: [0; 7],
+        });
+
+        // Receiver calls `sys_mbox_fetch(&tcpip_mbox, &msg)` and switches on `TCPIP_MSG_INPKT`
+        let recv_fn_sym = b.intern("tcpip_thread");
+        let recv_fn = b.add_node(NodeKind::FunctionDecl, NodeFlags::IS_DEFINITION, recv_fn_sym, SymbolId::NONE, sp);
+        let fetch_sym = b.intern("sys_mbox_fetch");
+        let fetch_call = b.add_node(NodeKind::CallExpr, NodeFlags::NONE, fetch_sym, SymbolId::NONE, sp);
+        let case_node = b.add_node(NodeKind::CaseStmt, NodeFlags::NONE, inpkt_sym, SymbolId::NONE, sp);
+        b.add_edge(EdgeLayer::Ast, tu, recv_fn);
+        b.add_edge(EdgeLayer::Ast, recv_fn, fetch_call);
+        b.add_edge(EdgeLayer::Ast, recv_fn, case_node);
+        b.add_call_site(CallSiteMeta {
+            arg0_int: NO_INT_VAL, arg1_int: NO_INT_VAL, arg2_int: NO_INT_VAL,
+            call_node: fetch_call.0, enclosing_fn: recv_fn.0, callee_sym: fetch_sym.0,
+            arg0_sym: mbox_arg_sym.0, arg1_sym: msg_sym.0, arg2_sym: u32::MAX,
+            is_indirect: 0, _pad: [0; 7],
+        });
+        b.add_switch_case(SwitchCaseMeta {
+            case_int: 1, case_node: case_node.0, enclosing_fn: recv_fn.0,
+            cond_sym: type_sym.0, case_sym: inpkt_sym.0,
+        });
+
+        // Also test arg index 3 callback registration (`aeCreateFileEvent(el, fd, mask, my_proc, data)`)
+        let proc_sym = b.intern("my_proc");
+        let proc_fn = b.add_node(NodeKind::FunctionDecl, NodeFlags::IS_DEFINITION, proc_sym, SymbolId::NONE, sp);
+        let ae_sym = b.intern("aeCreateFileEvent");
+        let ae_call = b.add_node(NodeKind::CallExpr, NodeFlags::NONE, ae_sym, SymbolId::NONE, sp);
+        let fd_sym = b.intern("client_fd");
+        b.add_edge(EdgeLayer::Ast, tu, proc_fn);
+        b.add_edge(EdgeLayer::Ast, sender, ae_call);
+        b.add_call_site(CallSiteMeta {
+            arg0_int: NO_INT_VAL, arg1_int: NO_INT_VAL, arg2_int: NO_INT_VAL,
+            call_node: ae_call.0, enclosing_fn: sender.0, callee_sym: ae_sym.0,
+            arg0_sym: u32::MAX, arg1_sym: fd_sym.0, arg2_sym: u32::MAX,
+            is_indirect: 0, _pad: [0; 7],
+        });
+        b.add_call_arg(CallArgMeta {
+            arg_int: NO_INT_VAL, call_node: ae_call.0, arg_node: proc_fn.0,
+            arg_sym: proc_sym.0, arg_index: 3, _pad: [0; 2],
+        });
+
+        let shards = vec![b.finish()];
+        let andersen = solve_andersen_points_to(&shards);
+        let linked = link_whole_program(&shards, &AnalysisConfig::default(), &andersen);
+        assert!(linked.summary.msg_channels >= 1, "expected msg_channel >= 1");
+        assert!(linked.summary.msg_flow_edges >= 2, "expected msg_flow_edges >= 2");
+        let pts_edges = &linked.extra_edges.iter().find(|e| e.layer_id == EdgeLayer::PointsTo.as_u32()).unwrap().edges;
+        assert!(pts_edges.contains(&(ae_call.0, proc_fn.0)), "expected arg3 callback registration PointsTo edge");
     }
 }

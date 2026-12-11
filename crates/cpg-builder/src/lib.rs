@@ -13,5 +13,6 @@ pub use merge::{
 pub use shard::{
     CallArgMeta, CallSiteMeta, FieldLayoutMeta, GlobalAccessMeta, GuardMeta, InitBinding,
     LockEventMeta, PathCondMeta, PtrConstraint, RaiiDtorMeta, SwitchCaseMeta, SymbolUsrMeta,
-    TuShard, TuShardBuilder, TypeLayoutMeta, NO_INT_VAL,
+    SsaBlockMeta, SsaEdgeMeta, SsaFlags, SsaInstMeta, SsaOp, TuShard, TuShardBuilder,
+    TypeLayoutMeta, NO_INT_VAL,
 };

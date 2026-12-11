@@ -504,7 +504,24 @@ pub fn run_ifds_taint(
                     seeds.push((gid, FACT_ANY));
                 }
                 if sink_set.contains(sym_name) {
-                    sinks.push((gid, sym_name.to_string()));
+                    let const_size_sink = s
+                        .call_sites
+                        .iter()
+                        .find(|cs| cs.call_node == gid - base)
+                        .is_some_and(|cs| match sym_name {
+                            "memcpy" | "memmove" | "memset" | "strncpy" | "strncat" | "bcopy" => {
+                                let sz_sym = s.symbol_str(cs.arg2_sym);
+                                cs.arg2_int != cpg_builder::NO_INT_VAL || sz_sym.contains("sizeof")
+                            }
+                            "malloc" | "alloca" => {
+                                let sz_sym = s.symbol_str(cs.arg0_sym);
+                                cs.arg0_int != cpg_builder::NO_INT_VAL || sz_sym.contains("sizeof")
+                            }
+                            _ => false,
+                        });
+                    if !const_size_sink {
+                        sinks.push((gid, sym_name.to_string()));
+                    }
                 }
                 if lib_db.sanitizers.contains(sym_name) {
                     sanitizer_nodes.insert(gid);
@@ -546,6 +563,8 @@ pub fn run_ifds_taint(
         fn_params: &'a FxHashMap<u32, Vec<u32>>,
         fn_returns: &'a FxHashMap<u32, Vec<u32>>,
         sanitizer_nodes: &'a FxHashSet<u32>,
+        v2_bounded_call_args: &'a FxHashSet<(u32, u16)>,
+        v2_bounded_arg_nodes: &'a FxHashSet<u32>,
     }
 
     impl<'a> IfdsProblem<u32> for TaintIfds<'a> {
@@ -594,8 +613,12 @@ pub fn run_ifds_taint(
                 .copied()
                 .filter(|&f| f != u32::MAX)
         }
-        fn normal_flow(&self, _src: u32, dst: u32, d: IfdsFact<u32>) -> Vec<IfdsFact<u32>> {
+        fn normal_flow(&self, src: u32, dst: u32, d: IfdsFact<u32>) -> Vec<IfdsFact<u32>> {
             if self.sanitizer_nodes.contains(&dst) {
+                return Vec::new();
+            }
+            // Block SVFG PositionalCallArg propagation when V2 SSA IR proved the argument non-negative & upper-bounded
+            if self.v2_bounded_arg_nodes.contains(&src) && self.param_index_of_node.contains_key(&dst) {
                 return Vec::new();
             }
             let IfdsFact::Fact(f) = d else {
@@ -646,7 +669,11 @@ pub fn run_ifds_taint(
             if f >= FACT_SYM_BASE {
                 // Match ONLY the exact argument position(s) carrying this variable/access-path symbol!
                 for &(arg_idx, _arg_node, arg_fact) in args {
-                    if arg_fact == f && (arg_idx as usize) < params.len() && (arg_idx as u32) < 1022 {
+                    if arg_fact == f
+                        && (arg_idx as usize) < params.len()
+                        && (arg_idx as u32) < 1022
+                        && !self.v2_bounded_call_args.contains(&(call, arg_idx))
+                    {
                         let pf = IfdsFact::Fact(FACT_PARAM_BASE + arg_idx as u32);
                         if !out.contains(&pf) {
                             out.push(pf);
@@ -657,7 +684,10 @@ pub fn run_ifds_taint(
             if out.is_empty() && f == FACT_ANY {
                 // Expression-level taint flowing into call_node: bind to available param indices (capped at 4)
                 for &(arg_idx, _, _) in args.iter().take(4) {
-                    if (arg_idx as usize) < params.len() && (arg_idx as u32) < 1022 {
+                    if (arg_idx as usize) < params.len()
+                        && (arg_idx as u32) < 1022
+                        && !self.v2_bounded_call_args.contains(&(call, arg_idx))
+                    {
                         let pf = IfdsFact::Fact(FACT_PARAM_BASE + arg_idx as u32);
                         if !out.contains(&pf) {
                             out.push(pf);
@@ -692,6 +722,21 @@ pub fn run_ifds_taint(
         }
     }
 
+    let v2_taint_proofs = if !sinks.is_empty() && shards.iter().any(|s| !s.ssa_blocks.is_empty()) {
+        crate::v2_ai::compute_v2_taint_proofs(shards, None)
+    } else {
+        crate::v2_ai::V2TaintProofs::default()
+    };
+    let mut v2_bounded_arg_nodes: FxHashSet<u32> = FxHashSet::default();
+    for &(call_gid, arg_idx) in &v2_taint_proofs.bounded_call_args {
+        if let Some(args) = call_args_map.get(&call_gid) {
+            for &(idx, arg_node, _) in args {
+                if idx == arg_idx {
+                    v2_bounded_arg_nodes.insert(arg_node);
+                }
+            }
+        }
+    }
     let prob = TaintIfds {
         svfg,
         seeds: &seeds,
@@ -703,6 +748,8 @@ pub fn run_ifds_taint(
         fn_params: &fn_params,
         fn_returns: &fn_returns,
         sanitizer_nodes: &sanitizer_nodes,
+        v2_bounded_call_args: &v2_taint_proofs.bounded_call_args,
+        v2_bounded_arg_nodes: &v2_bounded_arg_nodes,
     };
 
     let sol = solve_ifds(&prob, 200_000);
@@ -717,14 +764,14 @@ pub fn run_ifds_taint(
             "printf" | "vprintf" | "syslog" => Some(0),
             "fprintf" | "sprintf" | "vsprintf" | "vfprintf" => Some(1),
             "snprintf" | "vsnprintf" => Some(2),
-            "malloc" | "alloca" => Some(0),
+            "malloc" | "calloc" | "alloca" => Some(0),
             "realloc" => Some(1),
             _ => None,
         }
     };
     let mut traces = Vec::new();
     for (sink_nid, sink_name) in sinks {
-        if sink_name == "free" {
+        if sink_name == "free" || v2_taint_proofs.safe_sinks.contains(&sink_nid) {
             continue;
         }
         if let Some(fs) = sol.reachable_facts.get(&sink_nid) {

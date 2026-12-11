@@ -1,0 +1,3882 @@
+//! V2 Reduced-Product Abstract Interpretation Engine over Unified SSA IR.
+//!
+//! Combines in a single fixpoint over `clang::CFG::buildCFG`-lowered 3-address SSA IR:
+//! 1. Numerical Interval domain `[lo, hi]` with widening/narrowing and signed/unsigned transfer functions
+//! 2. Disjunctive Non-Zero exclusion (`[lo, hi] \ {0}`) for `x != 0`, `a | 1`, `n + 1`
+//! 3. Lightweight Relational Difference Constraints (`x - y <= c`, `a > b => a - b >= 1`)
+//! 4. Field-Sensitive Symbolic Heap (`Null` / `NonNull` / `MaybeNull` / `Top`)
+//! 5. Bottom-up Relational Interprocedural Summaries (`ret == 0 => *out != NULL`, `return_interval`)
+//! 6. Whole-program Co-Inductive GFP invariants (`nonzero_invariants`, `nonnull_field_invariants`)
+
+use crate::smt_z3::Interval;
+use crate::summary::FunctionSummaries;
+use cpg_builder::{SsaBlockMeta, SsaEdgeMeta, SsaFlags, SsaInstMeta, SsaOp, TuShard, NO_INT_VAL};
+use rustc_hash::{FxHashMap, FxHashSet};
+
+const MIN_B: i64 = i64::MIN / 4;
+const MAX_B: i64 = i64::MAX / 4;
+const SYM_NONE: u32 = u32::MAX;
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum V2Verdict {
+    /// Mathematically proven safe on all reachable CFG paths.
+    MustSafe,
+    /// Mathematically proven buggy (divisor == 0 or pointer == NULL) on a reachable path.
+    MustBug,
+    /// Reachable path may be unsafe (neither proven safe nor proven always-buggy).
+    MayBug,
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum PtrNullness {
+    Bottom,
+    Null,
+    NonNull,
+    MaybeNull,
+    Top,
+}
+
+impl PtrNullness {
+    #[inline]
+    pub fn join(self, other: Self) -> Self {
+        use PtrNullness::*;
+        match (self, other) {
+            (Bottom, x) | (x, Bottom) => x,
+            (Null, Null) => Null,
+            (NonNull, NonNull) => NonNull,
+            (Null, NonNull) | (NonNull, Null) | (MaybeNull, Null) | (Null, MaybeNull)
+            | (MaybeNull, NonNull) | (NonNull, MaybeNull) | (MaybeNull, MaybeNull) => MaybeNull,
+            (Top, _) | (_, Top) => Top,
+        }
+    }
+}
+
+/// V2 Symbolic Heap Ownership & Lifetime Lattice for UAF and Double-Free.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum HeapState {
+    Bottom,
+    Live,
+    Freed,
+    MaybeFreed,
+}
+
+impl HeapState {
+    #[inline]
+    pub fn join(self, other: Self) -> Self {
+        use HeapState::*;
+        match (self, other) {
+            (Bottom, x) | (x, Bottom) => x,
+            (Live, Live) => Live,
+            (Freed, Freed) => Freed,
+            (Live, Freed) | (Freed, Live) | (MaybeFreed, _) | (_, MaybeFreed) => MaybeFreed,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct AbstractVal {
+    pub iv: Interval,
+    pub nonzero: bool,
+    pub ptr: PtrNullness,
+}
+
+impl AbstractVal {
+    pub const TOP: Self = Self {
+        iv: Interval { lo: MIN_B, hi: MAX_B },
+        nonzero: false,
+        ptr: PtrNullness::Top,
+    };
+
+    pub const BOTTOM: Self = Self {
+        iv: Interval { lo: 1, hi: 0 },
+        nonzero: false,
+        ptr: PtrNullness::Bottom,
+    };
+
+    pub fn from_const(c: i64) -> Self {
+        let clamped = c.clamp(MIN_B, MAX_B);
+        let mut v = Self {
+            iv: Interval { lo: clamped, hi: clamped },
+            nonzero: c != 0,
+            ptr: if c == 0 { PtrNullness::Null } else { PtrNullness::NonNull },
+        };
+        v.reduce();
+        v
+    }
+
+    pub fn from_interval(lo: i64, hi: i64) -> Self {
+        let mut v = Self {
+            iv: Interval { lo: lo.clamp(MIN_B, MAX_B), hi: hi.clamp(MIN_B, MAX_B) },
+            nonzero: false,
+            ptr: PtrNullness::Top,
+        };
+        v.reduce();
+        v
+    }
+
+    pub fn nonnull_ptr() -> Self {
+        Self {
+            iv: Interval { lo: MIN_B, hi: MAX_B },
+            nonzero: true,
+            ptr: PtrNullness::NonNull,
+        }
+    }
+
+    pub fn null_ptr() -> Self {
+        Self {
+            iv: Interval { lo: 0, hi: 0 },
+            nonzero: false,
+            ptr: PtrNullness::Null,
+        }
+    }
+
+    pub fn maybe_null_ptr() -> Self {
+        Self {
+            iv: Interval { lo: MIN_B, hi: MAX_B },
+            nonzero: false,
+            ptr: PtrNullness::MaybeNull,
+        }
+    }
+
+    pub fn unsigned_top() -> Self {
+        Self {
+            iv: Interval { lo: 0, hi: MAX_B },
+            nonzero: false,
+            ptr: PtrNullness::Top,
+        }
+    }
+
+    #[inline]
+    pub fn is_bottom(&self) -> bool {
+        self.iv.lo > self.iv.hi || self.ptr == PtrNullness::Bottom
+    }
+
+    /// Reduced-product mutual tightening between `iv`, `nonzero`, and `ptr`.
+    pub fn reduce(&mut self) {
+        if self.iv.lo > self.iv.hi || self.ptr == PtrNullness::Bottom {
+            *self = Self::BOTTOM;
+            return;
+        }
+        if self.ptr == PtrNullness::Null {
+            if self.nonzero || self.iv.lo > 0 || self.iv.hi < 0 {
+                *self = Self::BOTTOM;
+                return;
+            }
+            self.iv = Interval { lo: 0, hi: 0 };
+            return;
+        }
+        if self.ptr == PtrNullness::NonNull {
+            self.nonzero = true;
+        }
+        if self.iv.lo > 0 || self.iv.hi < 0 {
+            self.nonzero = true;
+            if matches!(self.ptr, PtrNullness::Top | PtrNullness::MaybeNull) {
+                self.ptr = PtrNullness::NonNull;
+            }
+        }
+        if self.iv.lo == 0 && self.iv.hi == 0 {
+            if self.nonzero {
+                *self = Self::BOTTOM;
+                return;
+            }
+            if matches!(self.ptr, PtrNullness::Top | PtrNullness::MaybeNull) {
+                self.ptr = PtrNullness::Null;
+            }
+            return;
+        }
+        if self.nonzero {
+            if self.iv.lo == 0 {
+                self.iv.lo = 1;
+            }
+            if self.iv.hi == 0 {
+                self.iv.hi = -1;
+            }
+            if self.iv.lo > self.iv.hi {
+                *self = Self::BOTTOM;
+                return;
+            }
+            if matches!(self.ptr, PtrNullness::Top | PtrNullness::MaybeNull) {
+                self.ptr = PtrNullness::NonNull;
+            }
+        }
+    }
+
+    #[inline]
+    pub fn is_proven_nonzero(&self) -> bool {
+        !self.is_bottom() && (self.nonzero || self.iv.lo > 0 || self.iv.hi < 0 || self.ptr == PtrNullness::NonNull)
+    }
+
+    #[inline]
+    pub fn is_proven_zero(&self) -> bool {
+        !self.is_bottom() && ((self.iv.lo == 0 && self.iv.hi == 0) || self.ptr == PtrNullness::Null)
+    }
+
+    #[inline]
+    pub fn is_proven_nonnull(&self) -> bool {
+        !self.is_bottom() && (self.ptr == PtrNullness::NonNull || self.nonzero || self.iv.lo > 0 || self.iv.hi < 0)
+    }
+
+    #[inline]
+    pub fn is_proven_null(&self) -> bool {
+        !self.is_bottom() && (self.ptr == PtrNullness::Null || (self.iv.lo == 0 && self.iv.hi == 0))
+    }
+
+    pub fn join(self, other: Self) -> Self {
+        if self.is_bottom() {
+            return other;
+        }
+        if other.is_bottom() {
+            return self;
+        }
+        let mut r = Self {
+            iv: Interval {
+                lo: self.iv.lo.min(other.iv.lo),
+                hi: self.iv.hi.max(other.iv.hi),
+            },
+            nonzero: self.nonzero && other.nonzero,
+            ptr: self.ptr.join(other.ptr),
+        };
+        r.reduce();
+        r
+    }
+
+    pub fn widen(self, next: Self) -> Self {
+        if self.is_bottom() {
+            return next;
+        }
+        if next.is_bottom() {
+            return self;
+        }
+        let mut r = Self {
+            iv: Interval {
+                lo: if next.iv.lo < self.iv.lo { MIN_B } else { self.iv.lo },
+                hi: if next.iv.hi > self.iv.hi { MAX_B } else { self.iv.hi },
+            },
+            nonzero: self.nonzero && next.nonzero,
+            ptr: self.ptr.join(next.ptr),
+        };
+        r.reduce();
+        r
+    }
+}
+
+#[derive(Clone, Debug)]
+enum ValOrigin {
+    Var(String),
+    Field { base_var: Option<String>, field_key: String },
+    Cmp { op: u8, lhs: u32, rhs: u32 },
+    LogNot(u32),
+    LogAnd(u32, u32),
+    LogOr(u32, u32),
+    Sum(u32, u32),
+    Mul(u32, u32),
+    EmptyCall(String),
+    CallRet { callee: String, out_args: Vec<(u16, String, Option<AbstractVal>)> },
+}
+
+#[derive(Clone, Debug)]
+struct AbstractState {
+    is_bottom: bool,
+    vars: FxHashMap<String, AbstractVal>,
+    fields: FxHashMap<String, AbstractVal>,
+    vals: FxHashMap<u32, AbstractVal>,
+    origins: FxHashMap<u32, ValOrigin>,
+    /// Lightweight relational difference constraints: `(x, y) -> c` means `x - y <= c`.
+    diffs: FxHashMap<(String, String), i64>,
+    /// Pending call arguments collected before `SsaOp::Call`: `call_dst -> [(arg_idx, out_var_name)]`
+    pending_call_out_args: FxHashMap<u32, Vec<(u16, String)>>,
+    /// Pending call argument SSA values: `call_dst -> [(arg_idx, arg_val)]`
+    pending_call_arg_vals: FxHashMap<u32, Vec<(u16, u32)>>,
+    /// Maps a local return-code variable (e.g. `int rc = init(&p);`) to `(callee, out_args)`.
+    var_call_rets: FxHashMap<String, (String, Vec<(u16, String, Option<AbstractVal>)>)>,
+    /// Lightweight Trace Partitioning: `flag_var != 0 => { var -> refined AbstractVal }`.
+    flag_implies: FxHashMap<String, FxHashMap<String, AbstractVal>>,
+    /// Local pointer variables freshly zero-initialized by `calloc`-like allocators (soundness guard for field invariants).
+    zero_inited_vars: FxHashSet<String>,
+    /// Per-block GVN symbolic expression keys for matching repeated subexpressions in `MAX(expr, k)` macros.
+    expr_keys: FxHashMap<u32, String>,
+    /// V2 Symbolic Heap lifetime per variable (missing = Live).
+    heap_vars: FxHashMap<String, HeapState>,
+    /// V2 Symbolic Heap lifetime per struct field `base::field` (missing = Live).
+    heap_fields: FxHashMap<String, HeapState>,
+    /// Pointer alias links `q -> p` (from `q = p;`), broken by reassignment or `p != q` guard.
+    ptr_alias: FxHashMap<String, String>,
+    /// Allocated buffer capacity origin key per pointer variable (`v:p -> origin_key(size)`).
+    ptr_alloc_size: FxHashMap<String, String>,
+    /// Per-block SSA value -> allocated buffer capacity origin key.
+    val_alloc_size: FxHashMap<u32, String>,
+    ptr_alloc_exact_cap: FxHashMap<String, (String, i64)>,
+    val_alloc_exact_cap: FxHashMap<u32, (String, i64)>,
+    /// Octagon sum lower-bound constraints: canonical `(min(a,b), max(a,b)) -> c` meaning `a + b >= c`.
+    sum_lb: FxHashMap<(String, String), i64>,
+    /// Dominating dereference expression keys proven non-null (invalidated on store/unknown call, intersected on join).
+    nonnull_exprs: FxHashSet<String>,
+    /// Constant element capacity of local stack arrays (`arr -> N` from `T arr[N]`).
+    array_caps: FxHashMap<String, i64>,
+    /// Per-block SSA value -> constant element capacity.
+    val_array_cap: FxHashMap<u32, i64>,
+    /// Per-block SSA values produced by `sizeof(...)` for unwrapping `malloc(n * sizeof(T))`.
+    val_is_sizeof: FxHashSet<u32>,
+}
+
+impl AbstractState {
+    fn top() -> Self {
+        Self {
+            is_bottom: false,
+            vars: FxHashMap::default(),
+            fields: FxHashMap::default(),
+            vals: FxHashMap::default(),
+            origins: FxHashMap::default(),
+            diffs: FxHashMap::default(),
+            pending_call_out_args: FxHashMap::default(),
+            pending_call_arg_vals: FxHashMap::default(),
+            var_call_rets: FxHashMap::default(),
+            flag_implies: FxHashMap::default(),
+            zero_inited_vars: FxHashSet::default(),
+            expr_keys: FxHashMap::default(),
+            heap_vars: FxHashMap::default(),
+            heap_fields: FxHashMap::default(),
+            ptr_alias: FxHashMap::default(),
+            ptr_alloc_size: FxHashMap::default(),
+            val_alloc_size: FxHashMap::default(),
+            ptr_alloc_exact_cap: FxHashMap::default(),
+            val_alloc_exact_cap: FxHashMap::default(),
+            sum_lb: FxHashMap::default(),
+            nonnull_exprs: FxHashSet::default(),
+            array_caps: FxHashMap::default(),
+            val_array_cap: FxHashMap::default(),
+            val_is_sizeof: FxHashSet::default(),
+        }
+    }
+
+    fn get_val(&self, v: u32) -> AbstractVal {
+        if v == SYM_NONE {
+            return AbstractVal::TOP;
+        }
+        self.vals.get(&v).copied().unwrap_or(AbstractVal::TOP)
+    }
+
+    fn kill_diffs_for(&mut self, var: &str) {
+        self.diffs.retain(|(a, b), _| a != var && b != var);
+        self.sum_lb.retain(|(a, b), _| a != var && b != var);
+    }
+
+    fn add_sum_lb(&mut self, a: &str, b: &str, c: i64) {
+        if a == b || self.sum_lb.len() > 32 {
+            return;
+        }
+        let key = if a <= b {
+            (a.to_string(), b.to_string())
+        } else {
+            (b.to_string(), a.to_string())
+        };
+        let e = self.sum_lb.entry(key).or_insert(c);
+        if c > *e {
+            *e = c;
+        }
+    }
+
+    fn get_sum_lb(&self, a: &str, b: &str) -> Option<i64> {
+        let key = if a <= b {
+            (a.to_string(), b.to_string())
+        } else {
+            (b.to_string(), a.to_string())
+        };
+        self.sum_lb.get(&key).copied()
+    }
+
+    fn add_diff(&mut self, a: &str, b: &str, c: i64) {
+        if a == b {
+            if c < 0 {
+                self.is_bottom = true;
+            }
+            return;
+        }
+        if self.diffs.len() > 64 {
+            return;
+        }
+        let key = (a.to_string(), b.to_string());
+        let entry = self.diffs.entry(key).or_insert(c);
+        if c < *entry {
+            *entry = c;
+        }
+        // Check direct 2-cycle contradiction: `a - b <= c1` and `b - a <= c2` with `c1 + c2 < 0`
+        if let Some(&rev) = self.diffs.get(&(b.to_string(), a.to_string())) {
+            if c.saturating_add(rev) < 0 {
+                self.is_bottom = true;
+                return;
+            }
+        }
+        // 1-hop transitive difference closure: (x - a <= c1) & (a - b <= c) => (x - b <= c1 + c)
+        // and (a - b <= c) & (b - y <= c2) => (a - y <= c + c2)
+        if self.diffs.len() <= 48 {
+            let mut derived: Vec<(String, String, i64)> = Vec::new();
+            for ((u, v), &w) in &self.diffs {
+                if v == a && u != b {
+                    derived.push((u.clone(), b.to_string(), w.saturating_add(c).clamp(MIN_B, MAX_B)));
+                } else if u == b && v != a {
+                    derived.push((a.to_string(), v.clone(), c.saturating_add(w).clamp(MIN_B, MAX_B)));
+                }
+            }
+            for (u, v, w) in derived {
+                if self.diffs.len() > 64 {
+                    break;
+                }
+                if let Some(&rev) = self.diffs.get(&(v.clone(), u.clone())) {
+                    if w.saturating_add(rev) < 0 {
+                        self.is_bottom = true;
+                        return;
+                    }
+                }
+                let e = self.diffs.entry((u, v)).or_insert(w);
+                if w < *e {
+                    *e = w;
+                }
+            }
+        }
+    }
+
+    fn set_var(&mut self, name: &str, mut val: AbstractVal) {
+        val.reduce();
+        if val.is_bottom() {
+            self.is_bottom = true;
+            return;
+        }
+        let prev = self.vars.get(name).copied();
+        self.kill_diffs_for(name);
+        self.var_call_rets.remove(name);
+        // Invalidate any implication whose target variable is overwritten
+        for imp_map in self.flag_implies.values_mut() {
+            imp_map.remove(name);
+        }
+        // If a zero-initialized flag is set to a non-zero constant, capture currently refined vars as correlated implications
+        if prev.map_or(false, |p| p.is_proven_zero()) && val.is_proven_nonzero() && self.flag_implies.len() < 8 {
+            let mut snap = FxHashMap::default();
+            for (vk, &vv) in &self.vars {
+                if vk != name && (vv.is_proven_nonzero() || vv.is_proven_nonnull()) {
+                    snap.insert(vk.clone(), vv);
+                    if snap.len() >= 8 { break; }
+                }
+            }
+            if !snap.is_empty() {
+                self.flag_implies.insert(name.to_string(), snap);
+            }
+        } else {
+            self.flag_implies.remove(name);
+        }
+        self.vars.insert(name.to_string(), val);
+    }
+
+    fn refine_var(&mut self, name: &str, refine_fn: impl FnOnce(&mut AbstractVal)) {
+        if self.is_bottom {
+            return;
+        }
+        let mut cur = self.vars.get(name).copied().unwrap_or(AbstractVal::TOP);
+        refine_fn(&mut cur);
+        cur.reduce();
+        if cur.is_bottom() {
+            self.is_bottom = true;
+            return;
+        }
+        self.vars.insert(name.to_string(), cur);
+    }
+
+    fn refine_field(&mut self, fkey: &str, refine_fn: impl FnOnce(&mut AbstractVal)) {
+        if self.is_bottom {
+            return;
+        }
+        let mut cur = self.fields.get(fkey).copied().unwrap_or(AbstractVal::TOP);
+        refine_fn(&mut cur);
+        cur.reduce();
+        if cur.is_bottom() {
+            self.is_bottom = true;
+            return;
+        }
+        self.fields.insert(fkey.to_string(), cur);
+    }
+
+    fn get_heap_var(&self, v: &str) -> HeapState {
+        self.heap_vars.get(v).copied().unwrap_or(HeapState::Live)
+    }
+
+    fn get_heap_field(&self, fk: &str) -> HeapState {
+        self.heap_fields.get(fk).copied().unwrap_or(HeapState::Live)
+    }
+
+    fn set_heap_live(&mut self, key: &str, is_field: bool) {
+        if is_field {
+            self.heap_fields.remove(key);
+        } else {
+            self.heap_vars.remove(key);
+            self.ptr_alias.remove(key);
+            self.ptr_alias.retain(|_, target| target != key);
+        }
+    }
+
+    fn break_alias_pair(&mut self, a: &str, b: &str) {
+        if self.ptr_alias.get(a).map(|s| s.as_str()) == Some(b) {
+            self.ptr_alias.remove(a);
+        }
+        if self.ptr_alias.get(b).map(|s| s.as_str()) == Some(a) {
+            self.ptr_alias.remove(b);
+        }
+    }
+
+    fn mark_heap_freed(&mut self, key: &str, is_field: bool) {
+        if is_field {
+            self.heap_fields.insert(key.to_string(), HeapState::Freed);
+        } else {
+            // Collect connected alias group (1-hop both directions)
+            let mut group: Vec<String> = vec![key.to_string()];
+            if let Some(t) = self.ptr_alias.get(key).cloned() {
+                group.push(t);
+            }
+            let base_set: Vec<String> = group.clone();
+            for (k, v) in &self.ptr_alias {
+                if base_set.iter().any(|b| b == v || b == k) {
+                    if !group.contains(k) { group.push(k.clone()); }
+                    if !group.contains(v) { group.push(v.clone()); }
+                }
+            }
+            for g in group {
+                self.heap_vars.insert(g, HeapState::Freed);
+            }
+        }
+    }
+
+    fn join_from(&mut self, other: &Self, widen: bool) -> bool {
+        if other.is_bottom {
+            return false;
+        }
+        if self.is_bottom {
+            *self = other.clone();
+            return true;
+        }
+        let mut changed = false;
+        // Octagon Relational Join Synthesis: if `self` has `a >= 1 && b >= 0` and `other` has `b >= 1 && a >= 0`,
+        // then `a + b >= 1` holds soundly across both incoming CFG paths (e.g., short-circuited `if (a == 0 && b == 0) return;`).
+        let mut synth_sum_lbs: Vec<(String, String, i64)> = Vec::new();
+        if !widen && self.vars.len() <= 24 && other.vars.len() <= 24 {
+            let mut pos_in_self: Vec<(&str, i64)> = Vec::new();
+            let mut pos_in_other: Vec<(&str, i64)> = Vec::new();
+            for (k, v1) in &self.vars {
+                if let Some(v2) = other.vars.get(k) {
+                    if v1.iv.lo >= 1 && v2.iv.lo >= 0 && v2.iv.lo == 0 {
+                        pos_in_self.push((k.as_str(), v1.iv.lo));
+                    } else if v2.iv.lo >= 1 && v1.iv.lo >= 0 && v1.iv.lo == 0 {
+                        pos_in_other.push((k.as_str(), v2.iv.lo));
+                    }
+                }
+            }
+            for &(ka, la) in &pos_in_self {
+                for &(kb, lb) in &pos_in_other {
+                    if ka != kb && synth_sum_lbs.len() < 16 {
+                        let key = if ka <= kb {
+                            (ka.to_string(), kb.to_string())
+                        } else {
+                            (kb.to_string(), ka.to_string())
+                        };
+                        synth_sum_lbs.push((key.0, key.1, la.min(lb)));
+                    }
+                }
+            }
+        }
+
+        let mut new_implies = FxHashMap::default();
+        let imp_keys: Vec<String> = self.flag_implies.keys().chain(other.flag_implies.keys()).cloned().collect::<FxHashSet<_>>().into_iter().collect();
+        for fk in imp_keys {
+            match (self.flag_implies.get(&fk), other.flag_implies.get(&fk)) {
+                (Some(m1), Some(m2)) => {
+                    let mut merged = FxHashMap::default();
+                    for (vk, &v1) in m1 {
+                        if let Some(&v2) = m2.get(vk) {
+                            let j = v1.join(v2);
+                            if j.is_proven_nonzero() || j.is_proven_nonnull() {
+                                merged.insert(vk.clone(), j);
+                            }
+                        }
+                    }
+                    if !merged.is_empty() { new_implies.insert(fk, merged); }
+                }
+                (Some(m1), None) => {
+                    if other.vars.get(&fk).map_or(false, |v| v.is_proven_zero()) {
+                        new_implies.insert(fk, m1.clone());
+                    } else {
+                        let mut merged = FxHashMap::default();
+                        for (vk, &v1) in m1 {
+                            if let Some(&vo) = other.vars.get(vk) {
+                                let j = v1.join(vo);
+                                if j.is_proven_nonzero() || j.is_proven_nonnull() {
+                                    merged.insert(vk.clone(), j);
+                                }
+                            }
+                        }
+                        if !merged.is_empty() { new_implies.insert(fk, merged); }
+                    }
+                }
+                (None, Some(m2)) => {
+                    if self.vars.get(&fk).map_or(false, |v| v.is_proven_zero()) {
+                        new_implies.insert(fk, m2.clone());
+                    } else {
+                        let mut merged = FxHashMap::default();
+                        for (vk, &v2) in m2 {
+                            if let Some(&vs) = self.vars.get(vk) {
+                                let j = vs.join(v2);
+                                if j.is_proven_nonzero() || j.is_proven_nonnull() {
+                                    merged.insert(vk.clone(), j);
+                                }
+                            }
+                        }
+                        if !merged.is_empty() { new_implies.insert(fk, merged); }
+                    }
+                }
+                (None, None) => {}
+            }
+        }
+        // Correlated Guard-Pointer Join Synthesis:
+        // If `flag == 0` on one incoming path and `flag != 0 && p != NULL` on the other,
+        // synthesize `flag != 0 => p != NULL` soundly across the join!
+        if !widen && self.vars.len() <= 32 && other.vars.len() <= 32 && new_implies.len() < 12 {
+            for (fk, v1) in &self.vars {
+                if new_implies.len() >= 12 { break; }
+                let Some(v2) = other.vars.get(fk) else { continue; };
+                if v1.is_proven_zero() && v2.is_proven_nonzero() {
+                    let entry = new_implies.entry(fk.clone()).or_insert_with(FxHashMap::default);
+                    for (vk, &vo) in &other.vars {
+                        if vk == fk || entry.len() >= 16 { continue; }
+                        if vo.is_proven_nonnull() && !self.vars.get(vk).map_or(false, |vs| vs.is_proven_nonnull()) {
+                            entry.entry(vk.clone()).or_insert(vo);
+                        }
+                    }
+                    if entry.is_empty() { new_implies.remove(fk); }
+                } else if v2.is_proven_zero() && v1.is_proven_nonzero() {
+                    let entry = new_implies.entry(fk.clone()).or_insert_with(FxHashMap::default);
+                    for (vk, &vs) in &self.vars {
+                        if vk == fk || entry.len() >= 16 { continue; }
+                        if vs.is_proven_nonnull() && !other.vars.get(vk).map_or(false, |vo| vo.is_proven_nonnull()) {
+                            entry.entry(vk.clone()).or_insert(vs);
+                        }
+                    }
+                    if entry.is_empty() { new_implies.remove(fk); }
+                }
+            }
+        }
+        if new_implies != self.flag_implies {
+            self.flag_implies = new_implies;
+            if !widen { changed = true; }
+        }
+
+        // Vars: keys missing in one side default to TOP
+        let all_var_keys: Vec<String> = self
+            .vars
+            .keys()
+            .chain(other.vars.keys())
+            .cloned()
+            .collect::<FxHashSet<_>>()
+            .into_iter()
+            .collect();
+        for k in all_var_keys {
+            let a = self.vars.get(&k).copied().unwrap_or(AbstractVal::TOP);
+            let b = other.vars.get(&k).copied().unwrap_or(AbstractVal::TOP);
+            let merged = if widen { a.widen(b) } else { a.join(b) };
+            if merged != a {
+                if merged == AbstractVal::TOP {
+                    self.vars.remove(&k);
+                } else {
+                    self.vars.insert(k, merged);
+                }
+                changed = true;
+            }
+        }
+
+        for z in &other.zero_inited_vars {
+            if self.zero_inited_vars.insert(z.clone()) && !widen {
+                changed = true;
+            }
+        }
+
+        // Fields
+        let all_field_keys: Vec<String> = self
+            .fields
+            .keys()
+            .chain(other.fields.keys())
+            .cloned()
+            .collect::<FxHashSet<_>>()
+            .into_iter()
+            .collect();
+        for k in all_field_keys {
+            let a = self.fields.get(&k).copied().unwrap_or(AbstractVal::TOP);
+            let b = other.fields.get(&k).copied().unwrap_or(AbstractVal::TOP);
+            let merged = if widen { a.widen(b) } else { a.join(b) };
+            if merged != a {
+                if merged == AbstractVal::TOP {
+                    self.fields.remove(&k);
+                } else {
+                    self.fields.insert(k, merged);
+                }
+                changed = true;
+            }
+        }
+
+        // Relational diffs: keep only constraints present on both sides with max bound
+        let prev_diffs_len = self.diffs.len();
+        let mut new_diffs = FxHashMap::default();
+        for (k, &c1) in &self.diffs {
+            if let Some(&c2) = other.diffs.get(k) {
+                let mc = if widen && c2 > c1 { continue } else { c1.max(c2) };
+                if mc != c1 {
+                    changed = true;
+                }
+                new_diffs.insert(k.clone(), mc);
+            }
+        }
+        if new_diffs.len() != prev_diffs_len {
+            changed = true;
+        }
+        self.diffs = new_diffs;
+        self.var_call_rets.retain(|k, v| other.var_call_rets.get(k) == Some(v));
+
+        // Join V2 Symbolic Heap lifetime states (missing = Live)
+        let all_hvars: FxHashSet<String> = self
+            .heap_vars
+            .keys()
+            .chain(other.heap_vars.keys())
+            .cloned()
+            .collect();
+        for k in all_hvars {
+            let a = self.get_heap_var(&k);
+            let b = other.get_heap_var(&k);
+            let merged = a.join(b);
+            if merged != a {
+                if merged == HeapState::Live {
+                    self.heap_vars.remove(&k);
+                } else {
+                    self.heap_vars.insert(k, merged);
+                }
+                changed = true;
+            }
+        }
+        let all_hfields: FxHashSet<String> = self
+            .heap_fields
+            .keys()
+            .chain(other.heap_fields.keys())
+            .cloned()
+            .collect();
+        for k in all_hfields {
+            let a = self.get_heap_field(&k);
+            let b = other.get_heap_field(&k);
+            let merged = a.join(b);
+            if merged != a {
+                if merged == HeapState::Live {
+                    self.heap_fields.remove(&k);
+                } else {
+                    self.heap_fields.insert(k, merged);
+                }
+                changed = true;
+            }
+        }
+        for (k, v) in &other.ptr_alias {
+            if !self.ptr_alias.contains_key(k) {
+                self.ptr_alias.insert(k.clone(), v.clone());
+                if !widen {
+                    changed = true;
+                }
+            }
+        }
+        let prev_pas = self.ptr_alloc_size.len();
+        self.ptr_alloc_size.retain(|k, v| other.ptr_alloc_size.get(k) == Some(v));
+        self.ptr_alloc_exact_cap.retain(|k, v| other.ptr_alloc_exact_cap.get(k) == Some(v));
+        if self.ptr_alloc_size.len() != prev_pas && !widen {
+            changed = true;
+        }
+        let prev_nne = self.nonnull_exprs.len();
+        self.nonnull_exprs.retain(|k| other.nonnull_exprs.contains(k));
+        if self.nonnull_exprs.len() != prev_nne && !widen {
+            changed = true;
+        }
+        let prev_ac = self.array_caps.len();
+        self.array_caps.retain(|k, v| other.array_caps.get(k) == Some(v));
+        if self.array_caps.len() != prev_ac && !widen {
+            changed = true;
+        }
+        let mut next_slb: FxHashMap<(String, String), i64> = FxHashMap::default();
+        for (k, &c1) in &self.sum_lb {
+            if let Some(&c2) = other.sum_lb.get(k) {
+                let m = c1.min(c2);
+                if m > MIN_B {
+                    next_slb.insert(k.clone(), m);
+                }
+            }
+        }
+        for (a, b, c) in synth_sum_lbs {
+            let e = next_slb.entry((a, b)).or_insert(c);
+            if c > *e {
+                *e = c;
+            }
+        }
+        if next_slb != self.sum_lb {
+            self.sum_lb = next_slb;
+            if !widen {
+                changed = true;
+            }
+        }
+
+        changed
+    }
+}
+
+/// Whole-program bottom-up relational summaries inferred directly from V2 SSA IR.
+#[derive(Clone, Debug, Default)]
+pub struct V2RelationalSummaries {
+    /// `callee -> set of arg indices` guaranteed NonNull when callee returns `0`.
+    pub ret_zero_nonnull_outs: FxHashMap<String, FxHashSet<u16>>,
+    /// `callee -> set of arg indices` guaranteed NonNull when callee returns `!= 0`.
+    pub ret_nonzero_nonnull_outs: FxHashMap<String, FxHashSet<u16>>,
+    /// `callee -> set of arg indices` guaranteed UNMODIFIED when callee returns `!= 0`.
+    pub ret_nonzero_unchanged_outs: FxHashMap<String, FxHashSet<u16>>,
+    /// `callee -> set of arg indices` guaranteed UNMODIFIED when callee returns `0`.
+    pub ret_zero_unchanged_outs: FxHashMap<String, FxHashSet<u16>>,
+    /// `callee -> joined return AbstractVal` across all reachable return statements.
+    pub return_vals: FxHashMap<String, AbstractVal>,
+    /// Interprocedural Mod/Ref: `callee -> Some(modified_field_keys)` or `None` (unknown/may modify any field).
+    pub fn_mod_fields: FxHashMap<String, Option<FxHashSet<String>>>,
+    /// Top-down joined argument values for TU-local `static` functions: `(tu_name, fn_name, param_idx) -> AbstractVal`.
+    pub static_param_vals: FxHashMap<(String, String, u16), AbstractVal>,
+    /// Whole-program joined interval invariants from all reachable `FieldStore` and global `Store` writes.
+    pub field_invariants: FxHashMap<String, AbstractVal>,
+    /// Bottom-up V2-inferred noreturn functions (every CFG exit is unreachable / Bottom).
+    pub v2_noreturn_fns: FxHashSet<String>,
+    /// Bottom-up V2-inferred interprocedural heap ownership transfer: `callee -> arg indices unconditionally freed`.
+    pub frees_arg: FxHashMap<String, FxHashSet<u16>>,
+}
+
+/// Result of V2 abstract interpretation on a single function.
+#[derive(Clone, Debug, Default)]
+pub struct V2FunctionVerdicts {
+    pub has_ssa_ir: bool,
+    pub div_verdicts: FxHashMap<u32, V2Verdict>,
+    pub null_verdicts: FxHashMap<u32, V2Verdict>,
+    pub uaf_verdicts: FxHashMap<u32, V2Verdict>,
+    pub df_verdicts: FxHashMap<u32, V2Verdict>,
+    pub oob_verdicts: FxHashMap<u32, V2Verdict>,
+    /// Call sites (`cpg_node`) of size-bounded memory/alloc sinks proven upper-bounded by V2 SSA IR.
+    pub taint_safe_calls: FxHashSet<u32>,
+    /// Call arguments `(cpg_node, arg_idx)` proven non-negative & upper-bounded by V2 SSA IR (1-CFA taint bounds).
+    pub taint_bounded_call_args: FxHashSet<(u32, u16)>,
+    /// True iff no CFG exit block is reachable (all paths terminate in noreturn/bottom).
+    pub all_exits_unreachable: bool,
+    /// Variables unconditionally in `HeapState::Freed` across all reachable CFG exits.
+    pub freed_vars_at_exit: FxHashSet<String>,
+}
+
+/// Whole-program V2 SSA IR taint-bounds proofs for IFDS context-sensitive taint analysis.
+#[derive(Clone, Debug, Default)]
+pub struct V2TaintProofs {
+    pub safe_sinks: FxHashSet<u32>,
+    pub bounded_call_args: FxHashSet<(u32, u16)>,
+}
+
+fn eval_binop(op: u8, a: AbstractVal, b: AbstractVal, is_unsigned: bool) -> AbstractVal {
+    if a.is_bottom() || b.is_bottom() {
+        return AbstractVal::BOTTOM;
+    }
+    let mut res = match op {
+        x if x == SsaOp::Add as u8 => {
+            let lo = a.iv.lo.saturating_add(b.iv.lo).clamp(MIN_B, MAX_B);
+            let hi = a.iv.hi.saturating_add(b.iv.hi).clamp(MIN_B, MAX_B);
+            AbstractVal::from_interval(lo, hi)
+        }
+        x if x == SsaOp::Sub as u8 => {
+            let lo = a.iv.lo.saturating_sub(b.iv.hi).clamp(MIN_B, MAX_B);
+            let hi = a.iv.hi.saturating_sub(b.iv.lo).clamp(MIN_B, MAX_B);
+            AbstractVal::from_interval(lo, hi)
+        }
+        x if x == SsaOp::Mul as u8 => {
+            let p1 = a.iv.lo.saturating_mul(b.iv.lo);
+            let p2 = a.iv.lo.saturating_mul(b.iv.hi);
+            let p3 = a.iv.hi.saturating_mul(b.iv.lo);
+            let p4 = a.iv.hi.saturating_mul(b.iv.hi);
+            let lo = p1.min(p2).min(p3).min(p4).clamp(MIN_B, MAX_B);
+            let hi = p1.max(p2).max(p3).max(p4).clamp(MIN_B, MAX_B);
+            let mut r = AbstractVal::from_interval(lo, hi);
+            if a.is_proven_nonzero() && b.is_proven_nonzero() {
+                r.nonzero = true;
+            }
+            r
+        }
+        x if x == SsaOp::Div as u8 => {
+            if b.is_proven_zero() {
+                return AbstractVal::TOP;
+            }
+            if b.iv.lo > 0 && a.iv.lo >= 0 {
+                let lo = a.iv.lo / b.iv.hi.max(1);
+                let hi = a.iv.hi / b.iv.lo.max(1);
+                AbstractVal::from_interval(lo, hi)
+            } else if b.iv.hi < 0 && a.iv.hi <= 0 {
+                let lo = a.iv.hi / b.iv.lo.min(-1);
+                let hi = a.iv.lo / b.iv.hi.min(-1);
+                AbstractVal::from_interval(lo.min(hi), lo.max(hi))
+            } else if a.iv.lo == a.iv.hi && b.iv.lo == b.iv.hi && b.iv.lo != 0 {
+                AbstractVal::from_const(a.iv.lo.saturating_div(b.iv.lo))
+            } else {
+                if is_unsigned { AbstractVal::unsigned_top() } else { AbstractVal::TOP }
+            }
+        }
+        x if x == SsaOp::Rem as u8 => {
+            if b.iv.lo > 0 {
+                if a.iv.lo >= 0 {
+                    AbstractVal::from_interval(0, b.iv.hi.saturating_sub(1))
+                } else {
+                    AbstractVal::from_interval(-(b.iv.hi.saturating_sub(1)), b.iv.hi.saturating_sub(1))
+                }
+            } else {
+                if is_unsigned { AbstractVal::unsigned_top() } else { AbstractVal::TOP }
+            }
+        }
+        x if x == SsaOp::BitOr as u8 => {
+            let mut r = if is_unsigned || (a.iv.lo >= 0 && b.iv.lo >= 0) {
+                AbstractVal::from_interval(a.iv.lo.max(b.iv.lo).max(0), MAX_B)
+            } else {
+                AbstractVal::TOP
+            };
+            // `x | k` with any proven non-zero operand is ALWAYS non-zero!
+            if a.is_proven_nonzero() || b.is_proven_nonzero() {
+                r.nonzero = true;
+            }
+            r
+        }
+        x if x == SsaOp::BitAnd as u8 => {
+            if b.iv.lo >= 0 && b.iv.hi >= 0 {
+                AbstractVal::from_interval(0, b.iv.hi)
+            } else if a.iv.lo >= 0 && a.iv.hi >= 0 {
+                AbstractVal::from_interval(0, a.iv.hi)
+            } else if is_unsigned {
+                AbstractVal::unsigned_top()
+            } else {
+                AbstractVal::TOP
+            }
+        }
+        x if x == SsaOp::Shl as u8 => {
+            if a.iv.lo == a.iv.hi && b.iv.lo == b.iv.hi && (0..62).contains(&b.iv.lo) {
+                AbstractVal::from_const(a.iv.lo.wrapping_shl(b.iv.lo as u32))
+            } else if a.iv.lo >= 1 && b.iv.lo >= 0 && (b.iv.hi <= 62 || is_unsigned) {
+                let lo = a.iv.lo.saturating_mul(1i64 << (b.iv.lo.clamp(0, 30) as u32)).clamp(1, MAX_B);
+                let mut r = AbstractVal::from_interval(lo, MAX_B);
+                r.nonzero = true;
+                r
+            } else if is_unsigned {
+                AbstractVal::unsigned_top()
+            } else {
+                AbstractVal::TOP
+            }
+        }
+        x if x == SsaOp::Shr as u8 => {
+            if a.iv.lo >= 0 && b.iv.lo >= 0 && b.iv.hi <= 62 {
+                let lo = a.iv.lo >> (b.iv.hi as u32);
+                let hi = a.iv.hi >> (b.iv.lo as u32);
+                AbstractVal::from_interval(lo, hi)
+            } else if is_unsigned {
+                AbstractVal::unsigned_top()
+            } else {
+                AbstractVal::TOP
+            }
+        }
+        x if x == SsaOp::CmpLt as u8 => {
+            if a.iv.hi < b.iv.lo { AbstractVal::from_const(1) }
+            else if a.iv.lo >= b.iv.hi { AbstractVal::from_const(0) }
+            else { AbstractVal::from_interval(0, 1) }
+        }
+        x if x == SsaOp::CmpLe as u8 => {
+            if a.iv.hi <= b.iv.lo { AbstractVal::from_const(1) }
+            else if a.iv.lo > b.iv.hi { AbstractVal::from_const(0) }
+            else { AbstractVal::from_interval(0, 1) }
+        }
+        x if x == SsaOp::CmpGt as u8 => {
+            if a.iv.lo > b.iv.hi { AbstractVal::from_const(1) }
+            else if a.iv.hi <= b.iv.lo { AbstractVal::from_const(0) }
+            else { AbstractVal::from_interval(0, 1) }
+        }
+        x if x == SsaOp::CmpGe as u8 => {
+            if a.iv.lo >= b.iv.hi { AbstractVal::from_const(1) }
+            else if a.iv.hi < b.iv.lo { AbstractVal::from_const(0) }
+            else { AbstractVal::from_interval(0, 1) }
+        }
+        x if x == SsaOp::CmpEq as u8 => {
+            if a.iv.lo == a.iv.hi && b.iv.lo == b.iv.hi {
+                AbstractVal::from_const(if a.iv.lo == b.iv.lo { 1 } else { 0 })
+            } else if a.iv.hi < b.iv.lo || b.iv.hi < a.iv.lo
+                || (a.is_proven_nonzero() && b.is_proven_zero())
+                || (b.is_proven_nonzero() && a.is_proven_zero())
+            {
+                AbstractVal::from_const(0)
+            } else {
+                AbstractVal::from_interval(0, 1)
+            }
+        }
+        x if x == SsaOp::CmpNe as u8 => {
+            if a.iv.lo == a.iv.hi && b.iv.lo == b.iv.hi {
+                AbstractVal::from_const(if a.iv.lo != b.iv.lo { 1 } else { 0 })
+            } else if a.iv.hi < b.iv.lo || b.iv.hi < a.iv.lo
+                || (a.is_proven_nonzero() && b.is_proven_zero())
+                || (b.is_proven_nonzero() && a.is_proven_zero())
+            {
+                AbstractVal::from_const(1)
+            } else {
+                AbstractVal::from_interval(0, 1)
+            }
+        }
+        _ => if is_unsigned { AbstractVal::unsigned_top() } else { AbstractVal::TOP },
+    };
+    if is_unsigned && res.iv.lo < 0 {
+        res.iv.lo = 0;
+    }
+    res.reduce();
+    res
+}
+
+fn invert_cmp_op(op: u8) -> u8 {
+    match op {
+        x if x == SsaOp::CmpLt as u8 => SsaOp::CmpGe as u8,
+        x if x == SsaOp::CmpLe as u8 => SsaOp::CmpGt as u8,
+        x if x == SsaOp::CmpGt as u8 => SsaOp::CmpLe as u8,
+        x if x == SsaOp::CmpGe as u8 => SsaOp::CmpLt as u8,
+        x if x == SsaOp::CmpEq as u8 => SsaOp::CmpNe as u8,
+        x if x == SsaOp::CmpNe as u8 => SsaOp::CmpEq as u8,
+        _ => op,
+    }
+}
+
+fn origin_key(origin: &ValOrigin) -> Option<String> {
+    match origin {
+        ValOrigin::Var(v) => Some(v.clone()),
+        ValOrigin::Field { base_var, field_key } => {
+            if let Some(b) = base_var {
+                Some(format!("{b}::{field_key}"))
+            } else {
+                Some(field_key.clone())
+            }
+        }
+        _ => None,
+    }
+}
+
+fn refine_origin_with_val(state: &mut AbstractState, origin: &ValOrigin, f: impl FnOnce(&mut AbstractVal)) {
+    match origin {
+        ValOrigin::Var(v) => state.refine_var(v, f),
+        ValOrigin::Field { base_var, field_key } => {
+            let key = if let Some(b) = base_var {
+                format!("{b}::{field_key}")
+            } else {
+                field_key.clone()
+            };
+            state.refine_field(&key, f);
+        }
+        _ => {}
+    }
+}
+
+/// Refines `state` assuming SSA value `cond_val` is truthy (`is_true == true`) or falsy (`is_true == false`).
+fn refine_branch(
+    state: &mut AbstractState,
+    cond_val: u32,
+    is_true: bool,
+    rel_summaries: &V2RelationalSummaries,
+    depth: u8,
+) {
+    if state.is_bottom || cond_val == SYM_NONE || depth > 4 {
+        return;
+    }
+    let cv = state.get_val(cond_val);
+    if is_true && cv.is_proven_zero() {
+        state.is_bottom = true;
+        return;
+    }
+    if !is_true && cv.is_proven_nonzero() {
+        state.is_bottom = true;
+        return;
+    }
+    if let Some(v) = state.vals.get_mut(&cond_val) {
+        if is_true {
+            v.nonzero = true;
+            if matches!(v.ptr, PtrNullness::Top | PtrNullness::MaybeNull) {
+                v.ptr = PtrNullness::NonNull;
+            }
+        } else {
+            v.iv = Interval { lo: 0, hi: 0 };
+            v.nonzero = false;
+            v.ptr = PtrNullness::Null;
+        }
+        v.reduce();
+    }
+
+    let origin = state.origins.get(&cond_val).cloned();
+    match origin {
+        Some(ValOrigin::LogNot(inner)) => {
+            refine_branch(state, inner, !is_true, rel_summaries, depth + 1);
+        }
+        Some(ValOrigin::LogAnd(lhs, rhs)) => {
+            if is_true {
+                refine_branch(state, lhs, true, rel_summaries, depth + 1);
+                refine_branch(state, rhs, true, rel_summaries, depth + 1);
+            } else {
+                // Octagon disjunctive zero-guard: `!(a == 0 && b == 0)` with `a >= 0 && b >= 0` => `a + b >= 1`
+                let extract_zero_check = |vid: u32| -> Option<(String, AbstractVal)> {
+                    match state.origins.get(&vid)? {
+                        ValOrigin::Cmp { op, lhs: cl, rhs: cr } if *op == SsaOp::CmpEq as u8 => {
+                            let lv = state.get_val(*cl);
+                            let rv = state.get_val(*cr);
+                            if rv.is_proven_zero() {
+                                Some((state.origins.get(cl).and_then(origin_key)?, lv))
+                            } else if lv.is_proven_zero() {
+                                Some((state.origins.get(cr).and_then(origin_key)?, rv))
+                            } else {
+                                None
+                            }
+                        }
+                        ValOrigin::LogNot(inner) => {
+                            let iv = state.get_val(*inner);
+                            Some((state.origins.get(inner).and_then(origin_key)?, iv))
+                        }
+                        _ => None,
+                    }
+                };
+                if let (Some((ka, va)), Some((kb, vb))) = (extract_zero_check(lhs), extract_zero_check(rhs)) {
+                    if va.iv.lo >= 0 && vb.iv.lo >= 0 {
+                        state.add_sum_lb(&ka, &kb, 1);
+                    }
+                }
+            }
+        }
+        Some(ValOrigin::LogOr(lhs, rhs)) => {
+            if !is_true {
+                refine_branch(state, lhs, false, rel_summaries, depth + 1);
+                refine_branch(state, rhs, false, rel_summaries, depth + 1);
+            } else {
+                // Octagon disjunctive positive-guard: `(a > 0 || b > 0)` or `(a != 0 || b != 0)` with `a >= 0 && b >= 0` => `a + b >= 1`
+                let extract_pos_check = |vid: u32| -> Option<(String, AbstractVal)> {
+                    match state.origins.get(&vid)? {
+                        ValOrigin::Cmp { op, lhs: cl, rhs: cr }
+                            if *op == SsaOp::CmpGt as u8 || *op == SsaOp::CmpNe as u8 =>
+                        {
+                            let lv = state.get_val(*cl);
+                            let rv = state.get_val(*cr);
+                            if rv.is_proven_zero() {
+                                Some((state.origins.get(cl).and_then(origin_key)?, lv))
+                            } else {
+                                None
+                            }
+                        }
+                        ValOrigin::Var(v) => Some((v.clone(), state.get_val(vid))),
+                        _ => None,
+                    }
+                };
+                if let (Some((ka, va)), Some((kb, vb))) = (extract_pos_check(lhs), extract_pos_check(rhs)) {
+                    if va.iv.lo >= 0 && vb.iv.lo >= 0 {
+                        state.add_sum_lb(&ka, &kb, 1);
+                    }
+                }
+            }
+        }
+        Some(ValOrigin::EmptyCall(recv)) => {
+            let fkey = format!("{recv}::size");
+            if is_true {
+                state.fields.insert(fkey, AbstractVal::from_const(0));
+            } else {
+                let mut av = state.fields.get(&fkey).copied().unwrap_or(AbstractVal::unsigned_top());
+                av.iv.lo = av.iv.lo.max(1);
+                av.nonzero = true;
+                av.reduce();
+                state.fields.insert(fkey, av);
+            }
+        }
+        Some(ValOrigin::Var(v)) => {
+            if is_true {
+                state.refine_var(&v, |av| {
+                    av.nonzero = true;
+                    if matches!(av.ptr, PtrNullness::Top | PtrNullness::MaybeNull) {
+                        av.ptr = PtrNullness::NonNull;
+                    }
+                });
+                if let Some(imps) = state.flag_implies.get(&v).cloned() {
+                    for (tv, tval) in imps {
+                        state.refine_var(&tv, |av| {
+                            if tval.iv.lo > av.iv.lo { av.iv.lo = tval.iv.lo; }
+                            if tval.iv.hi < av.iv.hi { av.iv.hi = tval.iv.hi; }
+                            if tval.nonzero { av.nonzero = true; }
+                            if tval.ptr == PtrNullness::NonNull && matches!(av.ptr, PtrNullness::Top | PtrNullness::MaybeNull) {
+                                av.ptr = PtrNullness::NonNull;
+                            }
+                        });
+                    }
+                }
+            } else {
+                state.refine_var(&v, |av| {
+                    av.iv = Interval { lo: 0, hi: 0 };
+                    av.nonzero = false;
+                    av.ptr = PtrNullness::Null;
+                });
+            }
+        }
+        Some(ValOrigin::Field { base_var, field_key }) => {
+            let key = if let Some(b) = base_var {
+                format!("{b}::{field_key}")
+            } else {
+                field_key
+            };
+            if is_true {
+                state.refine_field(&key, |av| {
+                    av.nonzero = true;
+                    if matches!(av.ptr, PtrNullness::Top | PtrNullness::MaybeNull) {
+                        av.ptr = PtrNullness::NonNull;
+                    }
+                });
+            } else {
+                state.refine_field(&key, |av| {
+                    av.iv = Interval { lo: 0, hi: 0 };
+                    av.nonzero = false;
+                    av.ptr = PtrNullness::Null;
+                });
+            }
+        }
+        Some(ValOrigin::CallRet { callee, out_args }) => {
+            if is_true {
+                if let Some(nonnull_idx) = rel_summaries.ret_nonzero_nonnull_outs.get(&callee) {
+                    for (idx, var_name, _) in &out_args {
+                        if nonnull_idx.contains(idx) {
+                            state.set_var(var_name, AbstractVal::nonnull_ptr());
+                        }
+                    }
+                }
+                if let Some(unchanged_idx) = rel_summaries.ret_nonzero_unchanged_outs.get(&callee) {
+                    for (idx, var_name, prev_val) in &out_args {
+                        if unchanged_idx.contains(idx) {
+                            if let Some(pv) = prev_val {
+                                state.set_var(var_name, *pv);
+                            }
+                        }
+                    }
+                }
+            } else {
+                if let Some(nonnull_idx) = rel_summaries.ret_zero_nonnull_outs.get(&callee) {
+                    for (idx, var_name, _) in &out_args {
+                        if nonnull_idx.contains(idx) {
+                            state.set_var(var_name, AbstractVal::nonnull_ptr());
+                        }
+                    }
+                }
+                if let Some(unchanged_idx) = rel_summaries.ret_zero_unchanged_outs.get(&callee) {
+                    for (idx, var_name, prev_val) in &out_args {
+                        if unchanged_idx.contains(idx) {
+                            if let Some(pv) = prev_val {
+                                state.set_var(var_name, *pv);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Some(ValOrigin::Cmp { op, lhs, rhs }) => {
+            let eff_op = if is_true { op } else { invert_cmp_op(op) };
+            let lv = state.get_val(lhs);
+            if let Some(ValOrigin::Sum(sa, sb)) = state.origins.get(&lhs).cloned() {
+                let rv = state.get_val(rhs);
+                if rv.iv.lo == rv.iv.hi && rv.iv.lo > MIN_B && rv.iv.hi < MAX_B {
+                    let c = rv.iv.lo;
+                    if let (Some(ka), Some(kb)) = (
+                        state.origins.get(&sa).and_then(origin_key),
+                        state.origins.get(&sb).and_then(origin_key),
+                    ) {
+                        let va = state.get_val(sa);
+                        let vb = state.get_val(sb);
+                        if eff_op == SsaOp::CmpGt as u8 {
+                            state.add_sum_lb(&ka, &kb, c.saturating_add(1));
+                        } else if eff_op == SsaOp::CmpGe as u8 {
+                            state.add_sum_lb(&ka, &kb, c);
+                        } else if eff_op == SsaOp::CmpNe as u8 && c == 0 && va.iv.lo >= 0 && vb.iv.lo >= 0 {
+                            state.add_sum_lb(&ka, &kb, 1);
+                        }
+                    }
+                }
+            }
+            let rv = state.get_val(rhs);
+            let l_orig = state.origins.get(&lhs).cloned();
+            let r_orig = state.origins.get(&rhs).cloned();
+
+            // Check correlated call return comparison: `ret == 0` or `ret != 0` or `ret > 0` or `ret < 0`
+            if let Some(ValOrigin::CallRet { callee, out_args }) = &l_orig {
+                if rv.is_proven_zero() {
+                    if eff_op == SsaOp::CmpEq as u8 {
+                        if let Some(nonnull_idx) = rel_summaries.ret_zero_nonnull_outs.get(callee) {
+                            for (idx, var_name, _) in out_args {
+                                if nonnull_idx.contains(idx) {
+                                    state.set_var(var_name, AbstractVal::nonnull_ptr());
+                                }
+                            }
+                        }
+                        if let Some(unchanged_idx) = rel_summaries.ret_zero_unchanged_outs.get(callee) {
+                            for (idx, var_name, prev_val) in out_args {
+                                if unchanged_idx.contains(idx) {
+                                    if let Some(pv) = prev_val {
+                                        state.set_var(var_name, *pv);
+                                    }
+                                }
+                            }
+                        }
+                    } else if eff_op == SsaOp::CmpNe as u8 || eff_op == SsaOp::CmpGt as u8 || eff_op == SsaOp::CmpLt as u8 {
+                        if let Some(nonnull_idx) = rel_summaries.ret_nonzero_nonnull_outs.get(callee) {
+                            for (idx, var_name, _) in out_args {
+                                if nonnull_idx.contains(idx) {
+                                    state.set_var(var_name, AbstractVal::nonnull_ptr());
+                                }
+                            }
+                        }
+                        if let Some(unchanged_idx) = rel_summaries.ret_nonzero_unchanged_outs.get(callee) {
+                            for (idx, var_name, prev_val) in out_args {
+                                if unchanged_idx.contains(idx) {
+                                    if let Some(pv) = prev_val {
+                                        state.set_var(var_name, *pv);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Refine unnamed LHS SSA temporary directly (enables `MAX(expr, 1)` & `MIN(expr, k)`)
+            if let Some(av) = state.vals.get_mut(&lhs) {
+                match eff_op {
+                    x if x == SsaOp::CmpLt as u8 => av.iv.hi = av.iv.hi.min(rv.iv.hi.saturating_sub(1)),
+                    x if x == SsaOp::CmpLe as u8 => av.iv.hi = av.iv.hi.min(rv.iv.hi),
+                    x if x == SsaOp::CmpGt as u8 => av.iv.lo = av.iv.lo.max(rv.iv.lo.saturating_add(1)),
+                    x if x == SsaOp::CmpGe as u8 => av.iv.lo = av.iv.lo.max(rv.iv.lo),
+                    x if x == SsaOp::CmpEq as u8 => {
+                        av.iv.lo = av.iv.lo.max(rv.iv.lo);
+                        av.iv.hi = av.iv.hi.min(rv.iv.hi);
+                        if rv.is_proven_zero() { av.ptr = PtrNullness::Null; av.nonzero = false; }
+                        else if rv.is_proven_nonzero() { av.nonzero = true; }
+                    }
+                    x if x == SsaOp::CmpNe as u8 => {
+                        if rv.is_proven_zero() {
+                            av.nonzero = true;
+                            if matches!(av.ptr, PtrNullness::Top | PtrNullness::MaybeNull) { av.ptr = PtrNullness::NonNull; }
+                        }
+                    }
+                    _ => {}
+                }
+                av.reduce();
+                if av.is_bottom() { state.is_bottom = true; return; }
+            }
+            // Refine unnamed RHS SSA temporary directly
+            if let Some(av) = state.vals.get_mut(&rhs) {
+                match eff_op {
+                    x if x == SsaOp::CmpLt as u8 => av.iv.lo = av.iv.lo.max(lv.iv.lo.saturating_add(1)),
+                    x if x == SsaOp::CmpLe as u8 => av.iv.lo = av.iv.lo.max(lv.iv.lo),
+                    x if x == SsaOp::CmpGt as u8 => av.iv.hi = av.iv.hi.min(lv.iv.hi.saturating_sub(1)),
+                    x if x == SsaOp::CmpGe as u8 => av.iv.hi = av.iv.hi.min(lv.iv.hi),
+                    x if x == SsaOp::CmpEq as u8 => {
+                        av.iv.lo = av.iv.lo.max(lv.iv.lo);
+                        av.iv.hi = av.iv.hi.min(lv.iv.hi);
+                        if lv.is_proven_zero() { av.ptr = PtrNullness::Null; av.nonzero = false; }
+                        else if lv.is_proven_nonzero() { av.nonzero = true; }
+                    }
+                    x if x == SsaOp::CmpNe as u8 => {
+                        if lv.is_proven_zero() {
+                            av.nonzero = true;
+                            if matches!(av.ptr, PtrNullness::Top | PtrNullness::MaybeNull) { av.ptr = PtrNullness::NonNull; }
+                        }
+                    }
+                    _ => {}
+                }
+                av.reduce();
+                if av.is_bottom() { state.is_bottom = true; return; }
+            }
+
+            // Refine LHS against RHS interval
+            if let Some(lo) = &l_orig {
+                match eff_op {
+                    x if x == SsaOp::CmpLt as u8 => {
+                        let bound = rv.iv.hi.saturating_sub(1);
+                        refine_origin_with_val(state, lo, |av| av.iv.hi = av.iv.hi.min(bound));
+                    }
+                    x if x == SsaOp::CmpLe as u8 => {
+                        let bound = rv.iv.hi;
+                        refine_origin_with_val(state, lo, |av| av.iv.hi = av.iv.hi.min(bound));
+                    }
+                    x if x == SsaOp::CmpGt as u8 => {
+                        let bound = rv.iv.lo.saturating_add(1);
+                        refine_origin_with_val(state, lo, |av| av.iv.lo = av.iv.lo.max(bound));
+                    }
+                    x if x == SsaOp::CmpGe as u8 => {
+                        let bound = rv.iv.lo;
+                        refine_origin_with_val(state, lo, |av| av.iv.lo = av.iv.lo.max(bound));
+                    }
+                    x if x == SsaOp::CmpEq as u8 => {
+                        refine_origin_with_val(state, lo, |av| {
+                            av.iv.lo = av.iv.lo.max(rv.iv.lo);
+                            av.iv.hi = av.iv.hi.min(rv.iv.hi);
+                            if rv.is_proven_zero() {
+                                av.ptr = PtrNullness::Null;
+                                av.nonzero = false;
+                            } else if rv.is_proven_nonzero() {
+                                av.nonzero = true;
+                            }
+                        });
+                    }
+                    x if x == SsaOp::CmpNe as u8 => {
+                        if rv.is_proven_zero() {
+                            refine_origin_with_val(state, lo, |av| {
+                                av.nonzero = true;
+                                if matches!(av.ptr, PtrNullness::Top | PtrNullness::MaybeNull) {
+                                    av.ptr = PtrNullness::NonNull;
+                                }
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            // Refine RHS against LHS interval (symmetric)
+            if let Some(ro) = &r_orig {
+                match eff_op {
+                    x if x == SsaOp::CmpLt as u8 => {
+                        let bound = lv.iv.lo.saturating_add(1);
+                        refine_origin_with_val(state, ro, |av| av.iv.lo = av.iv.lo.max(bound));
+                    }
+                    x if x == SsaOp::CmpLe as u8 => {
+                        let bound = lv.iv.lo;
+                        refine_origin_with_val(state, ro, |av| av.iv.lo = av.iv.lo.max(bound));
+                    }
+                    x if x == SsaOp::CmpGt as u8 => {
+                        let bound = lv.iv.hi.saturating_sub(1);
+                        refine_origin_with_val(state, ro, |av| av.iv.hi = av.iv.hi.min(bound));
+                    }
+                    x if x == SsaOp::CmpGe as u8 => {
+                        let bound = lv.iv.hi;
+                        refine_origin_with_val(state, ro, |av| av.iv.hi = av.iv.hi.min(bound));
+                    }
+                    x if x == SsaOp::CmpEq as u8 => {
+                        refine_origin_with_val(state, ro, |av| {
+                            av.iv.lo = av.iv.lo.max(lv.iv.lo);
+                            av.iv.hi = av.iv.hi.min(lv.iv.hi);
+                            if lv.is_proven_zero() {
+                                av.ptr = PtrNullness::Null;
+                                av.nonzero = false;
+                            } else if lv.is_proven_nonzero() {
+                                av.nonzero = true;
+                            }
+                        });
+                    }
+                    x if x == SsaOp::CmpNe as u8 => {
+                        if lv.is_proven_zero() {
+                            refine_origin_with_val(state, ro, |av| {
+                                av.nonzero = true;
+                                if matches!(av.ptr, PtrNullness::Top | PtrNullness::MaybeNull) {
+                                    av.ptr = PtrNullness::NonNull;
+                                }
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            // Record relational difference constraint between any two named variables or fields!
+            if let (Some(lv_name), Some(rv_name)) = (
+                l_orig.as_ref().and_then(origin_key),
+                r_orig.as_ref().and_then(origin_key),
+            ) {
+                if lv_name != rv_name {
+                    match eff_op {
+                        x if x == SsaOp::CmpLt as u8 => state.add_diff(&lv_name, &rv_name, -1),
+                        x if x == SsaOp::CmpLe as u8 => state.add_diff(&lv_name, &rv_name, 0),
+                        x if x == SsaOp::CmpGt as u8 => state.add_diff(&rv_name, &lv_name, -1),
+                        x if x == SsaOp::CmpGe as u8 => state.add_diff(&rv_name, &lv_name, 0),
+                        x if x == SsaOp::CmpEq as u8 => {
+                            state.add_diff(&lv_name, &rv_name, 0);
+                            state.add_diff(&rv_name, &lv_name, 0);
+                        }
+                        x if x == SsaOp::CmpNe as u8 => {
+                            state.break_alias_pair(&lv_name, &rv_name);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Lightweight 1-CFA on-demand callee specialization context within a TU shard.
+struct OneCfaCtx<'a> {
+    fn_name_to_id: &'a FxHashMap<String, u32>,
+    fn_blocks: &'a FxHashMap<u32, Vec<&'a SsaBlockMeta>>,
+    fn_edges: &'a FxHashMap<u32, Vec<&'a SsaEdgeMeta>>,
+    cache: FxHashMap<(u32, Vec<(u16, i64, i64, bool, u8)>), AbstractVal>,
+    depth: u8,
+}
+
+fn ptr_tag(p: PtrNullness) -> u8 {
+    match p {
+        PtrNullness::Bottom => 0,
+        PtrNullness::Null => 1,
+        PtrNullness::NonNull => 2,
+        PtrNullness::MaybeNull => 3,
+        PtrNullness::Top => 4,
+    }
+}
+
+fn step_block(
+    shard: &TuShard,
+    insts: &[SsaInstMeta],
+    state: &mut AbstractState,
+    summaries: Option<&FunctionSummaries>,
+    rel_summaries: &V2RelationalSummaries,
+    record_verdicts: bool,
+    div_verdicts: &mut FxHashMap<u32, V2Verdict>,
+    null_verdicts: &mut FxHashMap<u32, V2Verdict>,
+    uaf_verdicts: &mut FxHashMap<u32, V2Verdict>,
+    df_verdicts: &mut FxHashMap<u32, V2Verdict>,
+    oob_verdicts: &mut FxHashMap<u32, V2Verdict>,
+    taint_safe_calls: &mut FxHashSet<u32>,
+    taint_bounded_call_args: &mut FxHashSet<(u32, u16)>,
+    param_overrides: Option<&FxHashMap<u16, AbstractVal>>,
+    mut cfa_ctx: Option<&mut OneCfaCtx<'_>>,
+    return_states: Option<&mut Vec<(AbstractVal, FxHashMap<String, AbstractVal>)>>,
+    mut call_arg_collector: Option<&mut FxHashMap<(String, u16), AbstractVal>>,
+    mut field_write_collector: Option<&mut FxHashMap<String, AbstractVal>>,
+) -> Option<(u8, u32)> {
+    let mut term_cond: Option<(u8, u32)> = None;
+    let mut return_states = return_states;
+
+    for (inst_idx, inst) in insts.iter().enumerate() {
+        if state.is_bottom {
+            break;
+        }
+        let op = inst.op;
+        let is_unsigned = (inst.flags & SsaFlags::IS_UNSIGNED) != 0;
+        let is_ptr = (inst.flags & SsaFlags::IS_POINTER) != 0;
+        let sym = if inst.sym_id != SYM_NONE {
+            shard.symbol_str(inst.sym_id)
+        } else {
+            ""
+        };
+
+        match op {
+            x if x == SsaOp::ConstInt as u8 => {
+                if inst.dst_val != SYM_NONE {
+                    state.vals.insert(inst.dst_val, AbstractVal::from_const(inst.const_val));
+                    state.expr_keys.insert(inst.dst_val, format!("c:{}", inst.const_val));
+                }
+            }
+            x if x == SsaOp::ConstNull as u8 => {
+                if inst.dst_val != SYM_NONE {
+                    state.vals.insert(inst.dst_val, AbstractVal::null_ptr());
+                }
+            }
+            x if x == SsaOp::Sizeof as u8 => {
+                if inst.dst_val != SYM_NONE {
+                    let c = if inst.const_val > 0 { inst.const_val } else { 1 };
+                    state.vals.insert(inst.dst_val, AbstractVal::from_const(c));
+                    state.val_is_sizeof.insert(inst.dst_val);
+                }
+            }
+            x if x == SsaOp::Alloca as u8 || x == SsaOp::AddrOf as u8 => {
+                if inst.dst_val != SYM_NONE {
+                    state.vals.insert(inst.dst_val, AbstractVal::nonnull_ptr());
+                    if x == SsaOp::Alloca as u8 && inst.const_val > 0 {
+                        state.val_array_cap.insert(inst.dst_val, inst.const_val);
+                        if !sym.is_empty() {
+                            state.array_caps.insert(sym.to_string(), inst.const_val);
+                        }
+                    } else if x == SsaOp::AddrOf as u8 && !sym.is_empty() {
+                        if let Some(&cap) = state.array_caps.get(sym) {
+                            state.val_array_cap.insert(inst.dst_val, cap);
+                        }
+                    }
+                }
+            }
+            x if x == SsaOp::Param as u8 => {
+                if inst.dst_val != SYM_NONE {
+                    let mut v = if is_unsigned {
+                        AbstractVal::unsigned_top()
+                    } else {
+                        AbstractVal::TOP
+                    };
+                    let fn_name = shard.symbol_str(shard.node_sym[inst.enclosing_fn as usize].0);
+                    if let Some(sums) = summaries {
+                        if let Some(pidx_set) = sums.nonzero_params.get(fn_name) {
+                            if inst.const_val >= 0 && pidx_set.contains(&(inst.const_val as usize)) {
+                                v.nonzero = true;
+                                v.reduce();
+                            }
+                        }
+                    }
+                    if inst.const_val >= 0 {
+                        if let Some(&pv) = rel_summaries.static_param_vals.get(&(
+                            shard.tu_name.clone(),
+                            fn_name.to_string(),
+                            inst.const_val as u16,
+                        )) {
+                            if pv.iv.lo > v.iv.lo { v.iv.lo = pv.iv.lo; }
+                            if pv.iv.hi < v.iv.hi { v.iv.hi = pv.iv.hi; }
+                            if pv.nonzero { v.nonzero = true; }
+                            if pv.ptr == PtrNullness::NonNull && matches!(v.ptr, PtrNullness::Top | PtrNullness::MaybeNull) {
+                                v.ptr = PtrNullness::NonNull;
+                            }
+                            v.reduce();
+                        }
+                    }
+                    if inst.const_val >= 0 {
+                        if let Some(overrides) = param_overrides {
+                            if let Some(&ov) = overrides.get(&(inst.const_val as u16)) {
+                                if ov.iv.lo > v.iv.lo { v.iv.lo = ov.iv.lo; }
+                                if ov.iv.hi < v.iv.hi { v.iv.hi = ov.iv.hi; }
+                                if ov.nonzero { v.nonzero = true; }
+                                if ov.ptr == PtrNullness::NonNull && matches!(v.ptr, PtrNullness::Top | PtrNullness::MaybeNull) {
+                                    v.ptr = PtrNullness::NonNull;
+                                } else if ov.ptr == PtrNullness::Null {
+                                    v = AbstractVal::null_ptr();
+                                }
+                                v.reduce();
+                            }
+                        }
+                    }
+                    state.vals.insert(inst.dst_val, v);
+                    if let Some(&cap) = state.array_caps.get(sym) {
+                        state.val_array_cap.insert(inst.dst_val, cap);
+                    }
+                    if !sym.is_empty() {
+                        state.origins.insert(inst.dst_val, ValOrigin::Var(sym.to_string()));
+                    }
+                }
+            }
+            x if x == SsaOp::Load as u8 => {
+                if inst.dst_val != SYM_NONE {
+                    let mut v = if (inst.flags & SsaFlags::HAS_CONST_VAL) != 0 && inst.const_val != NO_INT_VAL {
+                        AbstractVal::from_const(inst.const_val)
+                    } else if let Some(&existing) = state.vars.get(sym) {
+                        existing
+                    } else {
+                        let mut base = if is_unsigned {
+                            AbstractVal::unsigned_top()
+                        } else {
+                            AbstractVal::TOP
+                        };
+                        if (inst.flags & SsaFlags::IS_GLOBAL) != 0 && !sym.is_empty() {
+                            let gkey = format!("global::{sym}");
+                            if let Some(&fv) = rel_summaries.field_invariants.get(&gkey) {
+                                if fv.iv.lo > base.iv.lo { base.iv.lo = fv.iv.lo; }
+                                if fv.iv.hi < base.iv.hi { base.iv.hi = fv.iv.hi; }
+                                if fv.nonzero { base.nonzero = true; }
+                                if fv.ptr == PtrNullness::NonNull && matches!(base.ptr, PtrNullness::Top | PtrNullness::MaybeNull) {
+                                    base.ptr = PtrNullness::NonNull;
+                                }
+                                base.reduce();
+                            }
+                            if let Some(sums) = summaries {
+                                if sums.nonzero_invariants.contains(&gkey) {
+                                    base.nonzero = true;
+                                    base.reduce();
+                                }
+                                if sums.nonnull_field_invariants.contains(&gkey) {
+                                    base.ptr = PtrNullness::NonNull;
+                                    base.reduce();
+                                }
+                            }
+                        }
+                        base
+                    };
+                    if is_unsigned && v.iv.lo < 0 {
+                        v.iv.lo = 0;
+                        v.reduce();
+                    }
+                    state.vals.insert(inst.dst_val, v);
+                    if !sym.is_empty() {
+                        state.expr_keys.insert(inst.dst_val, format!("v:{sym}"));
+                        if let Some((callee, out_args)) = state.var_call_rets.get(sym).cloned() {
+                            state.origins.insert(inst.dst_val, ValOrigin::CallRet { callee, out_args });
+                        } else {
+                            state.origins.insert(inst.dst_val, ValOrigin::Var(sym.to_string()));
+                        }
+                    }
+                }
+            }
+            x if x == SsaOp::Store as u8 => {
+                let rhs = state.get_val(inst.src2_val);
+                if !sym.is_empty() {
+                    let mut v = rhs;
+                    if is_unsigned && v.iv.lo < 0 {
+                        v.iv.lo = 0;
+                    }
+                    let rhs_call_ret = match state.origins.get(&inst.src2_val) {
+                        Some(ValOrigin::CallRet { callee, out_args, .. }) => Some((callee.clone(), out_args.clone())),
+                        _ => None,
+                    };
+                    if (inst.flags & SsaFlags::IS_GLOBAL) != 0 {
+                        if let Some(ref mut fwc) = field_write_collector {
+                            let gkey = format!("global::{sym}");
+                            fwc.entry(gkey)
+                                .and_modify(|cur| *cur = cur.join(v))
+                                .or_insert(v);
+                        }
+                    }
+                    let is_calloc_rhs = matches!(
+                        state.origins.get(&inst.src2_val),
+                        Some(ValOrigin::CallRet { callee, .. })
+                            if matches!(callee.as_str(), "calloc" | "zcalloc" | "xcalloc" | "ngx_pcalloc" | "ngx_calloc")
+                    );
+                    if is_calloc_rhs {
+                        state.zero_inited_vars.insert(sym.to_string());
+                    } else {
+                        state.zero_inited_vars.remove(sym);
+                    }
+                    let rhs_orig_for_flag = state.origins.get(&inst.src2_val).cloned();
+                    state.set_var(sym, v);
+                    let vtok = format!("v:{sym}");
+                    state.nonnull_exprs.retain(|ek| !ek.contains(&vtok));
+                    if let Some(&cap) = state.val_array_cap.get(&inst.src2_val) {
+                        state.array_caps.insert(sym.to_string(), cap);
+                    } else {
+                        state.array_caps.remove(sym);
+                    }
+                    // Boolean-cached guard: `ok = (p != NULL)` or `ok = (x > 0)` => `ok != 0 => p != NULL` / `x > 0`
+                    if let Some(ValOrigin::Cmp { op: cop, lhs, rhs }) = rhs_orig_for_flag {
+                        let lv = state.get_val(lhs);
+                        let rv = state.get_val(rhs);
+                        let mut implied: Option<(String, AbstractVal)> = None;
+                        if cop == SsaOp::CmpNe as u8 {
+                            if rv.is_proven_zero() {
+                                if let Some(ValOrigin::Var(vn)) = state.origins.get(&lhs) {
+                                    if vn != sym {
+                                        let mut av = lv;
+                                        av.nonzero = true;
+                                        if matches!(av.ptr, PtrNullness::Top | PtrNullness::MaybeNull) {
+                                            av.ptr = PtrNullness::NonNull;
+                                        }
+                                        av.reduce();
+                                        if !av.is_bottom() { implied = Some((vn.clone(), av)); }
+                                    }
+                                }
+                            } else if lv.is_proven_zero() {
+                                if let Some(ValOrigin::Var(vn)) = state.origins.get(&rhs) {
+                                    if vn != sym {
+                                        let mut av = rv;
+                                        av.nonzero = true;
+                                        if matches!(av.ptr, PtrNullness::Top | PtrNullness::MaybeNull) {
+                                            av.ptr = PtrNullness::NonNull;
+                                        }
+                                        av.reduce();
+                                        if !av.is_bottom() { implied = Some((vn.clone(), av)); }
+                                    }
+                                }
+                            }
+                        } else if cop == SsaOp::CmpEq as u8 {
+                            if rv.is_proven_zero() {
+                                if let Some(ValOrigin::Var(vn)) = state.origins.get(&lhs) {
+                                    if vn != sym { implied = Some((vn.clone(), AbstractVal::null_ptr())); }
+                                }
+                            } else if lv.is_proven_zero() {
+                                if let Some(ValOrigin::Var(vn)) = state.origins.get(&rhs) {
+                                    if vn != sym { implied = Some((vn.clone(), AbstractVal::null_ptr())); }
+                                }
+                            }
+                        } else if cop == SsaOp::CmpGt as u8 && rv.iv.lo >= 0 {
+                            if let Some(ValOrigin::Var(vn)) = state.origins.get(&lhs) {
+                                if vn != sym {
+                                    let mut av = lv;
+                                    av.iv.lo = av.iv.lo.max(rv.iv.lo.saturating_add(1));
+                                    av.nonzero = true;
+                                    av.reduce();
+                                    if !av.is_bottom() { implied = Some((vn.clone(), av)); }
+                                }
+                            }
+                        }
+                        if let Some((vn, av)) = implied {
+                            if state.flag_implies.len() < 12 {
+                                state.flag_implies.entry(sym.to_string()).or_default().insert(vn, av);
+                            }
+                        }
+                    }
+                    if let Some(cr) = rhs_call_ret {
+                        if !cr.1.is_empty() {
+                            state.var_call_rets.insert(sym.to_string(), cr);
+                        }
+                    }
+                    // Propagate HeapState & alias if RHS came from another variable/field; otherwise mark Live!
+                    let pkey_alloc = sym.to_string();
+                    // Kill any symbolic capacity bound referencing `sym` now that `sym` is being reassigned
+                    state.ptr_alloc_exact_cap.retain(|_, (ck, _)| ck != sym);
+                    state.val_alloc_exact_cap.retain(|_, (ck, _)| ck != sym);
+                    if let Some(cap_k) = state.val_alloc_size.get(&inst.src2_val).cloned() {
+                        state.ptr_alloc_size.insert(pkey_alloc.clone(), cap_k);
+                    } else if let Some(rhs_k) = state.origins.get(&inst.src2_val).and_then(origin_key) {
+                        if let Some(cap_k) = state.ptr_alloc_size.get(&rhs_k).cloned() {
+                            state.ptr_alloc_size.insert(pkey_alloc.clone(), cap_k);
+                        } else {
+                            state.ptr_alloc_size.remove(&pkey_alloc);
+                        }
+                    } else {
+                        state.ptr_alloc_size.remove(&pkey_alloc);
+                    }
+                    if let Some(ec) = state.val_alloc_exact_cap.get(&inst.src2_val).cloned() {
+                        state.ptr_alloc_exact_cap.insert(pkey_alloc, ec);
+                    } else if let Some(rhs_k) = state.origins.get(&inst.src2_val).and_then(origin_key) {
+                        if let Some(ec) = state.ptr_alloc_exact_cap.get(&rhs_k).cloned() {
+                            state.ptr_alloc_exact_cap.insert(pkey_alloc, ec);
+                        } else {
+                            state.ptr_alloc_exact_cap.remove(&pkey_alloc);
+                        }
+                    } else {
+                        state.ptr_alloc_exact_cap.remove(&pkey_alloc);
+                    }
+                    match state.origins.get(&inst.src2_val).cloned() {
+                        Some(ValOrigin::Var(rhs_var)) => {
+                            if rhs_var != sym {
+                                let rhs_hs = state.get_heap_var(&rhs_var);
+                                state.set_heap_live(sym, false);
+                                if rhs_hs != HeapState::Live {
+                                    state.heap_vars.insert(sym.to_string(), rhs_hs);
+                                }
+                                if !v.is_proven_null() {
+                                    state.ptr_alias.insert(sym.to_string(), rhs_var.clone());
+                                }
+                                state.add_diff(sym, &rhs_var, 0);
+                                state.add_diff(&rhs_var, sym, 0);
+                            }
+                        }
+                        Some(ValOrigin::Field { base_var, field_key }) => {
+                            let fk = if let Some(b) = base_var { format!("{b}::{field_key}") } else { field_key };
+                            let rhs_hs = state.get_heap_field(&fk);
+                            state.set_heap_live(sym, false);
+                            if rhs_hs != HeapState::Live {
+                                state.heap_vars.insert(sym.to_string(), rhs_hs);
+                            }
+                        }
+                        _ => {
+                            state.set_heap_live(sym, false);
+                            if inst.src2_val != SYM_NONE && !matches!(state.origins.get(&inst.src2_val), Some(ValOrigin::CallRet { .. })) {
+                                // Bind RHS temporary value to the assigned variable so `while ((x = fn()) == 0)` refines `x`!
+                                state.origins.insert(inst.src2_val, ValOrigin::Var(sym.to_string()));
+                            }
+                        }
+                    }
+                } else if inst.src1_val != SYM_NONE {
+                    // Indirect store `*ptr = rhs`: if `ptr` came from a param `out`, record `*_out` for relational summary
+                    if let Some(ValOrigin::Var(pvar)) = state.origins.get(&inst.src1_val).cloned() {
+                        let deref_key = format!("*{pvar}");
+                        state.set_var(&deref_key, rhs);
+                    }
+                }
+            }
+            x if x == SsaOp::FieldAddr as u8 => {
+                let is_arrow = inst.const_val == 1;
+                if is_arrow && record_verdicts && inst.cpg_node != SYM_NONE && inst.src1_val != SYM_NONE {
+                    let bv = state.get_val(inst.src1_val);
+                    let verdict = if bv.is_proven_nonnull() {
+                        V2Verdict::MustSafe
+                    } else if bv.is_proven_null() {
+                        V2Verdict::MustBug
+                    } else {
+                        V2Verdict::MayBug
+                    };
+                    merge_verdict(null_verdicts, inst.cpg_node, verdict);
+                    if let Some(orig) = state.origins.get(&inst.src1_val) {
+                        let hs = match orig {
+                            ValOrigin::Var(vn) => Some(state.get_heap_var(vn)),
+                            ValOrigin::Field { base_var, field_key } => {
+                                let fk = if let Some(b) = base_var { format!("{b}::{field_key}") } else { field_key.clone() };
+                                Some(state.get_heap_field(&fk))
+                            }
+                            _ => None,
+                        };
+                        if let Some(h) = hs {
+                            let uv = match h {
+                                HeapState::Freed => V2Verdict::MustBug,
+                                HeapState::MaybeFreed => V2Verdict::MayBug,
+                                HeapState::Live | HeapState::Bottom => V2Verdict::MustSafe,
+                            };
+                            merge_verdict(uaf_verdicts, inst.cpg_node, uv);
+                        }
+                    }
+                }
+                if inst.dst_val != SYM_NONE {
+                    state.vals.insert(inst.dst_val, AbstractVal::nonnull_ptr());
+                }
+            }
+            x if x == SsaOp::FieldLoad as u8 => {
+                let is_arrow = inst.const_val == 1;
+                if is_arrow && record_verdicts && inst.cpg_node != SYM_NONE && inst.src1_val != SYM_NONE {
+                    let bv = state.get_val(inst.src1_val);
+                    let verdict = if bv.is_proven_nonnull() {
+                        V2Verdict::MustSafe
+                    } else if bv.is_proven_null() {
+                        V2Verdict::MustBug
+                    } else {
+                        V2Verdict::MayBug
+                    };
+                    merge_verdict(null_verdicts, inst.cpg_node, verdict);
+                    if let Some(orig) = state.origins.get(&inst.src1_val) {
+                        let hs = match orig {
+                            ValOrigin::Var(vn) => Some(state.get_heap_var(vn)),
+                            ValOrigin::Field { base_var, field_key } => {
+                                let fk = if let Some(b) = base_var { format!("{b}::{field_key}") } else { field_key.clone() };
+                                Some(state.get_heap_field(&fk))
+                            }
+                            _ => None,
+                        };
+                        if let Some(h) = hs {
+                            let uv = match h {
+                                HeapState::Freed => V2Verdict::MustBug,
+                                HeapState::MaybeFreed => V2Verdict::MayBug,
+                                HeapState::Live | HeapState::Bottom => V2Verdict::MustSafe,
+                            };
+                            merge_verdict(uaf_verdicts, inst.cpg_node, uv);
+                        }
+                    }
+                    if verdict != V2Verdict::MustBug {
+                        if let Some(orig) = state.origins.get(&inst.src1_val).cloned() {
+                            refine_origin_with_val(state, &orig, |av| {
+                                av.nonzero = true;
+                                if matches!(av.ptr, PtrNullness::Top | PtrNullness::MaybeNull) {
+                                    av.ptr = PtrNullness::NonNull;
+                                }
+                            });
+                        }
+                        if let Some(ek) = state.expr_keys.get(&inst.src1_val).cloned() {
+                            if state.nonnull_exprs.len() < 64 {
+                                state.nonnull_exprs.insert(ek);
+                            }
+                        }
+                    }
+                }
+                let base_var = if inst.src1_val != SYM_NONE {
+                    match state.origins.get(&inst.src1_val) {
+                        Some(ValOrigin::Var(bv)) => Some(bv.clone()),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                if inst.dst_val != SYM_NONE {
+                    let fkey = if let Some(ref bv) = base_var {
+                        format!("{bv}::{sym}")
+                    } else {
+                        sym.to_string()
+                    };
+                    let mut v = if let Some(&existing) = state.fields.get(&fkey) {
+                        existing
+                    } else {
+                        let mut base = if is_unsigned {
+                            AbstractVal::unsigned_top()
+                        } else {
+                            AbstractVal::TOP
+                        };
+                        let base_zero_inited = base_var
+                            .as_ref()
+                            .map_or(false, |bv| state.zero_inited_vars.contains(bv));
+                        if base_zero_inited {
+                            base = AbstractVal::from_const(0);
+                        } else {
+                            if !sym.is_empty() {
+                                if let Some(&fv) = rel_summaries.field_invariants.get(sym) {
+                                    if fv.iv.lo > base.iv.lo { base.iv.lo = fv.iv.lo; }
+                                    if fv.iv.hi < base.iv.hi { base.iv.hi = fv.iv.hi; }
+                                    if fv.nonzero { base.nonzero = true; }
+                                    if fv.ptr == PtrNullness::NonNull && matches!(base.ptr, PtrNullness::Top | PtrNullness::MaybeNull) {
+                                        base.ptr = PtrNullness::NonNull;
+                                    }
+                                    base.reduce();
+                                }
+                            }
+                            if let Some(sums) = summaries {
+                                if !sym.is_empty() && sums.nonzero_invariants.contains(sym) {
+                                    base.nonzero = true;
+                                    base.reduce();
+                                }
+                                if !sym.is_empty() && sums.nonnull_field_invariants.contains(sym) {
+                                    base.ptr = PtrNullness::NonNull;
+                                    base.reduce();
+                                }
+                            }
+                        }
+                        base
+                    };
+                    if is_unsigned && v.iv.lo < 0 {
+                        v.iv.lo = 0;
+                        v.reduce();
+                    }
+                    state.vals.insert(inst.dst_val, v);
+                    if !sym.is_empty() {
+                        let fk_gvn = if let Some(ref b) = base_var { format!("f:{b}::{sym}") } else { format!("f:{sym}") };
+                        state.expr_keys.insert(inst.dst_val, fk_gvn);
+                        state.origins.insert(
+                            inst.dst_val,
+                            ValOrigin::Field {
+                                base_var,
+                                field_key: sym.to_string(),
+                            },
+                        );
+                    }
+                }
+            }
+            x if x == SsaOp::FieldStore as u8 => {
+                let is_arrow = inst.const_val == 1;
+                if is_arrow && record_verdicts && inst.cpg_node != SYM_NONE && inst.src1_val != SYM_NONE {
+                    let bv = state.get_val(inst.src1_val);
+                    let verdict = if bv.is_proven_nonnull() {
+                        V2Verdict::MustSafe
+                    } else if bv.is_proven_null() {
+                        V2Verdict::MustBug
+                    } else {
+                        V2Verdict::MayBug
+                    };
+                    merge_verdict(null_verdicts, inst.cpg_node, verdict);
+                    if let Some(orig) = state.origins.get(&inst.src1_val) {
+                        let hs = match orig {
+                            ValOrigin::Var(vn) => Some(state.get_heap_var(vn)),
+                            ValOrigin::Field { base_var, field_key } => {
+                                let fk = if let Some(b) = base_var { format!("{b}::{field_key}") } else { field_key.clone() };
+                                Some(state.get_heap_field(&fk))
+                            }
+                            _ => None,
+                        };
+                        if let Some(h) = hs {
+                            let uv = match h {
+                                HeapState::Freed => V2Verdict::MustBug,
+                                HeapState::MaybeFreed => V2Verdict::MayBug,
+                                HeapState::Live | HeapState::Bottom => V2Verdict::MustSafe,
+                            };
+                            merge_verdict(uaf_verdicts, inst.cpg_node, uv);
+                        }
+                    }
+                }
+                let base_var = if inst.src1_val != SYM_NONE {
+                    match state.origins.get(&inst.src1_val) {
+                        Some(ValOrigin::Var(bv)) => Some(bv.clone()),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                if !sym.is_empty() {
+                    let fkey = if let Some(bv) = base_var {
+                        format!("{bv}::{sym}")
+                    } else {
+                        sym.to_string()
+                    };
+                    let rhs = state.get_val(inst.src2_val);
+                    if let Some(ValOrigin::Var(rv)) = state.origins.get(&inst.src2_val).cloned() {
+                        state.zero_inited_vars.remove(&rv);
+                    }
+                    state.kill_diffs_for(&fkey);
+                    match state.origins.get(&inst.src2_val) {
+                        Some(ValOrigin::Var(rv)) => {
+                            let rhs_hs = state.get_heap_var(rv);
+                            if rhs_hs == HeapState::Live {
+                                state.heap_fields.remove(&fkey);
+                            } else {
+                                state.heap_fields.insert(fkey.clone(), rhs_hs);
+                            }
+                        }
+                        _ => {
+                            state.heap_fields.remove(&fkey);
+                        }
+                    }
+                    state.fields.insert(fkey, rhs);
+                    if let Some(ref mut fwc) = field_write_collector {
+                        fwc.entry(sym.to_string())
+                            .and_modify(|cur| *cur = cur.join(rhs))
+                            .or_insert(rhs);
+                    }
+                }
+            }
+            x if x == SsaOp::Deref as u8 => {
+                let is_ptr_deref = inst.const_val == 1;
+                // V2 SSA AI Constant-Capacity Array Out-of-Bounds Check (`a[idx]`)
+                if record_verdicts && inst.cpg_node != SYM_NONE && inst.src1_val != SYM_NONE && inst.src2_val != SYM_NONE {
+                    let cap_opt = state.val_array_cap.get(&inst.src1_val).copied().or_else(|| {
+                        match state.origins.get(&inst.src1_val) {
+                            Some(ValOrigin::Var(vn)) => state.array_caps.get(vn).copied(),
+                            _ => None,
+                        }
+                    });
+                    if let Some(cap) = cap_opt {
+                        if cap > 0 {
+                            let idx_v = state.get_val(inst.src2_val);
+                            if !idx_v.is_bottom() {
+                                if idx_v.iv.lo >= 0 && idx_v.iv.hi < cap {
+                                    merge_verdict(oob_verdicts, inst.cpg_node, V2Verdict::MustSafe);
+                                } else if idx_v.iv.lo >= cap || idx_v.iv.hi < 0 {
+                                    merge_verdict(oob_verdicts, inst.cpg_node, V2Verdict::MustBug);
+                                } else if (idx_v.iv.hi >= cap && idx_v.iv.hi <= cap.saturating_add(64) && idx_v.iv.lo >= 0)
+                                    || (idx_v.iv.lo < 0 && idx_v.iv.lo >= -16 && idx_v.iv.hi < cap && idx_v.iv.hi >= 0)
+                                {
+                                    merge_verdict(oob_verdicts, inst.cpg_node, V2Verdict::MayBug);
+                                }
+                            }
+                        }
+                    } else {
+                        // Symbolic Heap Dynamic-Array OOB Check (`p = malloc((n + extra) * sizeof(T))` / `calloc(n, sizeof(T))`)
+                        let sym_cap = state.val_alloc_exact_cap.get(&inst.src1_val).cloned().or_else(|| {
+                            state
+                                .origins
+                                .get(&inst.src1_val)
+                                .and_then(origin_key)
+                                .and_then(|pk| state.ptr_alloc_exact_cap.get(&pk).cloned())
+                        });
+                        if let Some((cap_k, extra)) = sym_cap {
+                            let idx_v = state.get_val(inst.src2_val);
+                            let idx_k = state.origins.get(&inst.src2_val).and_then(origin_key);
+                            if idx_k.as_deref() == Some(cap_k.as_str()) {
+                                if extra == 0 {
+                                    merge_verdict(oob_verdicts, inst.cpg_node, V2Verdict::MustBug);
+                                } else if extra > 0 && idx_v.iv.lo >= 0 {
+                                    merge_verdict(oob_verdicts, inst.cpg_node, V2Verdict::MustSafe);
+                                }
+                            } else if let Some(ik) = idx_k {
+                                if state.diffs.get(&(ik.clone(), cap_k.clone())).is_some_and(|&c| c <= extra - 1)
+                                    && idx_v.iv.lo >= 0
+                                {
+                                    merge_verdict(oob_verdicts, inst.cpg_node, V2Verdict::MustSafe);
+                                } else if state.diffs.get(&(cap_k.clone(), ik)).is_some_and(|&c| c <= -extra) {
+                                    merge_verdict(oob_verdicts, inst.cpg_node, V2Verdict::MustBug);
+                                }
+                            } else if let Some(ValOrigin::Sum(s1, s2)) = state.origins.get(&inst.src2_val) {
+                                let k1 = state.origins.get(s1).and_then(origin_key);
+                                let k2 = state.origins.get(s2).and_then(origin_key);
+                                if (k1.as_deref() == Some(cap_k.as_str()) && state.get_val(*s2).iv.lo >= extra)
+                                    || (k2.as_deref() == Some(cap_k.as_str()) && state.get_val(*s1).iv.lo >= extra)
+                                {
+                                    merge_verdict(oob_verdicts, inst.cpg_node, V2Verdict::MustBug);
+                                }
+                            }
+                        }
+                    }
+                }
+                if is_ptr_deref && record_verdicts && inst.cpg_node != SYM_NONE && inst.src1_val != SYM_NONE {
+                    let pv = state.get_val(inst.src1_val);
+                    let verdict = if pv.is_proven_nonnull() {
+                        V2Verdict::MustSafe
+                    } else if pv.is_proven_null() {
+                        V2Verdict::MustBug
+                    } else {
+                        V2Verdict::MayBug
+                    };
+                    merge_verdict(null_verdicts, inst.cpg_node, verdict);
+                    if let Some(orig) = state.origins.get(&inst.src1_val) {
+                        let hs = match orig {
+                            ValOrigin::Var(vn) => Some(state.get_heap_var(vn)),
+                            ValOrigin::Field { base_var, field_key } => {
+                                let fk = if let Some(b) = base_var { format!("{b}::{field_key}") } else { field_key.clone() };
+                                Some(state.get_heap_field(&fk))
+                            }
+                            _ => None,
+                        };
+                        if let Some(h) = hs {
+                            let uv = match h {
+                                HeapState::Freed => V2Verdict::MustBug,
+                                HeapState::MaybeFreed => V2Verdict::MayBug,
+                                HeapState::Live | HeapState::Bottom => V2Verdict::MustSafe,
+                            };
+                            merge_verdict(uaf_verdicts, inst.cpg_node, uv);
+                        }
+                    }
+                    if verdict != V2Verdict::MustBug {
+                        if let Some(orig) = state.origins.get(&inst.src1_val).cloned() {
+                            refine_origin_with_val(state, &orig, |av| {
+                                av.nonzero = true;
+                                if matches!(av.ptr, PtrNullness::Top | PtrNullness::MaybeNull) {
+                                    av.ptr = PtrNullness::NonNull;
+                                }
+                            });
+                        }
+                        if let Some(ek) = state.expr_keys.get(&inst.src1_val).cloned() {
+                            if state.nonnull_exprs.len() < 64 {
+                                state.nonnull_exprs.insert(ek);
+                            }
+                        }
+                    }
+                }
+                if inst.dst_val != SYM_NONE {
+                    let mut v = if is_unsigned {
+                        AbstractVal::unsigned_top()
+                    } else {
+                        AbstractVal::TOP
+                    };
+                    if let Some(k1) = state.expr_keys.get(&inst.src1_val).cloned() {
+                        let dk = if let Some(k2) = state.expr_keys.get(&inst.src2_val) {
+                            format!("deref({k1},{k2})")
+                        } else {
+                            format!("deref({k1})")
+                        };
+                        if state.nonnull_exprs.contains(&dk) {
+                            v.ptr = PtrNullness::NonNull;
+                            v.nonzero = true;
+                            v.reduce();
+                        }
+                        state.expr_keys.insert(inst.dst_val, dk);
+                    }
+                    state.vals.insert(inst.dst_val, v);
+                }
+            }
+            x if x == SsaOp::Copy as u8 => {
+                if inst.dst_val != SYM_NONE {
+                    let mut v = state.get_val(inst.src1_val);
+                    if is_unsigned && v.iv.lo < 0 {
+                        v.iv.lo = 0;
+                        v.reduce();
+                    }
+                    state.vals.insert(inst.dst_val, v);
+                    if let Some(orig) = state.origins.get(&inst.src1_val).cloned() {
+                        state.origins.insert(inst.dst_val, orig);
+                    }
+                    if let Some(ek) = state.expr_keys.get(&inst.src1_val).cloned() {
+                        state.expr_keys.insert(inst.dst_val, ek);
+                    }
+                    if let Some(&cap) = state.val_array_cap.get(&inst.src1_val) {
+                        state.val_array_cap.insert(inst.dst_val, cap);
+                    }
+                    if let Some(cap_k) = state.val_alloc_size.get(&inst.src1_val).cloned() {
+                        state.val_alloc_size.insert(inst.dst_val, cap_k);
+                    }
+                    if let Some(ec) = state.val_alloc_exact_cap.get(&inst.src1_val).cloned() {
+                        state.val_alloc_exact_cap.insert(inst.dst_val, ec);
+                    }
+                    if state.val_is_sizeof.contains(&inst.src1_val) {
+                        state.val_is_sizeof.insert(inst.dst_val);
+                    }
+                }
+            }
+            x if x == SsaOp::Neg as u8 => {
+                if inst.dst_val != SYM_NONE {
+                    let a = state.get_val(inst.src1_val);
+                    let mut v = AbstractVal::from_interval(
+                        a.iv.hi.saturating_neg().clamp(MIN_B, MAX_B),
+                        a.iv.lo.saturating_neg().clamp(MIN_B, MAX_B),
+                    );
+                    if a.is_proven_nonzero() {
+                        v.nonzero = true;
+                        v.reduce();
+                    }
+                    state.vals.insert(inst.dst_val, v);
+                }
+            }
+            x if x == SsaOp::LogNot as u8 => {
+                if inst.dst_val != SYM_NONE {
+                    let a = state.get_val(inst.src1_val);
+                    let v = if a.is_proven_zero() {
+                        AbstractVal::from_const(1)
+                    } else if a.is_proven_nonzero() {
+                        AbstractVal::from_const(0)
+                    } else {
+                        AbstractVal::from_interval(0, 1)
+                    };
+                    state.vals.insert(inst.dst_val, v);
+                    if inst.src1_val != SYM_NONE {
+                        state.origins.insert(inst.dst_val, ValOrigin::LogNot(inst.src1_val));
+                    }
+                }
+            }
+            x if x == SsaOp::Sub as u8 => {
+                let a = state.get_val(inst.src1_val);
+                let b = state.get_val(inst.src2_val);
+                let mut res = eval_binop(op, a, b, is_unsigned);
+                // Check relational difference constraint: if `b - a <= c` then `a - b >= -c`!
+                if let (Some(la), Some(rb)) = (
+                    state.origins.get(&inst.src1_val).and_then(origin_key),
+                    state.origins.get(&inst.src2_val).and_then(origin_key),
+                ) {
+                    if let Some(&c) = state.diffs.get(&(rb.clone(), la.clone())) {
+                        let lower = c.saturating_neg().clamp(MIN_B, MAX_B);
+                        res.iv.lo = res.iv.lo.max(lower);
+                        res.reduce();
+                    }
+                    if let Some(&c) = state.diffs.get(&(la.clone(), rb.clone())) {
+                        let upper = c.clamp(MIN_B, MAX_B);
+                        res.iv.hi = res.iv.hi.min(upper);
+                        res.reduce();
+                    }
+                }
+                if inst.dst_val != SYM_NONE {
+                    state.vals.insert(inst.dst_val, res);
+                    if let (Some(k1), Some(k2)) = (state.expr_keys.get(&inst.src1_val).cloned(), state.expr_keys.get(&inst.src2_val).cloned()) {
+                        state.expr_keys.insert(inst.dst_val, format!("op{op}({k1},{k2})"));
+                    }
+                }
+            }
+            x if x == SsaOp::Div as u8 || x == SsaOp::Rem as u8 => {
+                let a = state.get_val(inst.src1_val);
+                let b = state.get_val(inst.src2_val);
+                if record_verdicts && inst.cpg_node != SYM_NONE {
+                    let mut verdict = if b.is_proven_nonzero() {
+                        V2Verdict::MustSafe
+                    } else if b.is_proven_zero() {
+                        V2Verdict::MustBug
+                    } else {
+                        V2Verdict::MayBug
+                    };
+                    if verdict == V2Verdict::MayBug
+                        && inst.src2_val != SYM_NONE
+                        && crate::smt_refuter::is_smt_enabled()
+                    {
+                        let mut var_bounds: FxHashMap<String, (i64, i64, bool)> = state
+                            .vars
+                            .iter()
+                            .map(|(k, v)| (k.clone(), (v.iv.lo, v.iv.hi, v.is_proven_nonzero())))
+                            .collect();
+                        for (fk, fv) in &state.fields {
+                            var_bounds.entry(fk.clone()).or_insert((fv.iv.lo, fv.iv.hi, fv.is_proven_nonzero()));
+                        }
+                        let qctx = crate::smt_refuter::SmtQueryContext {
+                            shard,
+                            block_insts: insts,
+                            div_inst_idx: inst_idx,
+                            div_val_id: inst.src2_val,
+                            var_bounds: &var_bounds,
+                            diffs: &state.diffs,
+                            sum_lb: &state.sum_lb,
+                        };
+                        if crate::smt_refuter::refute_div_zero_with_z3(&qctx) {
+                            verdict = V2Verdict::MustSafe;
+                        }
+                    }
+                    merge_verdict(div_verdicts, inst.cpg_node, verdict);
+                }
+                if inst.dst_val != SYM_NONE {
+                    let mut res = eval_binop(op, a, b, is_unsigned);
+                    // Relational integer division: if `a >= b` (i.e. `b - a <= 0`) and `b > 0` (or `a > 0 && b >= 0`), then `a / b >= 1`!
+                    if op == SsaOp::Div as u8 {
+                        if let (Some(la), Some(rb)) = (
+                            state.origins.get(&inst.src1_val).and_then(origin_key),
+                            state.origins.get(&inst.src2_val).and_then(origin_key),
+                        ) {
+                            if let Some(&c) = state.diffs.get(&(rb, la)) {
+                                if c <= 0 && (b.iv.lo > 0 || (a.iv.lo > 0 && b.iv.lo >= 0)) {
+                                    res.iv.lo = res.iv.lo.max(1);
+                                    res.nonzero = true;
+                                    res.reduce();
+                                }
+                            }
+                        }
+                    }
+                    state.vals.insert(inst.dst_val, res);
+                    if let (Some(k1), Some(k2)) = (state.expr_keys.get(&inst.src1_val).cloned(), state.expr_keys.get(&inst.src2_val).cloned()) {
+                        state.expr_keys.insert(inst.dst_val, format!("op{op}({k1},{k2})"));
+                    }
+                }
+            }
+            x if (x >= SsaOp::Add as u8 && x <= SsaOp::Shr as u8) => {
+                let a = state.get_val(inst.src1_val);
+                let b = state.get_val(inst.src2_val);
+                let mut res = eval_binop(op, a, b, is_unsigned);
+                if x == SsaOp::Add as u8 || (x == SsaOp::BitOr as u8 && a.iv.lo >= 0 && b.iv.lo >= 0) {
+                    if let (Some(ka), Some(kb)) = (
+                        state.origins.get(&inst.src1_val).and_then(origin_key),
+                        state.origins.get(&inst.src2_val).and_then(origin_key),
+                    ) {
+                        if let Some(lb) = state.get_sum_lb(&ka, &kb) {
+                            if lb > res.iv.lo {
+                                res.iv.lo = lb;
+                            }
+                            if lb >= 1 {
+                                res.nonzero = true;
+                            }
+                            res.reduce();
+                        }
+                    }
+                }
+                if inst.dst_val != SYM_NONE {
+                    state.vals.insert(inst.dst_val, res);
+                    if x == SsaOp::Add as u8 {
+                        state.origins.insert(inst.dst_val, ValOrigin::Sum(inst.src1_val, inst.src2_val));
+                    } else if x == SsaOp::Mul as u8 {
+                        state.origins.insert(inst.dst_val, ValOrigin::Mul(inst.src1_val, inst.src2_val));
+                    }
+                    if let (Some(k1), Some(k2)) = (state.expr_keys.get(&inst.src1_val).cloned(), state.expr_keys.get(&inst.src2_val).cloned()) {
+                        state.expr_keys.insert(inst.dst_val, format!("op{op}({k1},{k2})"));
+                    }
+                }
+            }
+            x if x == SsaOp::LogAnd as u8 || x == SsaOp::LogOr as u8 => {
+                let a = state.get_val(inst.src1_val);
+                let b = state.get_val(inst.src2_val);
+                let res = if x == SsaOp::LogAnd as u8 {
+                    if a.is_proven_zero() || b.is_proven_zero() { AbstractVal::from_const(0) }
+                    else if a.is_proven_nonzero() && b.is_proven_nonzero() { AbstractVal::from_const(1) }
+                    else { AbstractVal::from_interval(0, 1) }
+                } else {
+                    if a.is_proven_nonzero() || b.is_proven_nonzero() { AbstractVal::from_const(1) }
+                    else if a.is_proven_zero() && b.is_proven_zero() { AbstractVal::from_const(0) }
+                    else { AbstractVal::from_interval(0, 1) }
+                };
+                if inst.dst_val != SYM_NONE {
+                    state.vals.insert(inst.dst_val, res);
+                    if x == SsaOp::LogAnd as u8 {
+                        state.origins.insert(inst.dst_val, ValOrigin::LogAnd(inst.src1_val, inst.src2_val));
+                    } else {
+                        state.origins.insert(inst.dst_val, ValOrigin::LogOr(inst.src1_val, inst.src2_val));
+                    }
+                }
+            }
+            x if (x >= SsaOp::CmpLt as u8 && x <= SsaOp::CmpNe as u8) => {
+                let a = state.get_val(inst.src1_val);
+                let b = state.get_val(inst.src2_val);
+                let res = eval_binop(op, a, b, false);
+                if inst.dst_val != SYM_NONE {
+                    state.vals.insert(inst.dst_val, res);
+                    state.origins.insert(
+                        inst.dst_val,
+                        ValOrigin::Cmp {
+                            op,
+                            lhs: inst.src1_val,
+                            rhs: inst.src2_val,
+                        },
+                    );
+                }
+            }
+            x if x == SsaOp::Select as u8 => {
+                let cv = if inst.sym_id != SYM_NONE {
+                    state.get_val(inst.sym_id)
+                } else {
+                    AbstractVal::TOP
+                };
+                let eval_in_refined = |base: &AbstractState, val_id: u32, cond_id: u32, branch_true: bool| -> AbstractVal {
+                    let mut st_r = base.clone();
+                    if cond_id != SYM_NONE {
+                        refine_branch(&mut st_r, cond_id, branch_true, rel_summaries, 0);
+                    }
+                    if st_r.is_bottom {
+                        return AbstractVal::BOTTOM;
+                    }
+                    match st_r.origins.get(&val_id) {
+                        Some(ValOrigin::Var(vn)) => st_r.vars.get(vn).copied().unwrap_or_else(|| st_r.get_val(val_id)),
+                        Some(ValOrigin::Field { base_var, field_key }) => {
+                            let fk = if let Some(b) = base_var { format!("{b}::{field_key}") } else { field_key.clone() };
+                            st_r.fields.get(&fk).copied().unwrap_or_else(|| st_r.get_val(val_id))
+                        }
+                        _ => {
+                            let mut v = st_r.get_val(val_id);
+                            if let Some(vk) = st_r.expr_keys.get(&val_id) {
+                                for (oid, ok) in &st_r.expr_keys {
+                                    if *oid != val_id && ok == vk {
+                                        let ov = st_r.get_val(*oid);
+                                        if ov.iv.lo > v.iv.lo { v.iv.lo = ov.iv.lo; }
+                                        if ov.iv.hi < v.iv.hi { v.iv.hi = ov.iv.hi; }
+                                        if ov.nonzero { v.nonzero = true; }
+                                        v.reduce();
+                                    }
+                                }
+                            }
+                            v
+                        }
+                    }
+                };
+                let res = if cv.is_proven_nonzero() {
+                    eval_in_refined(state, inst.src1_val, inst.sym_id, true)
+                } else if cv.is_proven_zero() {
+                    eval_in_refined(state, inst.src2_val, inst.sym_id, false)
+                } else {
+                    let tv = eval_in_refined(state, inst.src1_val, inst.sym_id, true);
+                    let fv = eval_in_refined(state, inst.src2_val, inst.sym_id, false);
+                    tv.join(fv)
+                };
+                if inst.dst_val != SYM_NONE {
+                    state.vals.insert(inst.dst_val, res);
+                }
+            }
+            x if x == SsaOp::CallArg as u8 => {
+                let call_dst = inst.src1_val;
+                let arg_idx = inst.const_val.max(0) as u16;
+                if call_dst != SYM_NONE {
+                    state
+                        .pending_call_arg_vals
+                        .entry(call_dst)
+                        .or_default()
+                        .push((arg_idx, inst.src2_val));
+                    if !sym.is_empty() {
+                        state
+                            .pending_call_out_args
+                            .entry(call_dst)
+                            .or_default()
+                            .push((arg_idx, sym.to_string()));
+                    }
+                }
+            }
+            x if x == SsaOp::Call as u8 => {
+                let out_args = state
+                    .pending_call_out_args
+                    .remove(&inst.dst_val)
+                    .unwrap_or_default();
+                let arg_vals = state.pending_call_arg_vals.remove(&inst.dst_val).unwrap_or_default();
+                if let Some(ref mut collector) = call_arg_collector {
+                    if !sym.is_empty() {
+                        for (aidx, aval_id) in &arg_vals {
+                            let av = state.get_val(*aval_id);
+                            collector
+                                .entry((sym.to_string(), *aidx))
+                                .and_modify(|cur| *cur = cur.join(av))
+                                .or_insert(av);
+                        }
+                    }
+                }
+
+                // Capture pre-call values before conservative kill so relational unchanged summaries can restore them
+                let out_args_with_prev: Vec<(u16, String, Option<AbstractVal>)> = out_args
+                    .iter()
+                    .map(|(idx, var_name)| (*idx, var_name.clone(), state.vars.get(var_name).copied()))
+                    .collect();
+                // Soundness: if a pointer parameter `p` (e.g. `char **end`) is forwarded to an inner call,
+                // mark `*p` as potentially mutated (TOP) so `ret_*_unchanged_outs` never falsely assumes `*p` is unchanged!
+                // Also clear `zero_inited_vars` if a freshly calloc'd pointer escapes to a non-readonly callee.
+                let tu_sym = format!("{}::{sym}", shard.tu_name);
+                let mod_entry = rel_summaries
+                    .fn_mod_fields
+                    .get(&tu_sym)
+                    .or_else(|| rel_summaries.fn_mod_fields.get(sym));
+                let is_ro_call = matches!(mod_entry, Some(Some(s)) if s.is_empty());
+                if !is_ro_call {
+                    state.zero_inited_vars.clear();
+                }
+                for (_, aval_id) in &arg_vals {
+                    if let Some(ValOrigin::Var(aname)) = state.origins.get(aval_id).cloned() {
+                        let dkey = format!("*{aname}");
+                        state.vars.insert(dkey, AbstractVal::TOP);
+                    }
+                }
+                // V2 Symbolic Heap: check & record deallocator calls (Double-Free & Freed state transition)
+                let is_realloc_like = matches!(sym, "realloc" | "zrealloc" | "xrealloc" | "ngx_realloc");
+                if !sym.is_empty() && !is_realloc_like {
+                    let mut free_arg_indices: Vec<u16> = Vec::new();
+                    if matches!(
+                        sym,
+                        "free" | "cfree" | "operator delete" | "operator delete[]"
+                        | "zfree" | "sdsfree" | "ngx_free" | "curlx_free" | "curl_free"
+                    ) {
+                        free_arg_indices.push(0);
+                    }
+                    if let Some(sums) = summaries {
+                        if let Some(pidxs) = sums.frees_param.get(sym) {
+                            for &pidx in pidxs {
+                                let p16 = pidx as u16;
+                                if !free_arg_indices.contains(&p16) {
+                                    free_arg_indices.push(p16);
+                                }
+                            }
+                        }
+                    }
+                    if let Some(pidxs) = rel_summaries
+                        .frees_arg
+                        .get(&tu_sym)
+                        .or_else(|| rel_summaries.frees_arg.get(sym))
+                    {
+                        for &p16 in pidxs {
+                            if !free_arg_indices.contains(&p16) {
+                                free_arg_indices.push(p16);
+                            }
+                        }
+                    }
+                    for fidx in free_arg_indices {
+                        if let Some(&(_, aval_id)) = arg_vals.iter().find(|(idx, _)| *idx == fidx) {
+                            let av = state.get_val(aval_id);
+                            if av.is_proven_null() {
+                                if record_verdicts && inst.cpg_node != SYM_NONE {
+                                    merge_verdict(df_verdicts, inst.cpg_node, V2Verdict::MustSafe);
+                                }
+                                continue;
+                            }
+                            if let Some(orig) = state.origins.get(&aval_id).cloned() {
+                                let (key, is_field, cur_hs) = match orig {
+                                    ValOrigin::Var(vn) => {
+                                        let h = state.get_heap_var(&vn);
+                                        (Some(vn), false, h)
+                                    }
+                                    ValOrigin::Field { base_var, field_key } => {
+                                        let fk = if let Some(b) = base_var { format!("{b}::{field_key}") } else { field_key };
+                                        let h = state.get_heap_field(&fk);
+                                        (Some(fk), true, h)
+                                    }
+                                    _ => (None, false, HeapState::Live),
+                                };
+                                if let Some(k) = key {
+                                    if record_verdicts && inst.cpg_node != SYM_NONE {
+                                        let dv = match cur_hs {
+                                            HeapState::Freed => V2Verdict::MustBug,
+                                            HeapState::MaybeFreed => V2Verdict::MayBug,
+                                            HeapState::Live | HeapState::Bottom => V2Verdict::MustSafe,
+                                        };
+                                        merge_verdict(df_verdicts, inst.cpg_node, dv);
+                                    }
+                                    state.mark_heap_freed(&k, is_field);
+                                }
+                            }
+                        }
+                    }
+                }
+                // Soundness: any local variable passed by address `&x` may be mutated/reallocated by the callee!
+                for (_, var_name) in &out_args {
+                    state.kill_diffs_for(var_name);
+                    state.vars.remove(var_name);
+                    state.set_heap_live(var_name, false);
+                }
+                let is_pure_cpp_observer = inst.type_sym != SYM_NONE
+                    && matches!(
+                        sym,
+                        "size" | "length" | "empty" | "capacity" | "get" | "data" | "c_str"
+                        | "front" | "back" | "begin" | "end" | "cbegin" | "cend" | "at"
+                        | "count" | "contains"
+                    );
+                // Mod/Ref-precise heap field invalidation: only kill fields the callee (transitively) modifies!
+                if !is_pure_cpp_observer {
+                    match mod_entry {
+                        Some(Some(mod_set)) => {
+                            if !mod_set.is_empty() {
+                                state.fields.retain(|k, _| {
+                                    !mod_set.iter().any(|mf| k == mf || k.ends_with(&format!("::{mf}")))
+                                });
+                                state.heap_fields.retain(|k, _| {
+                                    !mod_set.iter().any(|mf| k == mf || k.ends_with(&format!("::{mf}")))
+                                });
+                            }
+                        }
+                        _ => {
+                            state.fields.clear();
+                            state.heap_fields.clear();
+                            state.nonnull_exprs.clear();
+                        }
+                    }
+                }
+
+                // Standard assertion calls refine their condition argument to truthy
+                if matches!(
+                    sym,
+                    "assert" | "__assert" | "serverAssert" | "DEBUGASSERT" | "redisAssert"
+                    | "CHECK" | "DCHECK" | "Q_ASSERT" | "g_assert"
+                ) {
+                    if let Some(&(_, cond_vid)) = arg_vals.iter().find(|(idx, _)| *idx == 0) {
+                        refine_branch(state, cond_vid, true, rel_summaries, 0);
+                    }
+                }
+
+                // Check noreturn (Clang attribute, whole-program summary, or ISO C/POSIX standard noreturn)
+                let is_noreturn = (inst.flags & SsaFlags::IS_NORETURN) != 0
+                    || matches!(
+                        sym,
+                        "__assert_fail" | "__assert_rtn" | "_assert" | "_wassert"
+                        | "abort" | "exit" | "_exit" | "_Exit" | "quick_exit"
+                        | "errx" | "err" | "longjmp" | "siglongjmp"
+                        | "__builtin_trap" | "__builtin_unreachable"
+                    )
+                    || summaries.map_or(false, |s| s.noreturn_fns.contains(sym))
+                    || rel_summaries.v2_noreturn_fns.contains(&tu_sym)
+                    || rel_summaries.v2_noreturn_fns.contains(sym);
+                if is_noreturn {
+                    state.is_bottom = true;
+                    break;
+                }
+
+                // V2 Taint Bounds Verification:
+                // 1) Record any call-site non-pointer numeric argument proven non-negative & upper-bounded (1-CFA wrapper sanitization)
+                // 2) Prove size/length argument of memory/alloc sinks is upper-bounded
+                if record_verdicts && inst.cpg_node != SYM_NONE && !sym.is_empty() {
+                    let is_svid_bounded = |svid: u32| -> bool {
+                        let sv = state.get_val(svid);
+                        if sv.ptr == PtrNullness::Null || sv.iv.lo < 0 {
+                            return false;
+                        }
+                        if sv.iv.hi < MAX_B {
+                            return true;
+                        }
+                        // Relational upper-bound check: e.g. `if (len > cap) return;` => `diffs[(len, cap)] <= 0`
+                        if let Some(sk) = state.origins.get(&svid).and_then(origin_key) {
+                            if state.diffs.iter().any(|((a, _), &c)| a == &sk && c <= 0) {
+                                return true;
+                            }
+                        }
+                        false
+                    };
+                    for &(aidx, svid) in &arg_vals {
+                        if is_svid_bounded(svid) {
+                            taint_bounded_call_args.insert((inst.cpg_node, aidx));
+                        }
+                    }
+                    let size_arg_idxs: &[u16] = match sym {
+                        "memcpy" | "memmove" | "memset" | "strncpy" | "strncat" | "bcopy" => &[2],
+                        "malloc" | "alloca" | "ngx_palloc" | "ngx_alloc" | "zmalloc" => &[0],
+                        "realloc" | "zrealloc" | "xrealloc" => &[1],
+                        "calloc" | "zcalloc" | "xcalloc" => &[0, 1],
+                        _ => &[],
+                    };
+                    if !size_arg_idxs.is_empty() {
+                        let all_bounded = size_arg_idxs.iter().all(|&sidx| {
+                            arg_vals
+                                .iter()
+                                .find(|(idx, _)| *idx == sidx)
+                                .is_some_and(|&(_, svid)| is_svid_bounded(svid))
+                        });
+                        let len_arg_pos: Option<u16> = match sym {
+                            "memcpy" | "memmove" | "memset" | "strncpy" | "strncat" | "bcopy" => Some(2),
+                            "bzero" | "explicit_bzero" | "ngx_memzero" | "memzero" => Some(1),
+                            _ => None,
+                        };
+                        let dst_alloc_matched = len_arg_pos.is_some() && (|| -> bool {
+                            let lpos = len_arg_pos.unwrap();
+                            let Some(&(_, dst_svid)) = arg_vals.iter().find(|(idx, _)| *idx == 0) else {
+                                return false;
+                            };
+                            let Some(&(_, len_svid)) = arg_vals.iter().find(|(idx, _)| *idx == lpos) else {
+                                return false;
+                            };
+                            let cap_key = state.val_alloc_size.get(&dst_svid).cloned().or_else(|| {
+                                state
+                                    .origins
+                                    .get(&dst_svid)
+                                    .and_then(origin_key)
+                                    .and_then(|dk| state.ptr_alloc_size.get(&dk).cloned())
+                            });
+                            let Some(cap_k) = cap_key else {
+                                return false;
+                            };
+                            let Some(len_k) = state.origins.get(&len_svid).and_then(origin_key) else {
+                                return false;
+                            };
+                            len_k == cap_k
+                                || state.diffs.get(&(len_k, cap_k)).is_some_and(|&c| c <= 0)
+                        })();
+                        if all_bounded || dst_alloc_matched {
+                            taint_safe_calls.insert(inst.cpg_node);
+                        }
+                    }
+                }
+                // Record allocated buffer capacity for `dst = alloc(..., cap)` during fixpoint & verdict passes
+                if inst.dst_val != SYM_NONE && !sym.is_empty() {
+                    let alloc_cap_idx: Option<u16> = match sym {
+                        "malloc" | "alloca" | "zmalloc" | "xmalloc" | "ngx_alloc" | "calloc" | "zcalloc" | "xcalloc" => Some(0),
+                        "realloc" | "zrealloc" | "xrealloc" | "ngx_palloc" | "ngx_pnalloc"
+                        | "ngx_pcalloc" | "ngx_pmemalign" => Some(1),
+                        _ => None,
+                    };
+                    if let Some(cidx) = alloc_cap_idx {
+                        if let Some(&(_, cap_svid)) = arg_vals.iter().find(|(idx, _)| *idx == cidx) {
+                            let eff_svid = match state.origins.get(&cap_svid).cloned() {
+                                Some(ValOrigin::Mul(m1, m2)) if state.val_is_sizeof.contains(&m2) => m1,
+                                Some(ValOrigin::Mul(m1, m2)) if state.val_is_sizeof.contains(&m1) => m2,
+                                _ => cap_svid,
+                            };
+                            let eff_v = state.get_val(eff_svid);
+                            if eff_v.iv.lo == eff_v.iv.hi && eff_v.iv.lo > 0 && eff_v.iv.lo <= (1 << 28) {
+                                state.val_array_cap.insert(inst.dst_val, eff_v.iv.lo);
+                            }
+                            if let Some(cap_k) = state.origins.get(&eff_svid).and_then(origin_key) {
+                                state.val_alloc_size.insert(inst.dst_val, cap_k.clone());
+                                state.val_alloc_exact_cap.insert(inst.dst_val, (cap_k, 0));
+                            } else if let Some(ValOrigin::Sum(s1, s2)) = state.origins.get(&eff_svid).cloned() {
+                                let v1 = state.get_val(s1);
+                                let v2 = state.get_val(s2);
+                                if v1.iv.lo >= 0 && v2.iv.lo >= 0 {
+                                    if let Some(k2) = state.origins.get(&s2).and_then(origin_key) {
+                                        state.val_alloc_size.insert(inst.dst_val, k2.clone());
+                                        if v1.iv.lo == v1.iv.hi && v1.iv.lo >= 0 {
+                                            state.val_alloc_exact_cap.insert(inst.dst_val, (k2, v1.iv.lo));
+                                        }
+                                    } else if let Some(k1) = state.origins.get(&s1).and_then(origin_key) {
+                                        state.val_alloc_size.insert(inst.dst_val, k1.clone());
+                                        if v2.iv.lo == v2.iv.hi && v2.iv.lo >= 0 {
+                                            state.val_alloc_exact_cap.insert(inst.dst_val, (k1, v2.iv.lo));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Determine return value abstract state
+                let is_cpp_nonnull_factory = sym == "make_unique"
+                    || sym == "make_shared"
+                    || sym.ends_with("::make_unique")
+                    || sym.ends_with("::make_shared");
+                let mut ret_val = if (inst.flags & SsaFlags::IS_NONNULL_ALLOC) != 0
+                    || is_cpp_nonnull_factory
+                    || summaries.map_or(false, |s| s.nonnull_returns.contains(sym))
+                {
+                    AbstractVal::nonnull_ptr()
+                } else if (inst.flags & SsaFlags::IS_NULLABLE_ALLOC) != 0 {
+                    AbstractVal::maybe_null_ptr()
+                } else if let Some(&rv) = rel_summaries
+                    .return_vals
+                    .get(&tu_sym)
+                    .or_else(|| rel_summaries.return_vals.get(sym))
+                {
+                    rv
+                } else {
+                    let mut base = if is_unsigned {
+                        AbstractVal::unsigned_top()
+                    } else {
+                        AbstractVal::TOP
+                    };
+                    if is_ptr && summaries.map_or(false, |s| s.nonnull_returns.contains(sym)) {
+                        base.ptr = PtrNullness::NonNull;
+                    }
+                    if summaries.map_or(false, |s| s.returns_nonzero.contains(sym)) {
+                        base.nonzero = true;
+                    }
+                    base.reduce();
+                    base
+                };
+                if is_unsigned && ret_val.iv.lo < 0 {
+                    ret_val.iv.lo = 0;
+                    ret_val.reduce();
+                }
+
+                // 1-CFA Context-Sensitive Callee Specialization (small intra-TU callees with refined call-site args)
+                if !sym.is_empty() && !arg_vals.is_empty() && !ret_val.is_proven_nonzero() {
+                    if let Some(ref mut cfa) = cfa_ctx {
+                        if cfa.depth < 2 && cfa.cache.len() < 512 {
+                            let target_id = cfa
+                                .fn_name_to_id
+                                .get(&tu_sym)
+                                .or_else(|| cfa.fn_name_to_id.get(sym))
+                                .copied();
+                            if let Some(callee_id) = target_id {
+                                if let Some(cblocks) = cfa.fn_blocks.get(&callee_id) {
+                                    if !cblocks.is_empty() && cblocks.len() <= 24 {
+                                        let mut ov_map: FxHashMap<u16, AbstractVal> = FxHashMap::default();
+                                        let mut key_args: Vec<(u16, i64, i64, bool, u8)> = Vec::new();
+                                        let mut has_refined = false;
+                                        for &(aidx, avid) in &arg_vals {
+                                            let av = state.get_val(avid);
+                                            if av != AbstractVal::TOP && !av.is_bottom() {
+                                                has_refined = true;
+                                                ov_map.insert(aidx, av);
+                                                key_args.push((aidx, av.iv.lo, av.iv.hi, av.nonzero, ptr_tag(av.ptr)));
+                                            }
+                                        }
+                                        if has_refined {
+                                            key_args.sort_unstable_by_key(|k| k.0);
+                                            let ckey = (callee_id, key_args);
+                                            let spec_ret = if let Some(&cached) = cfa.cache.get(&ckey) {
+                                                cached
+                                            } else {
+                                                let cedges = cfa.fn_edges.get(&callee_id).map(|v| v.as_slice()).unwrap_or(&[]);
+                                                cfa.depth += 1;
+                                                let (_, rstates) = analyze_function_ssa_core(
+                                                    shard,
+                                                    callee_id,
+                                                    cblocks,
+                                                    cedges,
+                                                    summaries,
+                                                    rel_summaries,
+                                                    Some(&ov_map),
+                                                    Some(&mut **cfa),
+                                                    None,
+                                                    None,
+                                                );
+                                                cfa.depth -= 1;
+                                                let mut j = AbstractVal::BOTTOM;
+                                                for (rv, _) in &rstates {
+                                                    j = j.join(*rv);
+                                                }
+                                                let res_v = if j.is_bottom() { AbstractVal::TOP } else { j };
+                                                cfa.cache.insert(ckey, res_v);
+                                                res_v
+                                            };
+                                            if !spec_ret.is_bottom() && spec_ret != AbstractVal::TOP {
+                                                if spec_ret.iv.lo > ret_val.iv.lo { ret_val.iv.lo = spec_ret.iv.lo; }
+                                                if spec_ret.iv.hi < ret_val.iv.hi { ret_val.iv.hi = spec_ret.iv.hi; }
+                                                if spec_ret.nonzero { ret_val.nonzero = true; }
+                                                if spec_ret.ptr == PtrNullness::NonNull && matches!(ret_val.ptr, PtrNullness::Top | PtrNullness::MaybeNull) {
+                                                    ret_val.ptr = PtrNullness::NonNull;
+                                                }
+                                                ret_val.reduce();
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if matches!(sym, "abs" | "labs" | "llabs") {
+                    if let Some(&(_, a0)) = arg_vals.iter().find(|(idx, _)| *idx == 0) {
+                        let av0 = state.get_val(a0);
+                        ret_val = if av0.is_proven_nonzero() {
+                            AbstractVal::from_interval(1, MAX_B)
+                        } else {
+                            AbstractVal::from_interval(0, MAX_B)
+                        };
+                    }
+                }
+                let cpp_recv = if inst.type_sym != SYM_NONE {
+                    shard.symbol_str(inst.type_sym)
+                } else {
+                    ""
+                };
+                if !cpp_recv.is_empty() {
+                    match sym {
+                        "reset" => {
+                            if arg_vals.is_empty()
+                                || arg_vals.first().is_some_and(|&(_, av)| av == SYM_NONE || state.get_val(av).is_proven_null())
+                            {
+                                state.set_var(cpp_recv, AbstractVal::null_ptr());
+                            } else if arg_vals.first().is_some_and(|&(_, av)| state.get_val(av).is_proven_nonnull()) {
+                                state.set_var(cpp_recv, AbstractVal::nonnull_ptr());
+                            }
+                        }
+                        "push_back" | "emplace_back" => {
+                            let fkey = format!("{cpp_recv}::size");
+                            let mut av = state.fields.get(&fkey).copied().unwrap_or(AbstractVal::unsigned_top());
+                            av.iv.lo = av.iv.lo.max(1);
+                            av.nonzero = true;
+                            av.reduce();
+                            state.fields.insert(fkey, av);
+                        }
+                        "clear" => {
+                            state.fields.insert(format!("{cpp_recv}::size"), AbstractVal::from_const(0));
+                        }
+                        _ => {}
+                    }
+                }
+                if inst.dst_val != SYM_NONE {
+                    let mut final_ret = ret_val;
+                    let mut cpp_handled = false;
+                    if !cpp_recv.is_empty() {
+                        match sym {
+                            "size" | "length" => {
+                                let fkey = format!("{cpp_recv}::size");
+                                final_ret = state.fields.get(&fkey).copied().unwrap_or(AbstractVal::unsigned_top());
+                                state.origins.insert(
+                                    inst.dst_val,
+                                    ValOrigin::Field {
+                                        base_var: Some(cpp_recv.to_string()),
+                                        field_key: "size".to_string(),
+                                    },
+                                );
+                                cpp_handled = true;
+                            }
+                            "empty" => {
+                                final_ret = AbstractVal::from_interval(0, 1);
+                                state.origins.insert(inst.dst_val, ValOrigin::EmptyCall(cpp_recv.to_string()));
+                                cpp_handled = true;
+                            }
+                            "get" => {
+                                final_ret = state.vars.get(cpp_recv).copied().unwrap_or(ret_val);
+                                state.origins.insert(inst.dst_val, ValOrigin::Var(cpp_recv.to_string()));
+                                cpp_handled = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                    state.vals.insert(inst.dst_val, final_ret);
+                    let _ = cpp_handled;
+                    let track_calloc = matches!(sym, "calloc" | "zcalloc" | "xcalloc" | "ngx_pcalloc" | "ngx_calloc");
+                    if !sym.is_empty() && (!out_args.is_empty() || track_calloc) {
+                        let callee_key = if rel_summaries.ret_zero_nonnull_outs.contains_key(&tu_sym)
+                            || rel_summaries.ret_nonzero_nonnull_outs.contains_key(&tu_sym)
+                            || rel_summaries.ret_zero_unchanged_outs.contains_key(&tu_sym)
+                            || rel_summaries.ret_nonzero_unchanged_outs.contains_key(&tu_sym)
+                        {
+                            tu_sym.clone()
+                        } else {
+                            sym.to_string()
+                        };
+                        state.origins.insert(
+                            inst.dst_val,
+                            ValOrigin::CallRet {
+                                callee: callee_key,
+                                out_args: out_args_with_prev,
+                            },
+                        );
+                    }
+                }
+            }
+            x if x == SsaOp::Assume as u8 => {
+                if inst.src1_val != SYM_NONE {
+                    refine_branch(state, inst.src1_val, true, rel_summaries, 0);
+                }
+            }
+            x if x == SsaOp::Branch as u8 || x == SsaOp::Switch as u8 => {
+                term_cond = Some((op, inst.src1_val));
+            }
+            x if x == SsaOp::Return as u8 => {
+                if let Some(ref mut rs) = return_states {
+                    let rv = state.get_val(inst.src1_val);
+                    rs.push((rv, state.vars.clone()));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    term_cond
+}
+
+fn merge_verdict(map: &mut FxHashMap<u32, V2Verdict>, node: u32, v: V2Verdict) {
+    match map.get(&node).copied() {
+        None => {
+            map.insert(node, v);
+        }
+        Some(V2Verdict::MustBug) => {}
+        Some(V2Verdict::MayBug) => {
+            if v == V2Verdict::MustBug {
+                map.insert(node, V2Verdict::MustBug);
+            }
+        }
+        Some(V2Verdict::MustSafe) => {
+            if v != V2Verdict::MustSafe {
+                map.insert(node, v);
+            }
+        }
+    }
+}
+
+/// Runs V2 Reduced-Product Abstract Interpretation on a single function's SSA CFG.
+pub fn analyze_function_ssa(
+    shard: &TuShard,
+    fn_id: u32,
+    blocks: &[&SsaBlockMeta],
+    edges: &[&SsaEdgeMeta],
+    summaries: Option<&FunctionSummaries>,
+    rel_summaries: &V2RelationalSummaries,
+) -> (V2FunctionVerdicts, Vec<(AbstractVal, FxHashMap<String, AbstractVal>)>) {
+    analyze_function_ssa_with_collector(shard, fn_id, blocks, edges, summaries, rel_summaries, None, None)
+}
+
+fn analyze_function_ssa_with_collector(
+    shard: &TuShard,
+    fn_id: u32,
+    blocks: &[&SsaBlockMeta],
+    edges: &[&SsaEdgeMeta],
+    summaries: Option<&FunctionSummaries>,
+    rel_summaries: &V2RelationalSummaries,
+    call_arg_collector: Option<&mut FxHashMap<(String, u16), AbstractVal>>,
+    field_write_collector: Option<&mut FxHashMap<String, AbstractVal>>,
+) -> (V2FunctionVerdicts, Vec<(AbstractVal, FxHashMap<String, AbstractVal>)>) {
+    analyze_function_ssa_core(
+        shard,
+        fn_id,
+        blocks,
+        edges,
+        summaries,
+        rel_summaries,
+        None,
+        None,
+        call_arg_collector,
+        field_write_collector,
+    )
+}
+
+fn analyze_function_ssa_core(
+    shard: &TuShard,
+    fn_id: u32,
+    blocks: &[&SsaBlockMeta],
+    edges: &[&SsaEdgeMeta],
+    summaries: Option<&FunctionSummaries>,
+    rel_summaries: &V2RelationalSummaries,
+    param_overrides: Option<&FxHashMap<u16, AbstractVal>>,
+    mut cfa_ctx: Option<&mut OneCfaCtx<'_>>,
+    mut call_arg_collector: Option<&mut FxHashMap<(String, u16), AbstractVal>>,
+    mut field_write_collector: Option<&mut FxHashMap<String, AbstractVal>>,
+) -> (V2FunctionVerdicts, Vec<(AbstractVal, FxHashMap<String, AbstractVal>)>) {
+    let mut verdicts = V2FunctionVerdicts::default();
+    let mut return_states = Vec::new();
+    if blocks.is_empty() {
+        return (verdicts, return_states);
+    }
+    verdicts.has_ssa_ir = true;
+
+    let mut block_map: FxHashMap<u32, &SsaBlockMeta> = FxHashMap::default();
+    let mut entry_bid: Option<u32> = None;
+    for &b in blocks {
+        block_map.insert(b.block_id, b);
+        if b.is_entry != 0 {
+            entry_bid = Some(b.block_id);
+        }
+    }
+    let Some(entry_id) = entry_bid else {
+        return (verdicts, return_states);
+    };
+
+    let mut adj: FxHashMap<u32, Vec<&SsaEdgeMeta>> = FxHashMap::default();
+    for &e in edges {
+        adj.entry(e.src_block).or_default().push(e);
+    }
+
+    // Detect CFG loop headers (targets of DFS back-edges) AND compute Reverse Post-Order (RPO)
+    // so widening is ONLY applied at loop headers and chaotic iteration converges in O(loop_depth) passes.
+    let mut loop_headers: FxHashSet<u32> = FxHashSet::default();
+    let mut postorder: Vec<u32> = Vec::with_capacity(blocks.len());
+    {
+        let mut color: FxHashMap<u32, u8> = FxHashMap::default(); // 1=visiting, 2=done
+        let mut stack: Vec<(u32, usize)> = vec![(entry_id, 0)];
+        color.insert(entry_id, 1);
+        while let Some((u, idx)) = stack.last_mut() {
+            let u_id = *u;
+            let nbrs = adj.get(&u_id).map(|v| v.as_slice()).unwrap_or(&[]);
+            if *idx < nbrs.len() {
+                let dst = nbrs[*idx].dst_block;
+                *idx += 1;
+                match color.get(&dst).copied().unwrap_or(0) {
+                    0 => {
+                        color.insert(dst, 1);
+                        stack.push((dst, 0));
+                    }
+                    1 => {
+                        loop_headers.insert(dst);
+                    }
+                    _ => {}
+                }
+            } else {
+                color.insert(u_id, 2);
+                postorder.push(u_id);
+                stack.pop();
+            }
+        }
+    }
+    let mut rpo_rank: FxHashMap<u32, usize> = FxHashMap::default();
+    for (i, &bid) in postorder.iter().rev().enumerate() {
+        rpo_rank.insert(bid, i);
+    }
+
+    let mut in_states: FxHashMap<u32, AbstractState> = FxHashMap::default();
+    in_states.insert(entry_id, AbstractState::top());
+
+    let mut worklist: std::collections::BinaryHeap<std::cmp::Reverse<(usize, u32)>> =
+        std::collections::BinaryHeap::new();
+    let mut in_queue: FxHashSet<u32> = FxHashSet::default();
+    worklist.push(std::cmp::Reverse((0, entry_id)));
+    in_queue.insert(entry_id);
+
+    let mut visit_count: FxHashMap<u32, u32> = FxHashMap::default();
+    let max_steps = (blocks.len() * 32).clamp(128, 12000);
+    let mut steps = 0usize;
+
+    // Phase 1: Fixpoint iteration in RPO with loop-header-only widening
+    while let Some(std::cmp::Reverse((_, bid))) = worklist.pop() {
+        in_queue.remove(&bid);
+        steps += 1;
+        if steps > max_steps {
+            break;
+        }
+        let Some(&blk) = block_map.get(&bid) else { continue };
+        let Some(mut st) = in_states.get(&bid).cloned() else { continue };
+        if st.is_bottom {
+            continue;
+        }
+        // Clear per-block SSA temporary values before re-evaluating block
+        st.vals.clear();
+        st.val_alloc_size.clear();
+        st.val_alloc_exact_cap.clear();
+        st.val_array_cap.clear();
+        st.val_is_sizeof.clear();
+        st.origins.clear();
+        st.pending_call_out_args.clear();
+        st.pending_call_arg_vals.clear();
+        st.expr_keys.clear();
+
+        let start = blk.inst_start as usize;
+        let end = (start + blk.inst_count as usize).min(shard.ssa_insts.len());
+        let insts = &shard.ssa_insts[start..end];
+
+        let mut dummy_div = FxHashMap::default();
+        let mut dummy_null = FxHashMap::default();
+        let mut dummy_uaf = FxHashMap::default();
+        let mut dummy_df = FxHashMap::default();
+        let mut dummy_oob = FxHashMap::default();
+        let mut dummy_taint = FxHashSet::default();
+    let mut dummy_bounded_args = FxHashSet::default();
+        let term = step_block(
+            shard,
+            insts,
+            &mut st,
+            summaries,
+            rel_summaries,
+            false,
+            &mut dummy_div,
+            &mut dummy_null,
+            &mut dummy_uaf,
+            &mut dummy_df,
+            &mut dummy_oob,
+            &mut dummy_taint,
+            &mut dummy_bounded_args,
+            param_overrides,
+            cfa_ctx.as_deref_mut(),
+            None,
+            None,
+            None,
+        );
+
+        if st.is_bottom {
+            continue;
+        }
+
+        if let Some(out_edges) = adj.get(&bid) {
+            for &edge in out_edges {
+                let mut edge_st = st.clone();
+                if let Some((top, cval)) = term {
+                    if top == SsaOp::Branch as u8 {
+                        if edge.edge_kind == 1 {
+                            refine_branch(&mut edge_st, cval, true, rel_summaries, 0);
+                        } else if edge.edge_kind == 2 {
+                            refine_branch(&mut edge_st, cval, false, rel_summaries, 0);
+                        }
+                    } else if top == SsaOp::Switch as u8 && edge.edge_kind == 3 && edge.case_val != NO_INT_VAL {
+                        if let Some(orig) = edge_st.origins.get(&cval).cloned() {
+                            refine_origin_with_val(&mut edge_st, &orig, |av| {
+                                *av = AbstractVal::from_const(edge.case_val);
+                            });
+                        }
+                    }
+                }
+                if edge_st.is_bottom {
+                    continue;
+                }
+                let dst = edge.dst_block;
+                let vc = visit_count.entry(dst).or_insert(0);
+                let widen_delay = if blocks.len() <= 24 { 12 } else { 4 };
+                let widen = loop_headers.contains(&dst) && *vc >= widen_delay;
+                let changed = match in_states.get_mut(&dst) {
+                    None => {
+                        in_states.insert(dst, edge_st);
+                        true
+                    }
+                    Some(existing) => existing.join_from(&edge_st, widen),
+                };
+                if changed {
+                    *vc += 1;
+                    if in_queue.insert(dst) {
+                        let rk = rpo_rank.get(&dst).copied().unwrap_or(usize::MAX);
+                        worklist.push(std::cmp::Reverse((rk, dst)));
+                    }
+                }
+            }
+        }
+    }
+
+    // Phase 1b: 1-Pass Sound Narrowing (Tarski descending iteration `X' = F(X)`)
+    // Recovers tight loop-header & decrement-loop bounds lost during widening without losing soundness.
+    if visit_count.values().any(|&c| c >= 3) {
+        let mut narrow_in: FxHashMap<u32, AbstractState> = FxHashMap::default();
+        narrow_in.insert(entry_id, AbstractState::top());
+        for &blk in blocks {
+            let Some(mut st) = in_states.get(&blk.block_id).cloned() else { continue };
+            if st.is_bottom {
+                continue;
+            }
+            st.vals.clear();
+        st.val_alloc_size.clear();
+        st.val_alloc_exact_cap.clear();
+        st.val_array_cap.clear();
+        st.val_is_sizeof.clear();
+            st.origins.clear();
+            st.pending_call_out_args.clear();
+            st.pending_call_arg_vals.clear();
+        st.expr_keys.clear();
+            let start = blk.inst_start as usize;
+            let end = (start + blk.inst_count as usize).min(shard.ssa_insts.len());
+            let insts = &shard.ssa_insts[start..end];
+            let mut dummy_div = FxHashMap::default();
+            let mut dummy_null = FxHashMap::default();
+            let mut dummy_uaf = FxHashMap::default();
+            let mut dummy_df = FxHashMap::default();
+            let mut dummy_oob = FxHashMap::default();
+            let mut dummy_taint = FxHashSet::default();
+            let mut dummy_bounded_args = FxHashSet::default();
+            let term = step_block(
+                shard,
+                insts,
+                &mut st,
+                summaries,
+                rel_summaries,
+                false,
+                &mut dummy_div,
+                &mut dummy_null,
+                &mut dummy_uaf,
+                &mut dummy_df,
+                &mut dummy_oob,
+                &mut dummy_taint,
+            &mut dummy_bounded_args,
+                param_overrides,
+                cfa_ctx.as_deref_mut(),
+                None,
+                None,
+                None,
+            );
+            if st.is_bottom {
+                continue;
+            }
+            if let Some(out_edges) = adj.get(&blk.block_id) {
+                for &edge in out_edges {
+                    let mut edge_st = st.clone();
+                    if let Some((top, cval)) = term {
+                        if top == SsaOp::Branch as u8 {
+                            if edge.edge_kind == 1 {
+                                refine_branch(&mut edge_st, cval, true, rel_summaries, 0);
+                            } else if edge.edge_kind == 2 {
+                                refine_branch(&mut edge_st, cval, false, rel_summaries, 0);
+                            }
+                        } else if top == SsaOp::Switch as u8 && edge.edge_kind == 3 && edge.case_val != NO_INT_VAL {
+                            if let Some(orig) = edge_st.origins.get(&cval).cloned() {
+                                refine_origin_with_val(&mut edge_st, &orig, |av| {
+                                    *av = AbstractVal::from_const(edge.case_val);
+                                });
+                            }
+                        }
+                    }
+                    if edge_st.is_bottom {
+                        continue;
+                    }
+                    let dst = edge.dst_block;
+                    match narrow_in.get_mut(&dst) {
+                        None => { narrow_in.insert(dst, edge_st); }
+                        Some(existing) => { existing.join_from(&edge_st, false); }
+                    }
+                }
+            }
+        }
+        for (bid, nst) in narrow_in {
+            in_states.insert(bid, nst);
+        }
+    }
+
+    // Phase 2: Final evaluation pass at the converged fixpoint to emit exact verdicts & return states
+    let mut any_reachable_exit = false;
+    let mut exit_freed_inter: Option<FxHashSet<String>> = None;
+    let mut saw_any_exit_blk = false;
+    for &blk in blocks {
+        let is_exit_blk = blk.is_exit != 0 || adj.get(&blk.block_id).is_none_or(|v| v.is_empty());
+        if is_exit_blk {
+            saw_any_exit_blk = true;
+        }
+        let Some(mut st) = in_states.get(&blk.block_id).cloned() else { continue };
+        if st.is_bottom {
+            continue;
+        }
+        st.vals.clear();
+        st.val_alloc_size.clear();
+        st.val_alloc_exact_cap.clear();
+        st.val_array_cap.clear();
+        st.val_is_sizeof.clear();
+        st.origins.clear();
+        st.pending_call_out_args.clear();
+        st.pending_call_arg_vals.clear();
+        st.expr_keys.clear();
+        let start = blk.inst_start as usize;
+        let end = (start + blk.inst_count as usize).min(shard.ssa_insts.len());
+        let insts = &shard.ssa_insts[start..end];
+        let _ = step_block(
+            shard,
+            insts,
+            &mut st,
+            summaries,
+            rel_summaries,
+            true,
+            &mut verdicts.div_verdicts,
+            &mut verdicts.null_verdicts,
+            &mut verdicts.uaf_verdicts,
+            &mut verdicts.df_verdicts,
+            &mut verdicts.oob_verdicts,
+            &mut verdicts.taint_safe_calls,
+            &mut verdicts.taint_bounded_call_args,
+            param_overrides,
+            cfa_ctx.as_deref_mut(),
+            Some(&mut return_states),
+            call_arg_collector.as_deref_mut(),
+            field_write_collector.as_deref_mut(),
+        );
+        let has_return = insts.iter().any(|i| i.op == SsaOp::Return as u8);
+        if (is_exit_blk || has_return) && !st.is_bottom {
+            any_reachable_exit = true;
+            let freed_here: FxHashSet<String> = st
+                .heap_vars
+                .iter()
+                .filter_map(|(k, &hs)| if hs == HeapState::Freed { Some(k.clone()) } else { None })
+                .collect();
+            exit_freed_inter = Some(match exit_freed_inter {
+                None => freed_here,
+                Some(prev) => prev.intersection(&freed_here).cloned().collect(),
+            });
+        }
+    }
+    verdicts.all_exits_unreachable = saw_any_exit_blk && !any_reachable_exit && return_states.is_empty();
+    if let Some(fi) = exit_freed_inter {
+        verdicts.freed_vars_at_exit = fi;
+    }
+
+    let _ = fn_id;
+    (verdicts, return_states)
+}
+
+const KNOWN_READONLY_STDLIB: &[&str] = &[
+    "strlen", "strnlen", "strcmp", "strncmp", "strcasecmp", "strncasecmp",
+    "memcmp", "strchr", "strrchr", "strstr", "memchr", "strerror",
+    "abs", "labs", "llabs", "fabs", "fabsf", "fabsl",
+    "sqrt", "cbrt", "pow", "log", "log2", "log10", "exp", "floor", "ceil", "round",
+    "sin", "cos", "tan", "atan", "atan2", "hypot", "isnan", "isinf", "isfinite",
+    "rand", "random", "lrand48", "mrand48", "drand48", "arc4random",
+    "time", "clock", "gettimeofday", "clock_gettime", "gmtime", "localtime",
+    "gmtime_r", "localtime_r", "difftime", "mktime", "getrusage",
+    "getpid", "getppid", "getuid", "geteuid", "pthread_self", "getpagesize", "sysconf",
+    "ntohs", "ntohl", "htons", "htonl", "bswap_16", "bswap_32", "bswap_64",
+    "__builtin_bswap16", "__builtin_bswap32", "__builtin_bswap64",
+    "__builtin_clz", "__builtin_clzl", "__builtin_clzll",
+    "__builtin_ctz", "__builtin_ctzl", "__builtin_ctzll",
+    "__builtin_popcount", "__builtin_popcountl", "__builtin_popcountll",
+    "isdigit", "isalpha", "isalnum", "isspace", "isxdigit", "isupper", "islower",
+    "tolower", "toupper",
+    "printf", "fprintf", "vprintf", "vfprintf", "puts", "fputs", "putchar", "syslog",
+    "malloc", "calloc", "free", "xmalloc", "xcalloc", "zmalloc", "zcalloc",
+];
+
+fn is_known_readonly_stdlib(name: &str) -> bool {
+    KNOWN_READONLY_STDLIB.contains(&name)
+}
+
+/// Computes whole-program V2 interprocedural summaries:
+/// 1. Transitive Mod/Ref modified field sets per function (`fn_mod_fields`)
+/// 2. Multi-pass (3-hop) bottom-up relational summaries (`ret == 0 => *out != NULL`, `return_vals`)
+/// 3. Top-down joined argument intervals for TU-local `static` functions (`static_param_vals`)
+pub fn compute_v2_relational_summaries(
+    shards: &[TuShard],
+    summaries: Option<&FunctionSummaries>,
+) -> V2RelationalSummaries {
+    let mut rel = V2RelationalSummaries::default();
+
+    // --- Step 1: Collect defined functions, direct FieldStore mods, and direct call edges ---
+    let mut defined_fns: FxHashSet<String> = FxHashSet::default();
+    let mut direct_mods: FxHashMap<String, Option<FxHashSet<String>>> = FxHashMap::default();
+    let mut direct_callees: FxHashMap<String, FxHashSet<String>> = FxHashMap::default();
+
+    for shard in shards {
+        if shard.ssa_blocks.is_empty() {
+            continue;
+        }
+        let mut fn_blocks: FxHashMap<u32, Vec<&SsaBlockMeta>> = FxHashMap::default();
+        for b in &shard.ssa_blocks {
+            fn_blocks.entry(b.enclosing_fn).or_default().push(b);
+        }
+        for (&fn_id, blocks) in &fn_blocks {
+            let idx = fn_id as usize;
+            if idx >= shard.node_sym.len() {
+                continue;
+            }
+            let raw_fn_name = shard.symbol_str(shard.node_sym[idx].0);
+            if raw_fn_name.is_empty() {
+                continue;
+            }
+            let is_static = idx < shard.node_flags.len()
+                && (shard.node_flags[idx] & cpg_core::NodeFlags::IS_STATIC) != 0;
+            let fn_name_owned = if is_static {
+                format!("{}::{raw_fn_name}", shard.tu_name)
+            } else {
+                raw_fn_name.to_string()
+            };
+            let fn_name = fn_name_owned.as_str();
+            defined_fns.insert(fn_name.to_string());
+            let mut mods = FxHashSet::default();
+            let mut unknown = false;
+            let mut callees = FxHashSet::default();
+            for &b in blocks {
+                let st = b.inst_start as usize;
+                let en = (st + b.inst_count as usize).min(shard.ssa_insts.len());
+                for inst in &shard.ssa_insts[st..en] {
+                    if inst.op == SsaOp::FieldStore as u8 {
+                        let fsym = shard.symbol_str(inst.sym_id);
+                        if !fsym.is_empty() {
+                            mods.insert(fsym.to_string());
+                        } else {
+                            unknown = true;
+                        }
+                    } else if inst.op == SsaOp::Call as u8 {
+                        let cname = shard.symbol_str(inst.sym_id);
+                        if cname.is_empty() {
+                            unknown = true; // indirect call
+                        } else if !is_known_readonly_stdlib(cname) {
+                            callees.insert(format!("{}::{cname}", shard.tu_name));
+                            callees.insert(cname.to_string());
+                        }
+                    }
+                }
+            }
+            direct_mods
+                .entry(fn_name.to_string())
+                .and_modify(|cur| match cur {
+                    None => {}
+                    Some(set) => {
+                        if unknown {
+                            *cur = None;
+                        } else {
+                            set.extend(mods.iter().cloned());
+                        }
+                    }
+                })
+                .or_insert_with(|| if unknown { None } else { Some(mods) });
+            direct_callees
+                .entry(fn_name.to_string())
+                .or_default()
+                .extend(callees);
+        }
+    }
+
+    // Seed known readonly stdlib functions with empty mod set
+    for &ro in KNOWN_READONLY_STDLIB {
+        rel.fn_mod_fields.insert(ro.to_string(), Some(FxHashSet::default()));
+    }
+    for (f, m) in direct_mods {
+        rel.fn_mod_fields.insert(f, m);
+    }
+
+    // 6-hop Mod/Ref fixpoint closure
+    for _ in 0..6 {
+        let mut changed = false;
+        let snapshot = rel.fn_mod_fields.clone();
+        for (caller, callees) in &direct_callees {
+            let Some(Some(cur_mods)) = rel.fn_mod_fields.get_mut(caller) else {
+                continue;
+            };
+            let mut becomes_unknown = false;
+            for callee in callees {
+                if callee.contains("::") && !defined_fns.contains(callee) {
+                    continue;
+                }
+                if !defined_fns.contains(callee) && !is_known_readonly_stdlib(callee) {
+                    // Check if TU-local static version exists for this caller
+                    if let Some((tu_pref, _)) = caller.split_once("::") {
+                        let local_c = format!("{tu_pref}::{callee}");
+                        if defined_fns.contains(&local_c) {
+                            continue;
+                        }
+                    }
+                    becomes_unknown = true;
+                    break;
+                }
+                match snapshot.get(callee) {
+                    Some(Some(cmods)) => {
+                        for mf in cmods {
+                            if cur_mods.insert(mf.clone()) {
+                                changed = true;
+                            }
+                        }
+                    }
+                    _ => {
+                        becomes_unknown = true;
+                        break;
+                    }
+                }
+            }
+            if becomes_unknown {
+                rel.fn_mod_fields.insert(caller.clone(), None);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    // --- Step 2: 3-pass Bottom-Up Relational Summary Propagation + Whole-Program Field Invariants ---
+    let mut global_field_writes: FxHashMap<String, AbstractVal> = FxHashMap::default();
+    for pass in 0..3 {
+        let prev_rel = rel.clone();
+        let mut pass_changed = false;
+        if pass == 2 {
+            global_field_writes.clear();
+        }
+
+        for shard in shards {
+            if shard.ssa_blocks.is_empty() {
+                continue;
+            }
+            let mut fn_blocks: FxHashMap<u32, Vec<&SsaBlockMeta>> = FxHashMap::default();
+            let mut fn_edges: FxHashMap<u32, Vec<&SsaEdgeMeta>> = FxHashMap::default();
+            for b in &shard.ssa_blocks {
+                fn_blocks.entry(b.enclosing_fn).or_default().push(b);
+            }
+            for e in &shard.ssa_edges {
+                fn_edges.entry(e.enclosing_fn).or_default().push(e);
+            }
+
+            let mut tu_call_args: FxHashMap<(String, u16), AbstractVal> = FxHashMap::default();
+            let collect_topdown = pass == 2;
+
+            for (&fn_id, blocks) in &fn_blocks {
+                let idx = fn_id as usize;
+                if idx >= shard.node_sym.len() {
+                    continue;
+                }
+                let raw_fn_name = shard.symbol_str(shard.node_sym[idx].0);
+                if raw_fn_name.is_empty() {
+                    continue;
+                }
+                let is_static = idx < shard.node_flags.len()
+                    && (shard.node_flags[idx] & cpg_core::NodeFlags::IS_STATIC) != 0;
+                let fn_name_owned = if is_static {
+                    format!("{}::{raw_fn_name}", shard.tu_name)
+                } else {
+                    raw_fn_name.to_string()
+                };
+                let fn_name = fn_name_owned.as_str();
+                let edges = fn_edges.get(&fn_id).map(|v| v.as_slice()).unwrap_or(&[]);
+
+                let mut param_indices: Vec<(u16, String)> = Vec::new();
+                for &b in blocks {
+                    if b.is_entry != 0 {
+                        let st = b.inst_start as usize;
+                        let en = (st + b.inst_count as usize).min(shard.ssa_insts.len());
+                        for inst in &shard.ssa_insts[st..en] {
+                            if inst.op == SsaOp::Param as u8 && inst.sym_id != SYM_NONE && inst.const_val >= 0 {
+                                let pname = shard.symbol_str(inst.sym_id);
+                                if !pname.is_empty() {
+                                    param_indices.push((inst.const_val as u16, pname.to_string()));
+                                }
+                            }
+                        }
+                        break;
+                    }
+                }
+
+                let (fv_sum, ret_states) = analyze_function_ssa_with_collector(
+                    shard,
+                    fn_id,
+                    blocks,
+                    edges,
+                    summaries,
+                    &prev_rel,
+                    if collect_topdown { Some(&mut tu_call_args) } else { None },
+                    if collect_topdown { Some(&mut global_field_writes) } else { None },
+                );
+                if fv_sum.all_exits_unreachable {
+                    if rel.v2_noreturn_fns.insert(fn_name.to_string()) {
+                        pass_changed = true;
+                    }
+                }
+                if !fv_sum.freed_vars_at_exit.is_empty() {
+                    for (pidx, pname) in &param_indices {
+                        if fv_sum.freed_vars_at_exit.contains(pname) {
+                            if rel.frees_arg.entry(fn_name.to_string()).or_default().insert(*pidx) {
+                                pass_changed = true;
+                            }
+                        }
+                    }
+                }
+                if ret_states.is_empty() {
+                    continue;
+                }
+
+                let mut joined_ret = AbstractVal::BOTTOM;
+                let mut zero_ret_count = 0usize;
+                let mut nonzero_ret_count = 0usize;
+                let mut zero_nonnull_counts: FxHashMap<u16, usize> = FxHashMap::default();
+                let mut nonzero_nonnull_counts: FxHashMap<u16, usize> = FxHashMap::default();
+                let mut zero_unchanged_counts: FxHashMap<u16, usize> = FxHashMap::default();
+                let mut nonzero_unchanged_counts: FxHashMap<u16, usize> = FxHashMap::default();
+
+                for (rv, vars) in &ret_states {
+                    joined_ret = joined_ret.join(*rv);
+                    if rv.is_proven_zero() {
+                        zero_ret_count += 1;
+                        for (pidx, pname) in &param_indices {
+                            let dkey = format!("*{pname}");
+                            match vars.get(&dkey) {
+                                Some(v) if v.is_proven_nonnull() => {
+                                    *zero_nonnull_counts.entry(*pidx).or_insert(0) += 1;
+                                }
+                                None => {
+                                    *zero_unchanged_counts.entry(*pidx).or_insert(0) += 1;
+                                }
+                                _ => {}
+                            }
+                        }
+                    } else if rv.is_proven_nonzero() {
+                        nonzero_ret_count += 1;
+                        for (pidx, pname) in &param_indices {
+                            let dkey = format!("*{pname}");
+                            match vars.get(&dkey) {
+                                Some(v) if v.is_proven_nonnull() => {
+                                    *nonzero_nonnull_counts.entry(*pidx).or_insert(0) += 1;
+                                }
+                                None => {
+                                    *nonzero_unchanged_counts.entry(*pidx).or_insert(0) += 1;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+
+                if !joined_ret.is_bottom() && joined_ret != AbstractVal::TOP {
+                    let prev_v = rel.return_vals.get(fn_name).copied();
+                    let next_v = match prev_v {
+                        Some(p) => p.join(joined_ret),
+                        None => joined_ret,
+                    };
+                    if prev_v != Some(next_v) {
+                        rel.return_vals.insert(fn_name.to_string(), next_v);
+                        pass_changed = true;
+                    }
+                }
+                if zero_ret_count > 0 {
+                    for (pidx, cnt) in zero_nonnull_counts {
+                        if cnt == zero_ret_count
+                            && rel.ret_zero_nonnull_outs.entry(fn_name.to_string()).or_default().insert(pidx)
+                        {
+                            pass_changed = true;
+                        }
+                    }
+                    for (pidx, cnt) in zero_unchanged_counts {
+                        if cnt == zero_ret_count
+                            && rel.ret_zero_unchanged_outs.entry(fn_name.to_string()).or_default().insert(pidx)
+                        {
+                            pass_changed = true;
+                        }
+                    }
+                }
+                if nonzero_ret_count > 0 {
+                    for (pidx, cnt) in nonzero_nonnull_counts {
+                        if cnt == nonzero_ret_count
+                            && rel.ret_nonzero_nonnull_outs.entry(fn_name.to_string()).or_default().insert(pidx)
+                        {
+                            pass_changed = true;
+                        }
+                    }
+                    for (pidx, cnt) in nonzero_unchanged_counts {
+                        if cnt == nonzero_ret_count
+                            && rel.ret_nonzero_unchanged_outs.entry(fn_name.to_string()).or_default().insert(pidx)
+                        {
+                            pass_changed = true;
+                        }
+                    }
+                }
+            }
+
+            // Step 3 (on final pass): Populate top-down static function parameter intervals
+            if collect_topdown {
+                for (&fn_id, _) in &fn_blocks {
+                    let idx = fn_id as usize;
+                    if idx >= shard.node_flags.len() {
+                        continue;
+                    }
+                    if (shard.node_flags[idx] & cpg_core::NodeFlags::IS_STATIC) == 0 {
+                        continue;
+                    }
+                    let fn_name = shard.symbol_str(shard.node_sym[idx].0);
+                    if fn_name.is_empty() {
+                        continue;
+                    }
+                    for ((cname, aidx), &aval) in &tu_call_args {
+                        if cname == fn_name && !aval.is_bottom() && aval != AbstractVal::TOP {
+                            rel.static_param_vals.insert(
+                                (shard.tu_name.clone(), fn_name.to_string(), *aidx),
+                                aval,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        if pass == 1 && !pass_changed {
+            // Still run pass 2 once to collect top-down static_param_vals
+        }
+    }
+
+    for (fkey, fval) in global_field_writes {
+        if !fval.is_bottom() && fval != AbstractVal::TOP && (fval.is_proven_nonzero() || fval.is_proven_nonnull()) {
+            rel.field_invariants.insert(fkey, fval);
+        }
+    }
+
+    rel
+}
+
+/// Runs V2 abstract interpretation across all functions in a `TuShard`.
+pub fn analyze_shard_v2(
+    shard: &TuShard,
+    summaries: Option<&FunctionSummaries>,
+    rel_summaries: &V2RelationalSummaries,
+) -> FxHashMap<u32, V2FunctionVerdicts> {
+    let mut out = FxHashMap::default();
+    if shard.ssa_blocks.is_empty() {
+        return out;
+    }
+    let mut fn_blocks: FxHashMap<u32, Vec<&SsaBlockMeta>> = FxHashMap::default();
+    let mut fn_edges: FxHashMap<u32, Vec<&SsaEdgeMeta>> = FxHashMap::default();
+    for b in &shard.ssa_blocks {
+        fn_blocks.entry(b.enclosing_fn).or_default().push(b);
+    }
+    for e in &shard.ssa_edges {
+        fn_edges.entry(e.enclosing_fn).or_default().push(e);
+    }
+    let mut fn_name_to_id: FxHashMap<String, u32> = FxHashMap::default();
+    for &fn_id in fn_blocks.keys() {
+        let idx = fn_id as usize;
+        if idx < shard.node_sym.len() {
+            let raw = shard.symbol_str(shard.node_sym[idx].0);
+            if !raw.is_empty() {
+                let is_static = idx < shard.node_flags.len()
+                    && (shard.node_flags[idx] & cpg_core::NodeFlags::IS_STATIC) != 0;
+                if is_static {
+                    fn_name_to_id.insert(format!("{}::{raw}", shard.tu_name), fn_id);
+                } else {
+                    fn_name_to_id.insert(raw.to_string(), fn_id);
+                }
+            }
+        }
+    }
+    let mut cfa = OneCfaCtx {
+        fn_name_to_id: &fn_name_to_id,
+        fn_blocks: &fn_blocks,
+        fn_edges: &fn_edges,
+        cache: FxHashMap::default(),
+        depth: 0,
+    };
+    for (&fn_id, blocks) in &fn_blocks {
+        let edges = fn_edges.get(&fn_id).map(|v| v.as_slice()).unwrap_or(&[]);
+        let (verdicts, _) = analyze_function_ssa_core(
+            shard,
+            fn_id,
+            blocks,
+            edges,
+            summaries,
+            rel_summaries,
+            None,
+            Some(&mut cfa),
+            None,
+            None,
+        );
+        out.insert(fn_id, verdicts);
+    }
+    out
+}
+
+/// Computes whole-program V2 SSA IR taint-bounds proofs (both direct safe sinks and 1-CFA bounded call arguments).
+pub fn compute_v2_taint_proofs(
+    shards: &[TuShard],
+    summaries: Option<&FunctionSummaries>,
+) -> V2TaintProofs {
+    let mut proofs = V2TaintProofs::default();
+    let rel = compute_v2_relational_summaries(shards, summaries);
+    let mut node_base = 0u32;
+    for shard in shards {
+        let by_fn = analyze_shard_v2(shard, summaries, &rel);
+        for fv in by_fn.values() {
+            for &local_nid in &fv.taint_safe_calls {
+                proofs.safe_sinks.insert(node_base + local_nid);
+            }
+            for &(local_nid, arg_idx) in &fv.taint_bounded_call_args {
+                proofs.bounded_call_args.insert((node_base + local_nid, arg_idx));
+            }
+        }
+        node_base = node_base.saturating_add(shard.node_span.len() as u32);
+    }
+    proofs
+}
+
+/// Computes global NodeIds (`node_base + cpg_node`) of memory/alloc sink calls proven upper-bounded by V2 SSA IR.
+pub fn compute_v2_taint_safe_sinks(
+    shards: &[TuShard],
+    summaries: Option<&FunctionSummaries>,
+) -> FxHashSet<u32> {
+    compute_v2_taint_proofs(shards, summaries).safe_sinks
+}

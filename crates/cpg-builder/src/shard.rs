@@ -195,6 +195,113 @@ pub struct SymbolUsrMeta {
     pub _pad: [u8; 3],
 }
 
+
+/// V2 Unified SSA IR opcode (3-address compiler IR lowered directly from `clang::CFG::buildCFG`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub enum SsaOp {
+    Nop = 0,
+    ConstInt = 1,
+    ConstNull = 2,
+    Param = 3,
+    Alloca = 4,
+    AddrOf = 5,
+    Load = 6,
+    Store = 7,
+    FieldAddr = 8,
+    FieldLoad = 9,
+    FieldStore = 10,
+    Deref = 11,
+    Copy = 12,
+    Add = 13,
+    Sub = 14,
+    Mul = 15,
+    Div = 16,
+    Rem = 17,
+    BitAnd = 18,
+    BitOr = 19,
+    BitXor = 20,
+    Shl = 21,
+    Shr = 22,
+    Neg = 23,
+    LogNot = 24,
+    CmpLt = 25,
+    CmpLe = 26,
+    CmpGt = 27,
+    CmpGe = 28,
+    CmpEq = 29,
+    CmpNe = 30,
+    LogAnd = 31,
+    LogOr = 32,
+    Select = 33,
+    Call = 34,
+    CallArg = 35,
+    Branch = 36,
+    Return = 37,
+    Assume = 38,
+    Sizeof = 39,
+    Switch = 40,
+}
+
+pub struct SsaFlags;
+impl SsaFlags {
+    pub const NONE: u8 = 0;
+    pub const IS_UNSIGNED: u8 = 1 << 0;
+    pub const IS_POINTER: u8 = 1 << 1;
+    pub const IS_NULLABLE_ALLOC: u8 = 1 << 2;
+    pub const IS_NONNULL_ALLOC: u8 = 1 << 3;
+    pub const IS_NORETURN: u8 = 1 << 4;
+    pub const HAS_CONST_VAL: u8 = 1 << 5;
+    pub const IS_GLOBAL: u8 = 1 << 6;
+    pub const IS_STATIC_CONST: u8 = 1 << 7;
+}
+
+/// V2 Unified SSA CFG basic block header.
+/// 24 bytes exact.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, Pod, Zeroable)]
+pub struct SsaBlockMeta {
+    pub enclosing_fn: u32,
+    pub block_id: u32,
+    pub inst_start: u32,
+    pub inst_count: u32,
+    pub is_entry: u8,
+    pub is_exit: u8,
+    pub _pad: [u8; 6],
+}
+
+/// V2 Unified SSA CFG edge (`edge_kind`: 0=Uncond, 1=True, 2=False, 3=SwitchCase, 4=SwitchDefault).
+/// 24 bytes exact.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, Pod, Zeroable)]
+pub struct SsaEdgeMeta {
+    pub case_val: i64,
+    pub enclosing_fn: u32,
+    pub src_block: u32,
+    pub dst_block: u32,
+    pub edge_kind: u8,
+    pub _pad: [u8; 3],
+}
+
+/// V2 Unified 3-address SSA IR instruction lowered from `clang::CFG::buildCFG`.
+/// 48 bytes exact.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, Pod, Zeroable)]
+pub struct SsaInstMeta {
+    pub const_val: i64,
+    pub enclosing_fn: u32,
+    pub block_id: u32,
+    pub cpg_node: u32,
+    pub dst_val: u32,
+    pub src1_val: u32,
+    pub src2_val: u32,
+    pub sym_id: u32,
+    pub type_sym: u32,
+    pub op: u8,
+    pub flags: u8,
+    pub _pad: [u8; 6],
+}
+
 const _: () = {
     assert!(std::mem::size_of::<InitBinding>() == 48);
     assert!(std::mem::size_of::<CallSiteMeta>() == 56);
@@ -209,6 +316,9 @@ const _: () = {
     assert!(std::mem::size_of::<CallArgMeta>() == 24);
     assert!(std::mem::size_of::<PathCondMeta>() == 32);
     assert!(std::mem::size_of::<SymbolUsrMeta>() == 16);
+    assert!(std::mem::size_of::<SsaBlockMeta>() == 24);
+    assert!(std::mem::size_of::<SsaEdgeMeta>() == 24);
+    assert!(std::mem::size_of::<SsaInstMeta>() == 48);
 };
 
 /// Immutable per-TU binary shard ready to be sent across threads or cached on disk.
@@ -236,6 +346,9 @@ pub struct TuShard {
     pub call_args: Vec<CallArgMeta>,
     pub path_conds: Vec<PathCondMeta>,
     pub symbol_usrs: Vec<SymbolUsrMeta>,
+    pub ssa_blocks: Vec<SsaBlockMeta>,
+    pub ssa_edges: Vec<SsaEdgeMeta>,
+    pub ssa_insts: Vec<SsaInstMeta>,
 }
 
 impl TuShard {
@@ -280,6 +393,9 @@ impl TuShard {
         self.call_args = Vec::new();
         self.path_conds = Vec::new();
         self.symbol_usrs = Vec::new();
+        self.ssa_blocks = Vec::new();
+        self.ssa_edges = Vec::new();
+        self.ssa_insts = Vec::new();
     }
 }
 
@@ -311,6 +427,9 @@ pub struct TuShardBuilder {
     call_args: Vec<CallArgMeta>,
     path_conds: Vec<PathCondMeta>,
     symbol_usrs: Vec<SymbolUsrMeta>,
+    ssa_blocks: Vec<SsaBlockMeta>,
+    ssa_edges: Vec<SsaEdgeMeta>,
+    ssa_insts: Vec<SsaInstMeta>,
 }
 
 impl TuShardBuilder {
@@ -347,6 +466,9 @@ impl TuShardBuilder {
             call_args: Vec::new(),
             path_conds: Vec::new(),
             symbol_usrs: Vec::new(),
+            ssa_blocks: Vec::new(),
+            ssa_edges: Vec::new(),
+            ssa_insts: Vec::new(),
         }
     }
 
@@ -366,6 +488,10 @@ impl TuShardBuilder {
     }
 
     #[inline]
+    pub fn num_nodes(&self) -> usize {
+        self.node_kind.len()
+    }
+
     pub fn add_node(
         &mut self,
         kind: NodeKind,
@@ -445,6 +571,18 @@ impl TuShardBuilder {
         self.symbol_usrs.push(u);
     }
 
+    pub fn add_ssa_block(&mut self, b: SsaBlockMeta) {
+        self.ssa_blocks.push(b);
+    }
+
+    pub fn add_ssa_edge(&mut self, e: SsaEdgeMeta) {
+        self.ssa_edges.push(e);
+    }
+
+    pub fn add_ssa_inst(&mut self, i: SsaInstMeta) {
+        self.ssa_insts.push(i);
+    }
+
     pub fn finish(self) -> TuShard {
         let mut edges_vec: Vec<(u32, Vec<(u32, u32)>)> = self
             .edges
@@ -479,6 +617,9 @@ impl TuShardBuilder {
             call_args: self.call_args,
             path_conds: self.path_conds,
             symbol_usrs: self.symbol_usrs,
+            ssa_blocks: self.ssa_blocks,
+            ssa_edges: self.ssa_edges,
+            ssa_insts: self.ssa_insts,
         }
     }
 }

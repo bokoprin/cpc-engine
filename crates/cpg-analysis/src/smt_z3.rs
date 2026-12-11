@@ -19,6 +19,7 @@ pub enum Z3Lbool {
 
 #[cfg(feature = "z3-ffi")]
 #[link(name = "z3")]
+#[allow(dead_code)]
 extern "C" {
     fn Z3_mk_config() -> *mut c_void;
     fn Z3_del_config(c: *mut c_void);
@@ -43,6 +44,24 @@ extern "C" {
     fn Z3_mk_not(ctx: *mut c_void, t: *mut c_void) -> *mut c_void;
     fn Z3_solver_assert(ctx: *mut c_void, s: *mut c_void, a: *mut c_void);
     fn Z3_solver_check(ctx: *mut c_void, s: *mut c_void) -> c_int;
+    // QF_BV BitVector C FFI for exact 32/64-bit arithmetic, bitmasks, shifts & overflow proofs
+    fn Z3_mk_bv_sort(ctx: *mut c_void, sz: c_uint) -> *mut c_void;
+    fn Z3_mk_unsigned_int64(ctx: *mut c_void, v: u64, ty: *mut c_void) -> *mut c_void;
+    fn Z3_mk_bvadd(ctx: *mut c_void, t1: *mut c_void, t2: *mut c_void) -> *mut c_void;
+    fn Z3_mk_bvsub(ctx: *mut c_void, t1: *mut c_void, t2: *mut c_void) -> *mut c_void;
+    fn Z3_mk_bvmul(ctx: *mut c_void, t1: *mut c_void, t2: *mut c_void) -> *mut c_void;
+    fn Z3_mk_bvand(ctx: *mut c_void, t1: *mut c_void, t2: *mut c_void) -> *mut c_void;
+    fn Z3_mk_bvor(ctx: *mut c_void, t1: *mut c_void, t2: *mut c_void) -> *mut c_void;
+    fn Z3_mk_bvlshr(ctx: *mut c_void, t1: *mut c_void, t2: *mut c_void) -> *mut c_void;
+    fn Z3_mk_bvslt(ctx: *mut c_void, t1: *mut c_void, t2: *mut c_void) -> *mut c_void;
+    fn Z3_mk_bvsle(ctx: *mut c_void, t1: *mut c_void, t2: *mut c_void) -> *mut c_void;
+    fn Z3_mk_bvsgt(ctx: *mut c_void, t1: *mut c_void, t2: *mut c_void) -> *mut c_void;
+    fn Z3_mk_bvsge(ctx: *mut c_void, t1: *mut c_void, t2: *mut c_void) -> *mut c_void;
+    fn Z3_mk_bvult(ctx: *mut c_void, t1: *mut c_void, t2: *mut c_void) -> *mut c_void;
+    fn Z3_mk_bvule(ctx: *mut c_void, t1: *mut c_void, t2: *mut c_void) -> *mut c_void;
+    fn Z3_mk_bvugt(ctx: *mut c_void, t1: *mut c_void, t2: *mut c_void) -> *mut c_void;
+    fn Z3_mk_bvuge(ctx: *mut c_void, t1: *mut c_void, t2: *mut c_void) -> *mut c_void;
+    fn Z3_mk_bvmul_no_overflow(ctx: *mut c_void, t1: *mut c_void, t2: *mut c_void, is_signed: bool) -> *mut c_void;
 }
 
 #[cfg(feature = "z3-ffi")]
@@ -544,4 +563,225 @@ mod tests {
         assert_eq!(infer_bitmask_or_shift_bounds("flags | 1"), Some((1, i64::MAX)));
         assert_eq!(infer_bitmask_or_shift_bounds("1U << n"), Some((1, i64::MAX)));
     }
+}
+
+
+/// Exact BitVector (`QF_BV`) symbolic constraint for Stage-2 demand-driven refutation.
+#[derive(Clone, Debug)]
+pub enum BvConstraint {
+    /// `dst == (src & mask)`
+    MaskEq(String, String, u64),
+    /// `dst == (src | bits)`
+    OrConstEq(String, String, u64),
+    /// `dst == (src >> shift)` (logical unsigned right shift)
+    LShrEq(String, String, u32),
+    /// `dst == src + c`
+    AddConstEq(String, String, i64),
+    /// Signed comparisons against constant
+    SltConst(String, i64),
+    SleConst(String, i64),
+    SgtConst(String, i64),
+    SgeConst(String, i64),
+    /// Unsigned comparisons against constant
+    UltConst(String, u64),
+    UleConst(String, u64),
+    UgtConst(String, u64),
+    UgeConst(String, u64),
+    /// Exact bitvector equality / inequality
+    EqConst(String, u64),
+    NeConst(String, u64),
+    /// Asserts that `var * factor` DOES overflow `bitwidth`-bit arithmetic (`!bvmul_no_overflow`).
+    MulOverflows(String, u64, bool),
+}
+
+/// Stage-2 Demand-Driven Z3 `QF_BV` BitVector Path Feasibility Refuter.
+/// Solves exact 32-bit or 64-bit bitmask, shift, bitwise-OR, wrap-around, and multiplication
+/// overflow constraints with a 50ms timeout.
+pub fn check_bv_path_feasible(constraints: &[BvConstraint], bitwidth: u32) -> FeasibilityResult {
+    if constraints.is_empty() {
+        return FeasibilityResult::Sat;
+    }
+    let bw = bitwidth.clamp(8, 64);
+    let max_u: u64 = if bw >= 64 { u64::MAX } else { (1u64 << bw) - 1 };
+
+    // Fast O(1) sound bitvector pre-check (also serves as exact fallback when z3-ffi is disabled):
+    // 1. `(x | bits) == 0` where `(bits & max_u) != 0` is mathematically UNSAT.
+    // 2. `var <= hi` AND `var * factor` overflows `bw`-bit unsigned when `hi <= max_u / factor` is UNSAT.
+    {
+        let mut eq_zero_vars: rustc_hash::FxHashSet<&str> = rustc_hash::FxHashSet::default();
+        let mut ule_bounds: rustc_hash::FxHashMap<&str, u64> = rustc_hash::FxHashMap::default();
+        for c in constraints {
+            match c {
+                BvConstraint::EqConst(v, 0) => { eq_zero_vars.insert(v.as_str()); }
+                BvConstraint::UleConst(v, hi) => {
+                    ule_bounds
+                        .entry(v.as_str())
+                        .and_modify(|e| *e = (*e).min(*hi))
+                        .or_insert(*hi);
+                }
+                BvConstraint::UltConst(v, hi) => {
+                    let eff = hi.saturating_sub(1);
+                    ule_bounds
+                        .entry(v.as_str())
+                        .and_modify(|e| *e = (*e).min(eff))
+                        .or_insert(eff);
+                }
+                _ => {}
+            }
+        }
+        for c in constraints {
+            match c {
+                BvConstraint::OrConstEq(dst, _, bits) if (*bits & max_u) != 0 => {
+                    if eq_zero_vars.contains(dst.as_str()) {
+                        return FeasibilityResult::Unsat;
+                    }
+                }
+                BvConstraint::MulOverflows(v, factor, is_signed) => {
+                    let limit = if *is_signed {
+                        (max_u >> 1) / (*factor).max(1)
+                    } else {
+                        max_u / (*factor).max(1)
+                    };
+                    if ule_bounds.get(v.as_str()).is_some_and(|&hi| hi <= limit) {
+                        return FeasibilityResult::Unsat;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    #[cfg(feature = "z3-ffi")]
+    {
+        return Z3_TLS.with(|cell| unsafe {
+            let mut slot = cell.borrow_mut();
+            let z3 = slot.get_or_insert_with(|| ThreadLocalZ3::new());
+            let ctx = z3.ctx;
+            let solver = z3.solver;
+            let bv_sort = Z3_mk_bv_sort(ctx, bw);
+
+            Z3_solver_push(ctx, solver);
+
+            let mut vars: rustc_hash::FxHashMap<String, *mut c_void> =
+                rustc_hash::FxHashMap::default();
+            let mut get_bv = |name: &str| -> *mut c_void {
+                if let Some(&v) = vars.get(name) {
+                    return v;
+                }
+                let cs = sanitize_c_name(name);
+                let sym = Z3_mk_string_symbol(ctx, cs.as_ptr());
+                let c = Z3_mk_const(ctx, sym, bv_sort);
+                vars.insert(name.to_string(), c);
+                c
+            };
+
+            for c in constraints {
+                let expr = match c {
+                    BvConstraint::MaskEq(dst, src, mask) => {
+                        let m = Z3_mk_unsigned_int64(ctx, *mask, bv_sort);
+                        let and_e = Z3_mk_bvand(ctx, get_bv(src), m);
+                        Z3_mk_eq(ctx, get_bv(dst), and_e)
+                    }
+                    BvConstraint::OrConstEq(dst, src, bits) => {
+                        let b = Z3_mk_unsigned_int64(ctx, *bits, bv_sort);
+                        let or_e = Z3_mk_bvor(ctx, get_bv(src), b);
+                        Z3_mk_eq(ctx, get_bv(dst), or_e)
+                    }
+                    BvConstraint::LShrEq(dst, src, shift) => {
+                        let sh = Z3_mk_unsigned_int64(ctx, *shift as u64, bv_sort);
+                        let shr_e = Z3_mk_bvlshr(ctx, get_bv(src), sh);
+                        Z3_mk_eq(ctx, get_bv(dst), shr_e)
+                    }
+                    BvConstraint::AddConstEq(dst, src, k) => {
+                        let kv = Z3_mk_unsigned_int64(ctx, *k as u64, bv_sort);
+                        let add_e = Z3_mk_bvadd(ctx, get_bv(src), kv);
+                        Z3_mk_eq(ctx, get_bv(dst), add_e)
+                    }
+                    BvConstraint::SltConst(v, k) => {
+                        Z3_mk_bvslt(ctx, get_bv(v), Z3_mk_unsigned_int64(ctx, *k as u64, bv_sort))
+                    }
+                    BvConstraint::SleConst(v, k) => {
+                        Z3_mk_bvsle(ctx, get_bv(v), Z3_mk_unsigned_int64(ctx, *k as u64, bv_sort))
+                    }
+                    BvConstraint::SgtConst(v, k) => {
+                        Z3_mk_bvsgt(ctx, get_bv(v), Z3_mk_unsigned_int64(ctx, *k as u64, bv_sort))
+                    }
+                    BvConstraint::SgeConst(v, k) => {
+                        Z3_mk_bvsge(ctx, get_bv(v), Z3_mk_unsigned_int64(ctx, *k as u64, bv_sort))
+                    }
+                    BvConstraint::UltConst(v, k) => {
+                        Z3_mk_bvult(ctx, get_bv(v), Z3_mk_unsigned_int64(ctx, *k, bv_sort))
+                    }
+                    BvConstraint::UleConst(v, k) => {
+                        Z3_mk_bvule(ctx, get_bv(v), Z3_mk_unsigned_int64(ctx, *k, bv_sort))
+                    }
+                    BvConstraint::UgtConst(v, k) => {
+                        Z3_mk_bvugt(ctx, get_bv(v), Z3_mk_unsigned_int64(ctx, *k, bv_sort))
+                    }
+                    BvConstraint::UgeConst(v, k) => {
+                        Z3_mk_bvuge(ctx, get_bv(v), Z3_mk_unsigned_int64(ctx, *k, bv_sort))
+                    }
+                    BvConstraint::EqConst(v, k) => {
+                        Z3_mk_eq(ctx, get_bv(v), Z3_mk_unsigned_int64(ctx, *k, bv_sort))
+                    }
+                    BvConstraint::NeConst(v, k) => {
+                        let eq = Z3_mk_eq(ctx, get_bv(v), Z3_mk_unsigned_int64(ctx, *k, bv_sort));
+                        Z3_mk_not(ctx, eq)
+                    }
+                    BvConstraint::MulOverflows(v, factor, is_signed) => {
+                        let max_u: u64 = if bw >= 64 { u64::MAX } else { (1u64 << bw) - 1 };
+                        let limit = if *is_signed { (max_u >> 1) / (*factor).max(1) } else { max_u / (*factor).max(1) };
+                        let lim_ast = Z3_mk_unsigned_int64(ctx, limit, bv_sort);
+                        if *is_signed {
+                            Z3_mk_bvsgt(ctx, get_bv(v), lim_ast)
+                        } else {
+                            Z3_mk_bvugt(ctx, get_bv(v), lim_ast)
+                        }
+                    }
+                };
+                Z3_solver_assert(ctx, solver, expr);
+            }
+
+            let res = Z3_solver_check(ctx, solver);
+            Z3_solver_pop(ctx, solver, 1);
+            match res {
+                x if x == Z3Lbool::False as c_int => FeasibilityResult::Unsat,
+                x if x == Z3Lbool::True as c_int => FeasibilityResult::Sat,
+                _ => FeasibilityResult::Unknown,
+            }
+        });
+    }
+    #[cfg(not(feature = "z3-ffi"))]
+    {
+        let _ = bw;
+        FeasibilityResult::Sat
+    }
+}
+
+/// Checks via Z3 `QF_BV` whether `var * factor` can overflow `bitwidth`-bit unsigned arithmetic
+/// given the known interval `[lo, hi]` for `var`. Returns `FeasibilityResult::Unsat` if
+/// mathematically proven overflow-free, or `Sat` if an overflowing input exists.
+pub fn check_bvmul_can_overflow(
+    var: &str,
+    factor: u64,
+    lo: Option<i64>,
+    hi: Option<i64>,
+    bitwidth: u32,
+) -> FeasibilityResult {
+    if factor <= 1 {
+        return FeasibilityResult::Unsat;
+    }
+    let mut cs = Vec::new();
+    if let Some(l) = lo {
+        if l >= 0 {
+            cs.push(BvConstraint::UgeConst(var.to_string(), l as u64));
+        }
+    }
+    if let Some(h) = hi {
+        if h >= 0 {
+            cs.push(BvConstraint::UleConst(var.to_string(), h as u64));
+        }
+    }
+    cs.push(BvConstraint::MulOverflows(var.to_string(), factor, false));
+    check_bv_path_feasible(&cs, bitwidth)
 }

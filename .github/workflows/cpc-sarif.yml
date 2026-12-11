@@ -1,0 +1,52 @@
+name: CPC-Engine V2 SARIF Analysis
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+
+permissions:
+  contents: read
+  security-events: write
+
+jobs:
+  cpc-v2-analyze:
+    name: Run CPC-Engine V2 Static Analysis
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Clang, LLVM, and Z3 SMT solver
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang llvm-dev libclang-dev cmake ninja-build z3
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build cpg-clang-extract and cpg-cli (release)
+        run: |
+          make -C tools/cpg-clang-extract || cmake -S tools/cpg-clang-extract -B tools/cpg-clang-extract/build -G Ninja && cmake --build tools/cpg-clang-extract/build
+          cargo build --release -p cpg-cli
+
+      - name: Run V2 Workspace Regression Suite
+        run: ./scripts/run_v2_regression.sh
+
+      - name: Analyze Target C/C++ Codebase (SARIF 2.1.0)
+        if: ${{ vars.CPC_TARGET_DIR != '' }}
+        env:
+          CPG_CLANG_EXTRACT: ${{ github.workspace }}/tools/cpg-clang-extract/cpg-clang-extract
+        run: |
+          ./target/release/cpg-cli "${{ vars.CPC_TARGET_DIR }}" \
+            --out cpc-out \
+            --profile bug-only \
+            --exclude-tests
+
+      - name: Upload SARIF to GitHub Code Scanning
+        if: ${{ vars.CPC_TARGET_DIR != '' && always() }}
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: cpc-out/findings.sarif
+          category: cpc-engine-v2

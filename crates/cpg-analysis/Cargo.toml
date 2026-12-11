@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [features]
-default = []
+default = ["z3-ffi"]
 z3-ffi = []
 
 [dependencies]
@@ -19,4 +19,5 @@ toml.workspace = true
 rayon.workspace = true
 
 [dev-dependencies]
+cpg-clang = { path = "../cpg-clang" }
 cpg-fuzzy = { path = "../cpg-fuzzy" }

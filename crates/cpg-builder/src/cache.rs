@@ -1,8 +1,7 @@
 use crate::merge::{merge_and_write_slab, MergeStats};
 use crate::shard::{
     CallArgMeta, CallSiteMeta, FieldLayoutMeta, GlobalAccessMeta, GuardMeta, InitBinding,
-    LockEventMeta, PathCondMeta, PtrConstraint, RaiiDtorMeta, SwitchCaseMeta, SymbolUsrMeta,
-    TuShard, TypeLayoutMeta,
+    LockEventMeta, PathCondMeta, PtrConstraint, RaiiDtorMeta, SwitchCaseMeta, SymbolUsrMeta, TuShard, TypeLayoutMeta,
 };
 use anyhow::{ensure, Context, Result};
 use blake3::Hasher;
@@ -16,7 +15,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-pub const SHARD_MAGIC: [u8; 8] = *b"TUSHARD4";
+pub const SHARD_MAGIC_V4: [u8; 8] = *b"TUSHARD4";
+pub const SHARD_MAGIC: [u8; 8] = *b"TUSHARD5";
 
 const MAX_TU_NAME_BYTES: usize = 1024 * 1024;
 const MAX_SHARD_LAYERS: usize = 1024;
@@ -134,7 +134,8 @@ impl TuCache {
 pub fn read_tushard_stream<R: Read>(mut r: R) -> Result<TuShard> {
     let mut magic = [0u8; 8];
     r.read_exact(&mut magic)?;
-    ensure!(magic == SHARD_MAGIC, "invalid .tushard v4 magic");
+    let is_v5 = magic == SHARD_MAGIC;
+    ensure!(is_v5 || magic == SHARD_MAGIC_V4, "invalid .tushard magic");
 
     let tu_name_len = read_u32(&mut r)? as usize;
     ensure!(
@@ -183,6 +184,15 @@ pub fn read_tushard_stream<R: Read>(mut r: R) -> Result<TuShard> {
     let call_args: Vec<CallArgMeta> = read_pod_vec(&mut r)?;
     let path_conds: Vec<PathCondMeta> = read_pod_vec(&mut r)?;
     let symbol_usrs: Vec<SymbolUsrMeta> = read_pod_vec(&mut r)?;
+    let (ssa_blocks, ssa_edges, ssa_insts) = if is_v5 {
+        (
+            read_pod_vec(&mut r)?,
+            read_pod_vec(&mut r)?,
+            read_pod_vec(&mut r)?,
+        )
+    } else {
+        (Vec::new(), Vec::new(), Vec::new())
+    };
 
     Ok(TuShard {
         tu_name,
@@ -207,6 +217,9 @@ pub fn read_tushard_stream<R: Read>(mut r: R) -> Result<TuShard> {
         call_args,
         path_conds,
         symbol_usrs,
+        ssa_blocks,
+        ssa_edges,
+        ssa_insts,
     })
 }
 
@@ -243,6 +256,9 @@ pub fn write_tushard_stream<W: Write>(mut w: W, shard: &TuShard) -> Result<()> {
     write_pod_slice(&mut w, &shard.call_args)?;
     write_pod_slice(&mut w, &shard.path_conds)?;
     write_pod_slice(&mut w, &shard.symbol_usrs)?;
+    write_pod_slice(&mut w, &shard.ssa_blocks)?;
+    write_pod_slice(&mut w, &shard.ssa_edges)?;
+    write_pod_slice(&mut w, &shard.ssa_insts)?;
     w.flush()?;
     Ok(())
 }

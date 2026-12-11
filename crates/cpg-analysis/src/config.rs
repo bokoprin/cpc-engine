@@ -12,14 +12,17 @@ pub struct StmTableRule {
     pub guard_field: Option<String>,
     pub action_field: Option<String>,
     pub next_state_field: Option<String>,
+    /// Optional explicit initial state name for reachability / dead-state analysis.
+    #[serde(default)]
+    pub initial_state: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MsgApiRule {
     pub func_name: String,
-    /// Argument index (0..=2) carrying the message ID or channel/queue handle.
+    /// Argument index carrying the message ID or channel/queue handle (supports arbitrary indices via CallArgMeta).
     pub channel_arg: usize,
-    /// Optional second argument index carrying the message ID (if channel_arg is the queue/task).
+    /// Optional second argument index carrying the message ID or message struct pointer.
     pub msg_id_arg: Option<usize>,
 }
 
@@ -54,6 +57,7 @@ impl Default for AnalysisConfig {
                     guard_field: Some("guard".into()),
                     action_field: Some("action".into()),
                     next_state_field: Some("next_state".into()),
+                    initial_state: None,
                 },
                 StmTableRule {
                     table_name_contains: "state_table".into(),
@@ -62,6 +66,7 @@ impl Default for AnalysisConfig {
                     guard_field: Some("guard".into()),
                     action_field: Some("handler".into()),
                     next_state_field: Some("next".into()),
+                    initial_state: None,
                 },
                 StmTableRule {
                     table_name_contains: "transition".into(),
@@ -70,6 +75,25 @@ impl Default for AnalysisConfig {
                     guard_field: Some("guard".into()),
                     action_field: Some("action".into()),
                     next_state_field: Some("to".into()),
+                    initial_state: None,
+                },
+                StmTableRule {
+                    table_name_contains: "fsm".into(),
+                    cur_state_field: Some("state".into()),
+                    event_field: Some("event".into()),
+                    guard_field: Some("guard".into()),
+                    action_field: Some("action".into()),
+                    next_state_field: Some("next_state".into()),
+                    initial_state: None,
+                },
+                StmTableRule {
+                    table_name_contains: "state_machine".into(),
+                    cur_state_field: Some("cur_state".into()),
+                    event_field: Some("event".into()),
+                    guard_field: Some("guard".into()),
+                    action_field: Some("action".into()),
+                    next_state_field: Some("next_state".into()),
+                    initial_state: None,
                 },
             ],
             send_apis: vec![
@@ -78,17 +102,35 @@ impl Default for AnalysisConfig {
                 MsgApiRule { func_name: "post_event".into(), channel_arg: 0, msg_id_arg: None },
                 MsgApiRule { func_name: "ipc_send".into(), channel_arg: 0, msg_id_arg: Some(1) },
                 MsgApiRule { func_name: "xQueueSend".into(), channel_arg: 0, msg_id_arg: Some(1) },
+                MsgApiRule { func_name: "xQueueSendToBack".into(), channel_arg: 0, msg_id_arg: Some(1) },
+                MsgApiRule { func_name: "xQueueSendFromISR".into(), channel_arg: 0, msg_id_arg: Some(1) },
+                MsgApiRule { func_name: "osMessageQueuePut".into(), channel_arg: 0, msg_id_arg: Some(1) },
+                MsgApiRule { func_name: "k_msgq_put".into(), channel_arg: 0, msg_id_arg: Some(1) },
+                MsgApiRule { func_name: "sys_mbox_post".into(), channel_arg: 0, msg_id_arg: Some(1) },
+                MsgApiRule { func_name: "sys_mbox_trypost".into(), channel_arg: 0, msg_id_arg: Some(1) },
+                MsgApiRule { func_name: "sys_mbox_trypost_fromisr".into(), channel_arg: 0, msg_id_arg: Some(1) },
+                MsgApiRule { func_name: "mq_send".into(), channel_arg: 0, msg_id_arg: Some(1) },
                 MsgApiRule { func_name: "msgsnd".into(), channel_arg: 0, msg_id_arg: Some(1) },
                 MsgApiRule { func_name: "uv_async_send".into(), channel_arg: 0, msg_id_arg: None },
                 MsgApiRule { func_name: "uv_queue_work".into(), channel_arg: 1, msg_id_arg: None },
+                MsgApiRule { func_name: "uv__work_submit".into(), channel_arg: 0, msg_id_arg: Some(1) },
                 MsgApiRule { func_name: "uv_write".into(), channel_arg: 1, msg_id_arg: None },
+                MsgApiRule { func_name: "clusterSendMessage".into(), channel_arg: 0, msg_id_arg: Some(1) },
+                MsgApiRule { func_name: "bioCreateLazyFreeJob".into(), channel_arg: 0, msg_id_arg: None },
+                MsgApiRule { func_name: "bioCreateCloseJob".into(), channel_arg: 0, msg_id_arg: None },
             ],
             recv_apis: vec![
                 MsgApiRule { func_name: "recv_msg".into(), channel_arg: 0, msg_id_arg: None },
                 MsgApiRule { func_name: "msg_recv".into(), channel_arg: 0, msg_id_arg: None },
                 MsgApiRule { func_name: "ipc_recv".into(), channel_arg: 0, msg_id_arg: None },
-                MsgApiRule { func_name: "xQueueReceive".into(), channel_arg: 0, msg_id_arg: None },
-                MsgApiRule { func_name: "msgrcv".into(), channel_arg: 0, msg_id_arg: None },
+                MsgApiRule { func_name: "xQueueReceive".into(), channel_arg: 0, msg_id_arg: Some(1) },
+                MsgApiRule { func_name: "xQueueReceiveFromISR".into(), channel_arg: 0, msg_id_arg: Some(1) },
+                MsgApiRule { func_name: "osMessageQueueGet".into(), channel_arg: 0, msg_id_arg: Some(1) },
+                MsgApiRule { func_name: "k_msgq_get".into(), channel_arg: 0, msg_id_arg: Some(1) },
+                MsgApiRule { func_name: "sys_mbox_fetch".into(), channel_arg: 0, msg_id_arg: Some(1) },
+                MsgApiRule { func_name: "sys_arch_mbox_fetch".into(), channel_arg: 0, msg_id_arg: Some(1) },
+                MsgApiRule { func_name: "mq_receive".into(), channel_arg: 0, msg_id_arg: Some(1) },
+                MsgApiRule { func_name: "msgrcv".into(), channel_arg: 0, msg_id_arg: Some(1) },
                 MsgApiRule { func_name: "uv_read_start".into(), channel_arg: 0, msg_id_arg: None },
             ],
             register_cb_apis: vec![
@@ -99,8 +141,14 @@ impl Default for AnalysisConfig {
                 RegisterCbRule { func_name: "uv_timer_start".into(), key_arg: 0, cb_arg: 1 },
                 RegisterCbRule { func_name: "uv_read_start".into(), key_arg: 0, cb_arg: 2 },
                 RegisterCbRule { func_name: "uv_queue_work".into(), key_arg: 1, cb_arg: 2 },
+                RegisterCbRule { func_name: "uv__work_submit".into(), key_arg: 0, cb_arg: 3 },
+                RegisterCbRule { func_name: "uv__io_init".into(), key_arg: 0, cb_arg: 1 },
                 RegisterCbRule { func_name: "uv_listen".into(), key_arg: 0, cb_arg: 2 },
                 RegisterCbRule { func_name: "pthread_create".into(), key_arg: 0, cb_arg: 2 },
+                RegisterCbRule { func_name: "aeCreateFileEvent".into(), key_arg: 1, cb_arg: 3 },
+                RegisterCbRule { func_name: "aeCreateTimeEvent".into(), key_arg: 0, cb_arg: 2 },
+                RegisterCbRule { func_name: "tcpip_try_callback".into(), key_arg: 1, cb_arg: 0 },
+                RegisterCbRule { func_name: "tcpip_callback".into(), key_arg: 1, cb_arg: 0 },
             ],
             lock_apis: vec![
                 "pthread_mutex_lock".into(),

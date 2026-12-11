@@ -10,8 +10,13 @@
 //! - Bytes `M..EOF`: 20 newlines (`\n` * 20) + UTF-8 JSON Manifest (`version: 0`)
 
 use crate::ndjson::write_chunks_parallel;
+use crate::neo4j::{
+    build_line_tables, compute_argument_edges, compute_contains_edges_parallel,
+    compute_dominate_edges_parallel, compute_order_and_arg_idx,
+    compute_post_dominate_edges_parallel, offset_to_line_col,
+};
 use anyhow::{ensure, Context, Result};
-use cpg_core::{EdgeLayer, MmapGraph, NodeKind, SymbolId};
+use cpg_core::{EdgeLayer, MmapGraph, NodeFlags, NodeKind, SymbolId};
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
@@ -99,17 +104,30 @@ struct RawBlock {
     raw: Vec<u8>,
 }
 
-/// Exports `MmapGraph` into a Joern v4-compatible `.fg` FlatGraph binary file using
-/// parallel Zstd compression and parallel `pwrite`.
+/// Backward-compatible entry point exporting `MmapGraph` into a Joern v4 `.fg` FlatGraph file.
 pub fn export_flatgraph_v4(graph: &MmapGraph, out_path: impl AsRef<Path>) -> Result<FlatGraphStats> {
+    export_flatgraph_v4_with_files(graph, &[], None, out_path)
+}
+
+/// Full Joern CPG 1.1 FlatGraph v4 `.fg` exporter with `tu_files` & `project_root` for exact
+/// `FILENAME`, `LINE_NUMBER`, `COLUMN_NUMBER`, `ORDER`, `ARGUMENT_INDEX`, `FULL_NAME`, `CODE`,
+/// `IS_EXTERNAL`, `DISPATCH_TYPE`, and derived `ARGUMENT`/`CONTAINS`/`DOMINATE`/`POST_DOMINATE`
+/// edge layers (both outgoing `inout=1` and incoming `inout=0`), compressed in parallel with Zstd.
+pub fn export_flatgraph_v4_with_files(
+    graph: &MmapGraph,
+    tu_files: &[String],
+    project_root: Option<&Path>,
+    out_path: impl AsRef<Path>,
+) -> Result<FlatGraphStats> {
     let t0 = Instant::now();
     let n = graph.num_nodes();
     let kinds = graph.node_kinds();
+    let flags = graph.node_flags();
     let syms = graph.node_syms();
     let types = graph.node_types();
     let spans = graph.node_spans();
 
-    // 1. Group nodes by FlatGraph CPG nodeLabel -> assign (fg_kind_id, seq_in_kind).
+    // 1. Group nodes by FlatGraph CPG 1.1 nodeLabel -> assign (fg_kind_id, seq_in_kind).
     let mut label_to_kind_id: FxHashMap<&'static str, u16> = FxHashMap::default();
     let mut kind_labels: Vec<&'static str> = Vec::new();
     let mut kind_nodes: Vec<Vec<u32>> = Vec::new();
@@ -142,15 +160,81 @@ pub fn export_flatgraph_v4(graph: &MmapGraph, out_path: impl AsRef<Path>) -> Res
         })
         .collect();
 
-    // 2. Build FlatGraph StringPool from `MmapGraph` symbol table.
+    // Precompute line tables, ORDER/ARGUMENT_INDEX, and Joern derived edge layers in parallel.
+    let ((line_tables, (order_arr, arg_idx_arr)), ((dom_edges, pdom_edges), (arg_edges, contains_edges))) =
+        rayon::join(
+            || {
+                rayon::join(
+                    || build_line_tables(tu_files, project_root),
+                    || compute_order_and_arg_idx(graph),
+                )
+            },
+            || {
+                rayon::join(
+                    || {
+                        rayon::join(
+                            || compute_dominate_edges_parallel(graph),
+                            || compute_post_dominate_edges_parallel(graph),
+                        )
+                    },
+                    || {
+                        rayon::join(
+                            || compute_argument_edges(graph),
+                            || compute_contains_edges_parallel(graph),
+                        )
+                    },
+                )
+            },
+        );
+
+    // 2. Build FlatGraph StringPool starting from `MmapGraph` symbol table + interned Joern strings
+    //    (short names, filenames, "ANY", "STATIC_DISPATCH", "DYNAMIC_DISPATCH").
     let num_syms = graph.num_symbols();
-    let mut pool_lengths: Vec<i32> = Vec::with_capacity(num_syms);
+    let mut pool_lengths: Vec<i32> = Vec::with_capacity(num_syms + tu_files.len() + 64);
     let mut pool_bytes: Vec<u8> = Vec::new();
+    let mut extra_intern: FxHashMap<String, i32> = FxHashMap::default();
     for sid in 0..num_syms {
         let s = graph.symbol_str(SymbolId(sid as u32));
         let b = s.as_bytes();
         pool_lengths.push(b.len() as i32);
         pool_bytes.extend_from_slice(b);
+    }
+    let mut intern_str = |s: &str| -> i32 {
+        if let Some(&id) = extra_intern.get(s) {
+            return id;
+        }
+        let id = pool_lengths.len() as i32;
+        let b = s.as_bytes();
+        pool_lengths.push(b.len() as i32);
+        pool_bytes.extend_from_slice(b);
+        extra_intern.insert(s.to_string(), id);
+        id
+    };
+    let any_str_id = intern_str("ANY");
+    let static_disp_id = intern_str("STATIC_DISPATCH");
+    let dynamic_disp_id = intern_str("DYNAMIC_DISPATCH");
+    let file_str_ids: Vec<i32> = tu_files.iter().map(|f| intern_str(f)).collect();
+
+    // Map each symbol ID -> short name string-pool ID (for Joern `NAME` vs `FULL_NAME`).
+    let sym_short_ids: Vec<i32> = (0..num_syms)
+        .map(|sid| {
+            let full = graph.symbol_str(SymbolId(sid as u32));
+            if let Some(short) = full.rsplit("::").next() {
+                if short.len() != full.len() {
+                    return intern_str(short);
+                }
+            }
+            sid as i32
+        })
+        .collect();
+
+    // Fallback synthetic filenames `tu_<id>` for nodes whose file_id exceeds `tu_files.len()`.
+    let mut fallback_file_ids: FxHashMap<u32, i32> = FxHashMap::default();
+    for &sp in spans {
+        if (sp.file_id as usize) >= file_str_ids.len() && !fallback_file_ids.contains_key(&sp.file_id) {
+            let id = intern_str(&format!("tu_{}", sp.file_id));
+            fallback_file_ids.insert(sp.file_id, id);
+        }
     }
 
     // Collect all uncompressed blocks to compress in parallel with Zstd.
@@ -274,7 +358,71 @@ pub fn export_flatgraph_v4(graph: &MmapGraph, out_path: impl AsRef<Path>) -> Res
         }
     }
 
-    // 4. Build PropertyItems (NAME, TYPE_FULL_NAME, OFFSET, OFFSET_END) per nodeLabel.
+    // 3b. Emit derived Joern CPG 1.1 edge layers (DOMINATE, POST_DOMINATE, ARGUMENT, CONTAINS)
+    //     in both Outgoing (inout=1) and Incoming (inout=0) FlatGraph format.
+    for (edge_label, pairs) in [
+        ("DOMINATE", &dom_edges),
+        ("POST_DOMINATE", &pdom_edges),
+        ("ARGUMENT", &arg_edges),
+        ("CONTAINS", &contains_edges),
+    ] {
+        if pairs.is_empty() {
+            continue;
+        }
+        total_edges += pairs.len();
+        // Build per-kind grouped outgoing & incoming adjacency lists in O(|E|).
+        let mut out_adj: Vec<Vec<u32>> = vec![Vec::new(); n];
+        let mut in_adj: Vec<Vec<u32>> = vec![Vec::new(); n];
+        for &(u, v) in pairs {
+            if (u as usize) < n && (v as usize) < n {
+                out_adj[u as usize].push(v);
+                in_adj[v as usize].push(u);
+            }
+        }
+        for (inout, adj) in [(1i8, &out_adj), (0i8, &in_adj)] {
+            for kid in 0..num_fg_kinds {
+                let members = &kind_nodes[kid];
+                let nn = members.len();
+                let mut qty = vec![0i32; nn + 1];
+                let mut refs: Vec<u64> = Vec::new();
+                let mut has_any = false;
+                for (seq, &gnid) in members.iter().enumerate() {
+                    let nbrs = &adj[gnid as usize];
+                    qty[seq] = nbrs.len() as i32;
+                    if !nbrs.is_empty() {
+                        has_any = true;
+                        for &dst in nbrs {
+                            let (dk, dseq) = global_to_fg[dst as usize];
+                            refs.push(((dk as u64) << 32) | (dseq as u64));
+                        }
+                    }
+                }
+                if has_any {
+                    let qty_block = blocks.len();
+                    blocks.push(RawBlock {
+                        typ: "int",
+                        raw: i32_slice_to_le_bytes(&qty),
+                    });
+                    let nbr_block = blocks.len();
+                    blocks.push(RawBlock {
+                        typ: "ref",
+                        raw: u64_slice_to_le_bytes(&refs),
+                    });
+                    pending_edges.push(PendingEdgeItem {
+                        node_label: kind_labels[kid].to_string(),
+                        edge_label: edge_label.to_string(),
+                        inout,
+                        qty_block,
+                        nbr_block,
+                    });
+                }
+            }
+        }
+    }
+
+    // 4. Build full Joern CPG 1.1 PropertyItems per nodeLabel:
+    //    NAME, FULL_NAME, CODE, TYPE_FULL_NAME, FILENAME, LINE_NUMBER, COLUMN_NUMBER,
+    //    OFFSET, OFFSET_END, ORDER, ARGUMENT_INDEX, IS_EXTERNAL, DISPATCH_TYPE.
     struct PendingPropItem {
         node_label: String,
         property_label: &'static str,
@@ -292,61 +440,84 @@ pub fn export_flatgraph_v4(graph: &MmapGraph, out_path: impl AsRef<Path>) -> Res
         let mut ones_qty = vec![1i32; nn + 1];
         ones_qty[nn] = 0;
         let ones_bytes = i32_slice_to_le_bytes(&ones_qty);
+        let lbl = kind_labels[kid];
 
-        // NAME (string pool index, -1 if NONE)
+        let mut push_prop = |prop_label: &'static str, typ: &'static str, raw: Vec<u8>| {
+            let q_idx = blocks.len();
+            blocks.push(RawBlock { typ: "int", raw: ones_bytes.clone() });
+            let p_idx = blocks.len();
+            blocks.push(RawBlock { typ, raw });
+            pending_props.push(PendingPropItem {
+                node_label: lbl.to_string(),
+                property_label: prop_label,
+                qty_block: q_idx,
+                prop_block: p_idx,
+            });
+        };
+
+        // NAME (short name)
         let name_vals: Vec<i32> = members
+            .iter()
+            .map(|&gnid| {
+                let s = syms[gnid as usize];
+                if s == SymbolId::NONE { -1 } else { sym_short_ids.get(s.0 as usize).copied().unwrap_or(s.0 as i32) }
+            })
+            .collect();
+        push_prop("NAME", "string", i32_slice_to_le_bytes(&name_vals));
+
+        // FULL_NAME & CODE
+        let full_vals: Vec<i32> = members
             .iter()
             .map(|&gnid| {
                 let s = syms[gnid as usize];
                 if s == SymbolId::NONE { -1 } else { s.0 as i32 }
             })
             .collect();
-        let q_idx = blocks.len();
-        blocks.push(RawBlock { typ: "int", raw: ones_bytes.clone() });
-        let p_idx = blocks.len();
-        blocks.push(RawBlock { typ: "string", raw: i32_slice_to_le_bytes(&name_vals) });
-        pending_props.push(PendingPropItem {
-            node_label: kind_labels[kid].to_string(),
-            property_label: "NAME",
-            qty_block: q_idx,
-            prop_block: p_idx,
-        });
+        let full_bytes = i32_slice_to_le_bytes(&full_vals);
+        push_prop("FULL_NAME", "string", full_bytes.clone());
+        push_prop("CODE", "string", full_bytes);
 
-        // TYPE_FULL_NAME (string pool index)
+        // TYPE_FULL_NAME
         let type_vals: Vec<i32> = members
             .iter()
             .map(|&gnid| {
                 let t = types[gnid as usize];
-                if t == SymbolId::NONE { -1 } else { t.0 as i32 }
+                if t == SymbolId::NONE { any_str_id } else { t.0 as i32 }
             })
             .collect();
-        let q_idx = blocks.len();
-        blocks.push(RawBlock { typ: "int", raw: ones_bytes.clone() });
-        let p_idx = blocks.len();
-        blocks.push(RawBlock { typ: "string", raw: i32_slice_to_le_bytes(&type_vals) });
-        pending_props.push(PendingPropItem {
-            node_label: kind_labels[kid].to_string(),
-            property_label: "TYPE_FULL_NAME",
-            qty_block: q_idx,
-            prop_block: p_idx,
-        });
+        push_prop("TYPE_FULL_NAME", "string", i32_slice_to_le_bytes(&type_vals));
 
-        // OFFSET & OFFSET_END (int)
-        let off_vals: Vec<i32> = members
+        // FILENAME
+        let file_vals: Vec<i32> = members
             .iter()
-            .map(|&gnid| spans[gnid as usize].start_byte as i32)
+            .map(|&gnid| {
+                let fid = spans[gnid as usize].file_id;
+                file_str_ids
+                    .get(fid as usize)
+                    .copied()
+                    .or_else(|| fallback_file_ids.get(&fid).copied())
+                    .unwrap_or(-1)
+            })
             .collect();
-        let q_idx = blocks.len();
-        blocks.push(RawBlock { typ: "int", raw: ones_bytes.clone() });
-        let p_idx = blocks.len();
-        blocks.push(RawBlock { typ: "int", raw: i32_slice_to_le_bytes(&off_vals) });
-        pending_props.push(PendingPropItem {
-            node_label: kind_labels[kid].to_string(),
-            property_label: "OFFSET",
-            qty_block: q_idx,
-            prop_block: p_idx,
-        });
+        push_prop("FILENAME", "string", i32_slice_to_le_bytes(&file_vals));
 
+        // LINE_NUMBER & COLUMN_NUMBER
+        let mut line_vals = Vec::with_capacity(nn);
+        let mut col_vals = Vec::with_capacity(nn);
+        for &gnid in members {
+            let sp = spans[gnid as usize];
+            let (ln, col) = line_tables
+                .get(sp.file_id as usize)
+                .map(|nls| offset_to_line_col(nls, sp.start_byte))
+                .unwrap_or((-1, -1));
+            line_vals.push(ln);
+            col_vals.push(col);
+        }
+        push_prop("LINE_NUMBER", "int", i32_slice_to_le_bytes(&line_vals));
+        push_prop("COLUMN_NUMBER", "int", i32_slice_to_le_bytes(&col_vals));
+
+        // OFFSET & OFFSET_END
+        let off_vals: Vec<i32> = members.iter().map(|&gnid| spans[gnid as usize].start_byte as i32).collect();
         let end_vals: Vec<i32> = members
             .iter()
             .map(|&gnid| {
@@ -354,16 +525,41 @@ pub fn export_flatgraph_v4(graph: &MmapGraph, out_path: impl AsRef<Path>) -> Res
                 sp.start_byte.saturating_add(sp.len) as i32
             })
             .collect();
-        let q_idx = blocks.len();
-        blocks.push(RawBlock { typ: "int", raw: ones_bytes });
-        let p_idx = blocks.len();
-        blocks.push(RawBlock { typ: "int", raw: i32_slice_to_le_bytes(&end_vals) });
-        pending_props.push(PendingPropItem {
-            node_label: kind_labels[kid].to_string(),
-            property_label: "OFFSET_END",
-            qty_block: q_idx,
-            prop_block: p_idx,
-        });
+        push_prop("OFFSET", "int", i32_slice_to_le_bytes(&off_vals));
+        push_prop("OFFSET_END", "int", i32_slice_to_le_bytes(&end_vals));
+
+        // ORDER & ARGUMENT_INDEX
+        let ord_vals: Vec<i32> = members.iter().map(|&gnid| order_arr[gnid as usize]).collect();
+        let arg_vals: Vec<i32> = members.iter().map(|&gnid| arg_idx_arr[gnid as usize]).collect();
+        push_prop("ORDER", "int", i32_slice_to_le_bytes(&ord_vals));
+        push_prop("ARGUMENT_INDEX", "int", i32_slice_to_le_bytes(&arg_vals));
+
+        // IS_EXTERNAL (boolean -> 1 byte per node in Joern FlatGraph)
+        let ext_vals: Vec<u8> = members
+            .iter()
+            .map(|&gnid| {
+                let k = kinds[gnid as usize];
+                let fl = flags[gnid as usize];
+                let is_ext = (k == NodeKind::FunctionDecl.as_u8() || k == NodeKind::MethodDecl.as_u8())
+                    && (fl & NodeFlags::IS_DEFINITION) == 0;
+                if is_ext { 1u8 } else { 0u8 }
+            })
+            .collect();
+        push_prop("IS_EXTERNAL", "bool", ext_vals);
+
+        // DISPATCH_TYPE
+        let disp_vals: Vec<i32> = members
+            .iter()
+            .map(|&gnid| {
+                let fl = flags[gnid as usize];
+                if (fl & (NodeFlags::IS_VIRTUAL | NodeFlags::IS_INDIRECT)) != 0 {
+                    dynamic_disp_id
+                } else {
+                    static_disp_id
+                }
+            })
+            .collect();
+        push_prop("DISPATCH_TYPE", "string", i32_slice_to_le_bytes(&disp_vals));
     }
 
     // 5. Parallel Zstd compression across all blocks!
@@ -592,3 +788,4 @@ fn le_bytes_to_i32_vec(bytes: &[u8]) -> Result<Vec<i32>> {
         .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
         .collect())
 }
+

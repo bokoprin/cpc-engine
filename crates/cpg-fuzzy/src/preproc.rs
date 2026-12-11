@@ -55,6 +55,7 @@ pub struct ProjectKnowledge {
     pub func_param_names: FxHashMap<String, Vec<String>>,
     /// Known function names across project headers/sources (for distinguishing fn-ptr initializers)
     pub known_funcs: rustc_hash::FxHashSet<String>,
+    pub nonzero_const_arrays: rustc_hash::FxHashSet<String>,
 }
 
 impl ProjectKnowledge {
@@ -93,6 +94,7 @@ impl ProjectKnowledge {
             merged.func_return_types.extend(part.func_return_types);
             merged.func_param_names.extend(part.func_param_names);
             merged.known_funcs.extend(part.known_funcs);
+            merged.nonzero_const_arrays.extend(part.nonzero_const_arrays);
         }
         // Second pass: resolve multi-hop macro constants using full merged table
         let keys: Vec<String> = merged.macros.keys().cloned().collect();
@@ -246,7 +248,19 @@ fn scan_text(text: &str) -> ProjectKnowledge {
     let mut in_enum = false;
     let mut next_enum_val: i64 = 0;
 
-    for raw_line in text.lines() {
+    let raw_lines_vec: Vec<&str> = text.lines().collect();
+    for li in 0..raw_lines_vec.len() {
+        let joined_line_buf;
+        let raw_line: &str = {
+            let cur = raw_lines_vec[li];
+            let ct = cur.trim();
+            if ct.ends_with('=') && (ct.contains("constexpr ") || ct.contains("const ")) && li + 1 < raw_lines_vec.len() {
+                joined_line_buf = format!("{} {}", ct, raw_lines_vec[li + 1].trim());
+                joined_line_buf.as_str()
+            } else {
+                cur
+            }
+        };
         let line = raw_line.trim();
         if line.is_empty() || line.starts_with("//") || line.starts_with('*') {
             continue;
@@ -303,6 +317,152 @@ fn scan_text(text: &str) -> ProjectKnowledge {
                 }
             }
             continue;
+        }
+
+        // 1b-2. Single-line C++ class-scoped `enum { name = expr };` compile-time bit-width constants
+        if let Some(rest) = line.strip_prefix("enum").map(|s| s.trim()) {
+            if let Some(inner) = rest.strip_prefix('{').and_then(|s| s.split('}').next()) {
+                for item in inner.split(',') {
+                    if let Some((k, v)) = item.split_once('=') {
+                        let ename = k.trim();
+                        let ev = v.trim();
+                        if !ename.is_empty() && ename.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                            if let Some(iv) = parse_c_int(ev) {
+                                pk.int_consts.entry(ename.to_string()).or_insert(iv);
+                            } else if ev.contains("num_bits") || (ev.contains("numeric_limits") && ev.contains("::digits")) || (ev.contains("sizeof(") && ev.contains('*')) {
+                                pk.int_consts.entry(ename.to_string()).or_insert(32);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // 1b-3. Constant non-zero lookup table arrays: `static const int p10s[] = { 10, 100, ... };`
+        if line.contains("const ") && line.contains('[') && (line.contains("]=") || line.contains("] =")) && line.contains('{') {
+            if let Some(lb) = line.find('[') {
+                if let Some(eq) = line[lb..].find('=') {
+                    let before_lb = line[..lb].trim();
+                    if let Some(aname) = before_lb.split_whitespace().last() {
+                        let aname = aname.trim_start_matches('*');
+                        if is_ident(aname) {
+                            let mut init_buf = line[lb + eq + 1..].to_string();
+                            let mut look = li + 1;
+                            while !init_buf.contains('}') && look < raw_lines_vec.len() && look <= li + 8 {
+                                init_buf.push(' ');
+                                init_buf.push_str(raw_lines_vec[look].trim());
+                                look += 1;
+                            }
+                            if let (Some(ob), Some(cb)) = (init_buf.find('{'), init_buf.find('}')) {
+                                if cb > ob + 1 {
+                                    let body = &init_buf[ob + 1..cb];
+                                    let mut count = 0usize;
+                                    let mut all_nz = true;
+                                    for elem in body.split(',') {
+                                        let et = elem.trim();
+                                        if et.is_empty() { continue; }
+                                        let ec = et.trim_end_matches(|c: char| matches!(c, 'u' | 'U' | 'l' | 'L'));
+                                        let v = if let Some(hx) = ec.strip_prefix("0x").or_else(|| ec.strip_prefix("0X")) {
+                                            i64::from_str_radix(hx, 16).ok()
+                                        } else {
+                                            ec.parse::<i64>().ok()
+                                        };
+                                        if let Some(n) = v {
+                                            if n == 0 { all_nz = false; break; }
+                                            count += 1;
+                                        } else {
+                                            all_nz = false;
+                                            break;
+                                        }
+                                    }
+                                    if all_nz && count >= 2 {
+                                        pk.nonzero_const_arrays.insert(aname.to_string());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // 1c. C++ compile-time `const` / `constexpr` / `static const` integral constants
+        // e.g., `static const int kBlockSize = 32768;`, `constexpr int days_per_week = 7;`,
+        //       `static const size_t kFilterBase = 1 << kFilterBaseLg;`
+        if (line.contains("constexpr ") || line.contains("const "))
+            && line.contains('=')
+            && !line.contains("==")
+            && !line.contains("!=")
+            && !line.contains("<=")
+            && !line.contains(">=")
+        {
+            let code_part = line
+                .split("//")
+                .next()
+                .unwrap_or("")
+                .split("/*")
+                .next()
+                .unwrap_or("")
+                .trim();
+            if let Some(stmt) = code_part.strip_suffix(';') {
+                if let Some((lhs_raw, rhs_raw)) = stmt.split_once('=') {
+                    let lhs = lhs_raw.trim();
+                    let rhs = rhs_raw.trim();
+                    if !lhs.contains('(')
+                        && !lhs.contains('*')
+                        && !lhs.contains('&')
+                        && !lhs.contains('[')
+                        && !rhs.is_empty()
+                        && rhs.len() <= 96
+                        && !rhs.contains('"')
+                        && !rhs.contains('{')
+                        && rhs.bytes().all(|b| {
+                            b.is_ascii_alphanumeric()
+                                || matches!(b, b'_' | b' ' | b'+' | b'-' | b'*' | b'/' | b'<' | b'>' | b'|' | b'&' | b'^' | b'(' | b')' | b'~' | b':')
+                        })
+                    {
+                        let tokens: Vec<&str> = lhs.split_whitespace().collect();
+                        if tokens.len() >= 2 {
+                            let cname = tokens[tokens.len() - 1];
+                            let has_const_kw = tokens[..tokens.len() - 1]
+                                .iter()
+                                .any(|&t| matches!(t, "const" | "constexpr"));
+                            let looks_integral = tokens[..tokens.len() - 1].iter().any(|&t| {
+                                matches!(
+                                    t,
+                                    "int"
+                                        | "long"
+                                        | "short"
+                                        | "char"
+                                        | "unsigned"
+                                        | "signed"
+                                        | "size_t"
+                                        | "ssize_t"
+                                        | "ptrdiff_t"
+                                        | "int8_t"
+                                        | "int16_t"
+                                        | "int32_t"
+                                        | "int64_t"
+                                        | "uint8_t"
+                                        | "uint16_t"
+                                        | "uint32_t"
+                                        | "uint64_t"
+                                        | "auto"
+                                ) || t.ends_with("_t")
+                            });
+                            if has_const_kw && looks_integral && is_ident(cname) {
+                                // Only record if not already defined (avoid shadowing by unrelated local)
+                                pk.macros
+                                    .entry(cname.to_string())
+                                    .or_insert_with(|| rhs.to_string());
+                                if let Some(iv) = parse_c_int(rhs.trim_matches('(').trim_matches(')')) {
+                                    pk.int_consts.entry(cname.to_string()).or_insert(iv);
+                                } else if rhs.contains("numeric_limits") && rhs.contains("::digits") {
+                                    pk.int_consts.entry(cname.to_string()).or_insert(32);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         // 1b. Simple `typedef OLD NEW;`

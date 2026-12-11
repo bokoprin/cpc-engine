@@ -16,8 +16,8 @@ use cpg_fuzzy::FuzzyExtractor;
 use cpg_core::algo::{count_nodes_by_kind, filter_nodes_by_kind};
 use cpg_core::{EdgeLayer, MmapGraph, NodeFlags, NodeKind, SimdLevel};
 use cpg_io::{
-    dedup_findings, export_dot, export_findings_sarif_with_root, export_flatgraph_v4, export_interactive_webui,
-    export_mermaid, export_neo4j_csv_parallel, export_nodes_ndjson_parallel, export_nodes_tsv_parallel, generate_libfuzzer_harness, verify_flatgraph_v4,
+    dedup_findings, export_dot, export_findings_sarif_with_root, export_flatgraph_v4_with_files, export_interactive_webui,
+    export_mermaid, export_neo4j_csv_joern_parallel_with_root, export_nodes_ndjson_parallel, export_nodes_tsv_parallel, generate_libfuzzer_harness, verify_flatgraph_v4,
 };
 use cpg_query::{execute_datalog, execute_query};
 use std::collections::HashSet;
@@ -314,6 +314,7 @@ fn main() -> Result<()> {
     let mut config_path: Option<PathBuf> = None;
     let mut baseline_path: Option<PathBuf> = None;
     let mut extractor_bin: Option<PathBuf> = None;
+    let mut compile_commands_arg: Option<PathBuf> = None;
     let mut dialect = CompilerDialect::Auto;
     let mut extra_flags: Vec<String> = Vec::new();
     let mut excludes: Vec<String> = Vec::new();
@@ -349,6 +350,10 @@ fn main() -> Result<()> {
             }
             "--extractor" if i + 1 < args.len() => {
                 extractor_bin = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--compile-commands" if i + 1 < args.len() => {
+                compile_commands_arg = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
             "-I" if i + 1 < args.len() => {
@@ -391,6 +396,14 @@ fn main() -> Result<()> {
                 recursive = false;
                 i += 1;
             }
+            "--smt" => {
+                std::env::remove_var("CPG_DISABLE_SMT");
+                i += 1;
+            }
+            "--no-smt" => {
+                std::env::set_var("CPG_DISABLE_SMT", "1");
+                i += 1;
+            }
             other
                 if other.starts_with("-I")
                     || other.starts_with("-D")
@@ -409,10 +422,46 @@ fn main() -> Result<()> {
     let analysis_cfg = AnalysisConfig::load_or_default(config_path.as_deref())?;
     let dialect_flags = dialect.compat_flags();
 
-    let cc_path = project_dir.join("compile_commands.json");
-    let mut commands: Vec<CompileCommand> = if cc_path.exists() {
+    let cc_candidates: Vec<PathBuf> = if let Some(ref explicit) = compile_commands_arg {
+        vec![explicit.clone()]
+    } else {
+        let mut cands = vec![
+            project_dir.join("compile_commands.json"),
+            project_dir.join("build").join("compile_commands.json"),
+            project_dir.join("out").join("compile_commands.json"),
+        ];
+        if let Some(par) = project_dir.parent() {
+            cands.push(par.join("compile_commands.json"));
+            cands.push(par.join("build").join("compile_commands.json"));
+        }
+        cands
+    };
+    let cc_path_opt = cc_candidates.into_iter().find(|p| p.is_file());
+    let mut commands: Vec<CompileCommand> = if let Some(cc_path) = cc_path_opt {
         let text = fs::read_to_string(&cc_path)?;
-        parse_compile_commands(&text)?
+        let mut parsed = parse_compile_commands(&text)?;
+        // When compile_commands.json lives in a parent/build dir, scope entries to `project_dir`
+        if let Ok(canon_proj) = fs::canonicalize(&project_dir) {
+            let scoped: Vec<CompileCommand> = parsed
+                .iter()
+                .filter(|c| {
+                    fs::canonicalize(&c.file)
+                        .map(|cf| cf.starts_with(&canon_proj))
+                        .unwrap_or(true)
+                })
+                .cloned()
+                .collect();
+            if !scoped.is_empty() {
+                parsed = scoped;
+            }
+        }
+        if !excludes.is_empty() {
+            parsed.retain(|c| {
+                let ps = c.file.to_string_lossy();
+                !excludes.iter().any(|ex| ps.contains(ex.as_str()))
+            });
+        }
+        parsed
     } else {
         let mut sources = Vec::new();
         if recursive {
@@ -433,26 +482,86 @@ fn main() -> Result<()> {
                 }
             }
         }
+        if sources.is_empty() && recursive {
+            let mut visited_hdrs = HashSet::new();
+            collect_def_headers_recursive(&project_dir, &project_dir, &excludes, &mut visited_hdrs, &mut sources)?;
+        }
         sources.sort();
         ensure!(
             !sources.is_empty(),
             "no C/C++ source files found in {}",
             project_dir.display()
         );
+        // Auto-discover header include directories (depth <= 4, up to 64 dirs) so Clang
+        // resolves project-local and vendored headers without compile_commands.json.
+        let mut auto_inc_dirs: Vec<PathBuf> = Vec::new();
+        {
+            let mut seen_inc: HashSet<PathBuf> = HashSet::new();
+            let mut push_inc = |d: PathBuf| {
+                if auto_inc_dirs.len() < 64 && d.is_dir() && seen_inc.insert(d.clone()) {
+                    auto_inc_dirs.push(d);
+                }
+            };
+            push_inc(project_dir.clone());
+            if let Some(par) = project_dir.parent() {
+                push_inc(par.join("include"));
+                push_inc(par.to_path_buf());
+            }
+            for sub in ["include", "src", "lib", "inc", "port", "db", "util", "core", "deps"] {
+                push_inc(project_dir.join(sub));
+            }
+            let mut bfs: std::collections::VecDeque<(PathBuf, usize)> = std::collections::VecDeque::new();
+            bfs.push_back((project_dir.clone(), 0));
+            while let Some((dir, depth)) = bfs.pop_front() {
+                if depth > 4 {
+                    break;
+                }
+                let Ok(rd) = fs::read_dir(&dir) else { continue; };
+                let mut has_hdr = false;
+                let mut subdirs = Vec::new();
+                for entry in rd.flatten() {
+                    let p = entry.path();
+                    if p.is_dir() {
+                        let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                        if name.starts_with('.')
+                            || matches!(name, "test" | "tests" | "doc" | "docs" | "examples" | "bench" | "benchmark" | "build" | "target")
+                        {
+                            continue;
+                        }
+                        subdirs.push(p);
+                    } else if !has_hdr {
+                        if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
+                            if matches!(ext, "h" | "hpp" | "hh" | "hxx" | "inl") {
+                                has_hdr = true;
+                            }
+                        }
+                    }
+                }
+                if has_hdr {
+                    push_inc(dir);
+                }
+                subdirs.sort();
+                for sd in subdirs {
+                    bfs.push_back((sd, depth + 1));
+                }
+            }
+        }
         sources
             .into_iter()
             .map(|file| {
-                let mut cmd_args = vec![
-                    "clang".to_string(),
-                    format!("-I{}", project_dir.display()),
-                ];
-                let inc_dir = project_dir.join("include");
-                if inc_dir.is_dir() {
-                    cmd_args.push(format!("-I{}", inc_dir.display()));
+                let is_cpp = matches!(
+                    file.extension().and_then(|e| e.to_str()),
+                    Some("cc" | "cpp" | "cxx" | "hpp" | "hh" | "hxx")
+                );
+                let mut cmd_args = vec![if is_cpp { "clang++".to_string() } else { "clang".to_string() }];
+                if is_cpp && !extra_flags.iter().any(|f| f.starts_with("-std=")) {
+                    cmd_args.push("-std=c++20".to_string());
                 }
-                let src_dir = project_dir.join("src");
-                if src_dir.is_dir() {
-                    cmd_args.push(format!("-I{}", src_dir.display()));
+                if let Some(parent) = file.parent() {
+                    cmd_args.push(format!("-I{}", parent.display()));
+                }
+                for d in &auto_inc_dirs {
+                    cmd_args.push(format!("-I{}", d.display()));
                 }
                 cmd_args.extend(extra_flags.iter().cloned());
                 CompileCommand {
@@ -503,7 +612,21 @@ fn main() -> Result<()> {
     let _ = IncrementalRunner::new(&cache_dir)?;
     let extractor = match extractor_bin {
         Some(bin) => ClangNativeExtractor::new(bin),
-        None => ClangNativeExtractor::default(),
+        None => {
+            let mut def = ClangNativeExtractor::default();
+            if !def.extractor_bin.exists() {
+                if let Ok(exe) = std::env::current_exe() {
+                    for ancestor in exe.ancestors().take(4) {
+                        let cand = ancestor.join("tools/cpg-clang-extract/cpg-clang-extract");
+                        if cand.exists() {
+                            def.extractor_bin = cand;
+                            break;
+                        }
+                    }
+                }
+            }
+            def
+        }
     };
     let mut tu_file_names = tu_file_names;
     let (mut shards, hits, misses, extract_dt) = if fuzzy_mode || !extractor.extractor_bin.exists() {
@@ -541,8 +664,31 @@ fn main() -> Result<()> {
         let fuzzy = FuzzyExtractor::new(&project_dir, &commands);
         fuzzy.extract_all_parallel(&commands, &cache_dir)?
     } else {
-        match extractor.extract_all_batched(&commands, &cache_dir) {
-            Ok(ok) => ok,
+        match extractor.extract_all_batched_best_effort(&commands, &cache_dir) {
+            Ok((opt_shards, hits, misses, dt)) => {
+                let mut final_shards: Vec<Option<TuShard>> = opt_shards;
+                let missing_idxs: Vec<usize> = final_shards
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, s)| s.is_none().then_some(i))
+                    .collect();
+                let clang_ok = commands.len() - missing_idxs.len();
+                let fuzzy_fb = missing_idxs.len();
+                if !missing_idxs.is_empty() {
+                    let fb_cmds: Vec<CompileCommand> = missing_idxs.iter().map(|&i| commands[i].clone()).collect();
+                    let fuzzy = FuzzyExtractor::new(&project_dir, &commands);
+                    let (fb_shards, _, _, _) = fuzzy.extract_all_parallel(&fb_cmds, &cache_dir)?;
+                    for (slot, sh) in missing_idxs.into_iter().zip(fb_shards.into_iter()) {
+                        final_shards[slot] = Some(sh);
+                    }
+                }
+                println!(
+                    "[Frontend] Hybrid Clang+CFG: {}/{} TUs via Clang (clang::CFG::buildCFG), {}/{} fallback to Fuzzy",
+                    clang_ok, commands.len(), fuzzy_fb, commands.len()
+                );
+                let shards: Vec<TuShard> = final_shards.into_iter().map(|s| s.unwrap()).collect();
+                (shards, hits, misses, dt)
+            }
             Err(err) => {
                 eprintln!("[Frontend] Clang failed ({}); auto-falling back to Embedded Fuzzy mode", err);
                 let fuzzy = FuzzyExtractor::new(&project_dir, &commands);
@@ -707,7 +853,7 @@ fn main() -> Result<()> {
 
     // 5. Joern v4 FlatGraph (.fg) Export + Full Round-Trip Verification
     let fg_path = out_dir.join("graph.fg");
-    let fg_stats = export_flatgraph_v4(&graph, &fg_path)?;
+    let fg_stats = export_flatgraph_v4_with_files(&graph, &tu_file_names, Some(&project_dir), &fg_path)?;
     let fg_verify = verify_flatgraph_v4(&fg_path)?;
     println!(
         "[FlatGraph v4] wrote {:.2} MiB in {:.1} ms | verified OK (version={}, kinds={}, nodes={}, edge_blocks={}, refs_checked={}, strings={})",
@@ -748,7 +894,7 @@ fn main() -> Result<()> {
     let _ = export_findings_sarif_with_root("cpg-engine", &all_findings, Some(&project_dir), out_dir.join("findings.sarif"))?;
     let mmd_edges = export_mermaid(&graph, out_dir.join("graph.mmd"), 200)?;
     let dot_edges = export_dot(&graph, out_dir.join("graph.dot"), 500)?;
-    let neo4j_stats = export_neo4j_csv_parallel(&graph, out_dir.join("neo4j"))?;
+    let neo4j_stats = export_neo4j_csv_joern_parallel_with_root(&graph, &tu_file_names, Some(&project_dir), out_dir.join("neo4j"))?;
     let ui_bytes = export_interactive_webui(
         proj_name,
         &graph,
