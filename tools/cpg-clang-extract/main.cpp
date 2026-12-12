@@ -1980,10 +1980,55 @@ class CpgExtractorVisitor {
                                         emit(SSA_Store, SYM_NONE, SYM_NONE, av, vsym, SYM_NONE,
                                              NO_INT_VAL, lookup_cpg(st), vfl | SSAF_IsPointer);
                                     } else if (const Expr* init = vd->getInit()) {
-                                        uint32_t iv = lower_expr(init, 0);
-                                        if (iv != SYM_NONE) {
-                                            emit(SSA_Store, SYM_NONE, SYM_NONE, iv, vsym, SYM_NONE,
-                                                 NO_INT_VAL, lookup_cpg(st), vfl);
+                                        const Expr* init_unw = init->IgnoreParenImpCasts();
+                                        if (const auto* ewc_i = dyn_cast<ExprWithCleanups>(init_unw)) {
+                                            init_unw = ewc_i->getSubExpr()->IgnoreParenImpCasts();
+                                        }
+                                        if (const auto* ile = dyn_cast<InitListExpr>(init_unw)) {
+                                            if (const auto* rt = vd->getType().getCanonicalType()->getAs<RecordType>()) {
+                                                const RecordDecl* rd = rt->getDecl();
+                                                if (rd && rd->isCompleteDefinition()) {
+                                                    std::string rname = rd->getNameAsString();
+                                                    uint32_t bv = next_val++;
+                                                    emit(SSA_Load, bv, SYM_NONE, SYM_NONE, vsym, SYM_NONE,
+                                                         NO_INT_VAL, lookup_cpg(st), vfl);
+                                                    unsigned fi = 0;
+                                                    for (const FieldDecl* fdecl : rd->fields()) {
+                                                        std::string fname = fdecl->getNameAsString();
+                                                        if (!fname.empty()) {
+                                                            std::string fkey = rname.empty() ? fname : (rname + "::" + fname);
+                                                            uint32_t fsym = S.intern(fkey);
+                                                            uint8_t ffl = type_flags(fdecl->getType());
+                                                            uint32_t fv = SYM_NONE;
+                                                            if (fi < ile->getNumInits() && ile->getInit(fi)) {
+                                                                const Expr* fe = ile->getInit(fi);
+                                                                if (isa<ImplicitValueInitExpr>(fe->IgnoreParenImpCasts())) {
+                                                                    fv = next_val++;
+                                                                    emit(SSA_ConstInt, fv, SYM_NONE, SYM_NONE, SYM_NONE, SYM_NONE,
+                                                                         0, lookup_cpg(st), ffl | SSAF_HasConstVal);
+                                                                } else {
+                                                                    fv = lower_expr(fe, 0);
+                                                                }
+                                                            } else {
+                                                                fv = next_val++;
+                                                                emit(SSA_ConstInt, fv, SYM_NONE, SYM_NONE, SYM_NONE, SYM_NONE,
+                                                                     0, lookup_cpg(st), ffl | SSAF_HasConstVal);
+                                                            }
+                                                            if (fv != SYM_NONE) {
+                                                                emit(SSA_FieldStore, SYM_NONE, bv, fv, fsym, SYM_NONE,
+                                                                     0, lookup_cpg(st), ffl);
+                                                            }
+                                                        }
+                                                        ++fi;
+                                                    }
+                                                }
+                                            }
+                                        } else {
+                                            uint32_t iv = lower_expr(init, 0);
+                                            if (iv != SYM_NONE) {
+                                                emit(SSA_Store, SYM_NONE, SYM_NONE, iv, vsym, SYM_NONE,
+                                                     NO_INT_VAL, lookup_cpg(st), vfl);
+                                            }
                                         }
                                     }
                                 }

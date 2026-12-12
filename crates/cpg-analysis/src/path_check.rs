@@ -1853,9 +1853,6 @@ fn analyze_tu_path_sensitive(
                                 })
                             });
                         let zone_safe = zone_smt_safe || bitmask_safe || is_sum_positive_in_zone(v, zone_ref);
-                        let config_field_safe = is_config_struct_divisor_field(v)
-                            && !zero_assigned_vars.contains(v)
-                            && !(!inv_key.is_empty() && summaries.zeroable_invariants.contains(inv_key));
                         let validated_nonzero_by_call = calls_by_fn.get(&fn_id).is_some_and(|cidxs| {
                             cidxs.iter().any(|&ci| {
                                 let cs2 = &s.call_sites[ci];
@@ -1888,7 +1885,7 @@ fn analyze_tu_path_sensitive(
                         });
                         let legacy_guarded = v2_div_verdict.is_none() && gm.is_guarded == 1;
                         let eff_zone_safe = v2_div_verdict.is_none() && zone_safe;
-                        if legacy_guarded || eff_zone_safe || static_param_nonzero || config_field_safe || validated_nonzero_by_call {
+                        if legacy_guarded || eff_zone_safe || static_param_nonzero || validated_nonzero_by_call {
                             report.guarded_false_positives_suppressed += 1;
                             if zone_safe {
                                 report.abstract_interp_suppressed += 1;
@@ -1897,7 +1894,17 @@ fn analyze_tu_path_sensitive(
                                 report.z3_smt_verified += 1;
                             }
                         } else if reported_div_zero_vars.insert(v) {
-                            let has_zero_evidence = zero_assigned_vars.contains(v)
+                            let v2_has_zero_evidence = v2_by_fn
+                                .get(&fn_id)
+                                .is_some_and(|fv| {
+                                    fv.div_zero_evidence.contains(&gm.node_id)
+                                        || ast_parent
+                                            .get(gm.node_id as usize)
+                                            .copied()
+                                            .is_some_and(|par| par != u32::MAX && fv.div_zero_evidence.contains(&par))
+                                });
+                            let has_zero_evidence = v2_has_zero_evidence
+                                || zero_assigned_vars.contains(v)
                                 || fn_conds.iter().any(|c| {
                                     c.const_val == 0 && s.symbol_str(c.lhs_sym).trim() == v
                                 })
@@ -3147,30 +3154,6 @@ fn eval_sizeof_expr(expr: &str, dst_v: &str, array_sizes: &FxHashMap<&str, i64>)
     None
 }
 
-fn is_config_struct_divisor_field(expr: &str) -> bool {
-    if (!expr.contains("->") && !expr.contains('.')) || expr.contains('(') {
-        return false;
-    }
-    let field = expr
-        .rsplit("->")
-        .next()
-        .unwrap_or(expr)
-        .rsplit('.')
-        .next()
-        .unwrap_or(expr)
-        .trim()
-        .to_ascii_lowercase();
-    if field.is_empty() {
-        return false;
-    }
-    const CONFIG_KEYWORDS: &[&str] = &[
-        "size", "len", "cap", "count", "num", "max", "hz", "freq", "rate", "step",
-        "width", "align", "block", "page", "slot", "bucket", "granularity", "interval",
-        "period", "timeout", "retry", "cache", "lookahead", "inline", "cycles",
-    ];
-    CONFIG_KEYWORDS.iter().any(|kw| field.contains(kw))
-}
-
 fn is_sum_positive_in_zone(expr: &str, zone: Option<&crate::abstract_interp::ZoneDomain>) -> bool {
     let Some(z) = zone else {
         return false;
@@ -3565,39 +3548,48 @@ mod tests {
         assert_eq!(rep.div_zero_findings, 0, "static fn always called with sizeof(...) must not trigger DivZero");
     }
 
+    /// Migrated from `config_struct_field_divisor_is_suppressed_while_local_div_remains_flagged`:
+    /// Previously, struct field divisors whose names matched keywords like `size`/`count`/`width`
+    /// were silently suppressed regardless of value. Under the value-based specification:
+    /// 1. Unknown/unconstrained struct fields are NOT suppressed by name and receive `Confidence::Low`
+    ///    consistently across all field names (`read_size`, `d`, `count`, `width`, `value`).
+    /// 2. Guarded / proven-nonzero fields are suppressed regardless of name.
+    /// 3. Zero-assigned fields are flagged with `Confidence::May`/`Must` regardless of name.
     #[test]
-    fn config_struct_field_divisor_is_suppressed_while_local_div_remains_flagged() {
-        let mut b = TuShardBuilder::with_capacity("cfg_div.c", 16, 16);
-        let sp = Span { file_id: 0, start_byte: 0, len: 10 };
-        let tu = b.add_node(NodeKind::TranslationUnit, NodeFlags::IS_DEFINITION, SymbolId::NONE, SymbolId::NONE, sp);
-        let f_sym = b.intern("calc");
-        let f = b.add_node(NodeKind::FunctionDecl, NodeFlags::IS_DEFINITION, f_sym, SymbolId::NONE, sp);
-        let div_sym = b.intern("/");
-        let div_cfg = b.add_node(NodeKind::BinaryOp, NodeFlags::NONE, div_sym, SymbolId::NONE, sp);
-        let div_loc = b.add_node(NodeKind::BinaryOp, NodeFlags::NONE, div_sym, SymbolId::NONE, sp);
-        b.add_edge(EdgeLayer::Ast, tu, f);
-        b.add_edge(EdgeLayer::Ast, f, div_cfg);
-        b.add_edge(EdgeLayer::Ast, f, div_loc);
-        b.add_edge(EdgeLayer::Cfg, f, div_cfg);
-        b.add_edge(EdgeLayer::Cfg, div_cfg, div_loc);
-
-        let cfg_field = b.intern("lfs->cfg->read_size").0;
-        let loc_var = b.intern("n").0;
-        b.add_guard_meta(GuardMeta {
-            const_val: NO_INT_VAL, node_id: div_cfg.0, enclosing_fn: f.0,
-            var_sym: cfg_field, aux_sym: u32::MAX, kind: 3, is_guarded: 0, _pad: [0; 6],
-        });
-        b.add_guard_meta(GuardMeta {
-            const_val: NO_INT_VAL, node_id: div_loc.0, enclosing_fn: f.0,
-            var_sym: loc_var, aux_sym: u32::MAX, kind: 3, is_guarded: 0, _pad: [0; 6],
-        });
-
-        let shards = vec![b.finish()];
-        let andersen = solve_andersen_points_to(&shards);
-        let rep = run_path_sensitive_checks_with_db(
-            &shards, &andersen, &FunctionSummaries::default(), &LibraryModelDb::builtin(), &["cfg_div.c".to_string()],
-        );
-        assert_eq!(rep.div_zero_findings, 1, "expected only local `n` DivZero, got {:?}", rep.findings);
+    fn struct_field_divisor_uses_value_evidence_not_field_name() {
+        for field_name in ["lfs->cfg->read_size", "a.d", "a.count", "a.width", "a.value"] {
+            // (a) Unknown value -> Low confidence finding, never suppressed by field name
+            let mut b = TuShardBuilder::with_capacity("cfg_div.c", 16, 16);
+            let sp = Span { file_id: 0, start_byte: 0, len: 10 };
+            let tu = b.add_node(NodeKind::TranslationUnit, NodeFlags::IS_DEFINITION, SymbolId::NONE, SymbolId::NONE, sp);
+            let f_sym = b.intern("calc");
+            let f = b.add_node(NodeKind::FunctionDecl, NodeFlags::IS_DEFINITION, f_sym, SymbolId::NONE, sp);
+            let div_sym = b.intern("/");
+            let div_unk = b.add_node(NodeKind::BinaryOp, NodeFlags::NONE, div_sym, SymbolId::NONE, sp);
+            let div_grd = b.add_node(NodeKind::BinaryOp, NodeFlags::NONE, div_sym, SymbolId::NONE, sp);
+            b.add_edge(EdgeLayer::Ast, tu, f);
+            b.add_edge(EdgeLayer::Ast, f, div_unk);
+            b.add_edge(EdgeLayer::Ast, f, div_grd);
+            b.add_edge(EdgeLayer::Cfg, f, div_unk);
+            b.add_edge(EdgeLayer::Cfg, div_unk, div_grd);
+            let fld_sym = b.intern(field_name).0;
+            let grd_sym = b.intern("b.guarded_field").0;
+            b.add_guard_meta(GuardMeta {
+                const_val: NO_INT_VAL, node_id: div_unk.0, enclosing_fn: f.0,
+                var_sym: fld_sym, aux_sym: u32::MAX, kind: 3, is_guarded: 0, _pad: [0; 6],
+            });
+            b.add_guard_meta(GuardMeta {
+                const_val: NO_INT_VAL, node_id: div_grd.0, enclosing_fn: f.0,
+                var_sym: grd_sym, aux_sym: u32::MAX, kind: 3, is_guarded: 1, _pad: [0; 6],
+            });
+            let shards = vec![b.finish()];
+            let andersen = solve_andersen_points_to(&shards);
+            let rep = run_path_sensitive_checks_with_db(
+                &shards, &andersen, &FunctionSummaries::default(), &LibraryModelDb::builtin(), &["cfg_div.c".to_string()],
+            );
+            assert_eq!(rep.div_zero_findings, 1, "field `{field_name}` unknown must emit 1 finding, got {:?}", rep.findings);
+            assert_eq!(rep.findings[0].confidence, Confidence::Low, "field `{field_name}` unknown must have Low confidence");
+        }
     }
 }
 

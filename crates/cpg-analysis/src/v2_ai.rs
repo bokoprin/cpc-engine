@@ -324,6 +324,10 @@ struct AbstractState {
     var_call_rets: FxHashMap<String, (String, Vec<(u16, String, Option<AbstractVal>, bool)>)>,
     /// Lightweight Trace Partitioning: `flag_var != 0 => { var -> refined AbstractVal }`.
     flag_implies: FxHashMap<String, FxHashMap<String, AbstractVal>>,
+    /// Correlated condition-value implications: `(cond_var, cond_is_nonzero) => { target_var -> refined AbstractVal }`.
+    select_implies: FxHashMap<(String, bool), FxHashMap<String, AbstractVal>>,
+    /// Per-block SSA value correlation from `SsaOp::Select`: `val_id -> (cond_var, true_val, false_val)`.
+    val_select_implies: FxHashMap<u32, (String, AbstractVal, AbstractVal)>,
     /// Local pointer variables freshly zero-initialized by `calloc`-like allocators (soundness guard for field invariants).
     zero_inited_vars: FxHashSet<String>,
     /// Per-block GVN symbolic expression keys for matching repeated subexpressions in `MAX(expr, k)` macros.
@@ -391,6 +395,8 @@ impl AbstractState {
             val_narrow_cast_reason: FxHashMap::default(),
             var_call_rets: FxHashMap::default(),
             flag_implies: FxHashMap::default(),
+            select_implies: FxHashMap::default(),
+            val_select_implies: FxHashMap::default(),
             zero_inited_vars: FxHashSet::default(),
             expr_keys: FxHashMap::default(),
             heap_vars: FxHashMap::default(),
@@ -521,6 +527,12 @@ impl AbstractState {
         for imp_map in self.flag_implies.values_mut() {
             imp_map.remove(name);
         }
+        self.select_implies.remove(&(name.to_string(), true));
+        self.select_implies.remove(&(name.to_string(), false));
+        for imp_map in self.select_implies.values_mut() {
+            imp_map.remove(name);
+        }
+        self.select_implies.retain(|_, m| !m.is_empty());
         self.nonzero_implies.remove(name);
         self.nonzero_implies.retain(|_, deps| {
             deps.retain(|d| d != name);
@@ -810,6 +822,62 @@ impl AbstractState {
         }
 
         // Vars: keys missing in one side default to TOP
+        // Correlated condition-value join synthesis (e.g. `if (q) d = 0; else d = 1;` or ternary CFG join)
+        {
+            let mut merged_sel: FxHashMap<(String, bool), FxHashMap<String, AbstractVal>> = FxHashMap::default();
+            for (k, m1) in &self.select_implies {
+                if let Some(m2) = other.select_implies.get(k) {
+                    let mut jm = FxHashMap::default();
+                    for (tv, &v1) in m1 {
+                        if let Some(&v2) = m2.get(tv) {
+                            let mv = if widen { v1.widen(v2) } else { v1.join(v2) };
+                            if mv != AbstractVal::TOP {
+                                jm.insert(tv.clone(), mv);
+                            }
+                        }
+                    }
+                    if !jm.is_empty() {
+                        merged_sel.insert(k.clone(), jm);
+                    }
+                }
+            }
+            if !widen && merged_sel.len() < 16 {
+                for (cv, &sv1) in &self.vars {
+                    if let Some(&sv2) = other.vars.get(cv) {
+                        let (nz_side, z_side) = if sv1.is_proven_nonzero() && sv2.is_proven_zero() {
+                            (Some(&self.vars), Some(&other.vars))
+                        } else if sv1.is_proven_zero() && sv2.is_proven_nonzero() {
+                            (Some(&other.vars), Some(&self.vars))
+                        } else {
+                            (None, None)
+                        };
+                        if let (Some(nz_vars), Some(z_vars)) = (nz_side, z_side) {
+                            let mut nz_map = FxHashMap::default();
+                            let mut z_map = FxHashMap::default();
+                            for (tv, &vnz) in nz_vars {
+                                if tv == cv { continue; }
+                                if let Some(&vz) = z_vars.get(tv) {
+                                    if vnz != vz {
+                                        if vnz != AbstractVal::TOP { nz_map.insert(tv.clone(), vnz); }
+                                        if vz != AbstractVal::TOP { z_map.insert(tv.clone(), vz); }
+                                    }
+                                }
+                            }
+                            if !nz_map.is_empty() {
+                                merged_sel.entry((cv.clone(), true)).or_insert(nz_map);
+                            }
+                            if !z_map.is_empty() {
+                                merged_sel.entry((cv.clone(), false)).or_insert(z_map);
+                            }
+                        }
+                    }
+                }
+            }
+            if merged_sel != self.select_implies {
+                self.select_implies = merged_sel;
+                if !widen { changed = true; }
+            }
+        }
         let all_var_keys: Vec<String> = self
             .vars
             .keys()
@@ -1036,6 +1104,7 @@ pub struct V2FunctionVerdicts {
     pub has_ssa_ir: bool,
     pub div_verdicts: FxHashMap<u32, V2Verdict>,
     pub div_narrow_reasons: FxHashMap<u32, String>,
+    pub div_zero_evidence: FxHashSet<u32>,
     pub null_verdicts: FxHashMap<u32, V2Verdict>,
     pub uaf_verdicts: FxHashMap<u32, V2Verdict>,
     pub df_verdicts: FxHashMap<u32, V2Verdict>,
@@ -1500,12 +1569,38 @@ fn refine_branch(
                         });
                     }
                 }
+                if let Some(imps) = state.select_implies.get(&(v.clone(), true)).cloned() {
+                    for (tv, tval) in imps {
+                        state.refine_var(&tv, |av| {
+                            if tval.iv.lo > av.iv.lo { av.iv.lo = tval.iv.lo; }
+                            if tval.iv.hi < av.iv.hi { av.iv.hi = tval.iv.hi; }
+                            if tval.nonzero { av.nonzero = true; }
+                            if tval.is_proven_zero() {
+                                av.iv = Interval { lo: 0, hi: 0 };
+                                av.nonzero = false;
+                            }
+                        });
+                    }
+                }
             } else {
                 state.refine_var(&v, |av| {
                     av.iv = Interval { lo: 0, hi: 0 };
                     av.nonzero = false;
                     av.ptr = PtrNullness::Null;
                 });
+                if let Some(imps) = state.select_implies.get(&(v.clone(), false)).cloned() {
+                    for (tv, tval) in imps {
+                        state.refine_var(&tv, |av| {
+                            if tval.iv.lo > av.iv.lo { av.iv.lo = tval.iv.lo; }
+                            if tval.iv.hi < av.iv.hi { av.iv.hi = tval.iv.hi; }
+                            if tval.nonzero { av.nonzero = true; }
+                            if tval.is_proven_zero() {
+                                av.iv = Interval { lo: 0, hi: 0 };
+                                av.nonzero = false;
+                            }
+                        });
+                    }
+                }
             }
         }
         Some(ValOrigin::Field { base_var, field_key }) => {
@@ -1718,6 +1813,38 @@ fn refine_branch(
                                 av.nonzero = true;
                             }
                         });
+                        if let Some(fk) = origin_key(lo) {
+                            if rv.is_proven_zero() {
+                                if let Some(imps) = state.select_implies.get(&(fk.clone(), false)).cloned() {
+                                    for (tv, tval) in imps {
+                                        state.refine_var(&tv, |av| {
+                                            if tval.iv.lo > av.iv.lo { av.iv.lo = tval.iv.lo; }
+                                            if tval.iv.hi < av.iv.hi { av.iv.hi = tval.iv.hi; }
+                                            if tval.nonzero { av.nonzero = true; }
+                                            if tval.is_proven_zero() { av.iv = Interval { lo: 0, hi: 0 }; av.nonzero = false; }
+                                        });
+                                    }
+                                }
+                            }
+                            if rv.iv.lo == rv.iv.hi {
+                                let k = rv.iv.lo;
+                                let peers: Vec<(String, i64)> = state.diffs.iter().filter_map(|((da, db), &c1)| {
+                                    if db == &fk && state.diffs.get(&(fk.clone(), da.clone())).copied() == Some(c1.saturating_neg()) {
+                                        Some((da.clone(), c1))
+                                    } else {
+                                        None
+                                    }
+                                }).collect();
+                                for (other, c1) in peers {
+                                    let val = k.saturating_add(c1);
+                                    state.refine_var(&other, |av| {
+                                        av.iv.lo = av.iv.lo.max(val);
+                                        av.iv.hi = av.iv.hi.min(val);
+                                        if val == 0 { av.nonzero = false; } else { av.nonzero = true; }
+                                    });
+                                }
+                            }
+                        }
                     }
                     x if x == SsaOp::CmpNe as u8 => {
                         if rv.is_proven_zero() {
@@ -1739,6 +1866,40 @@ fn refine_branch(
                                             }
                                         });
                                     }
+                                }
+                                if let Some(imps) = state.select_implies.get(&(fk.clone(), true)).cloned() {
+                                    for (tv, tval) in imps {
+                                        state.refine_var(&tv, |av| {
+                                            if tval.iv.lo > av.iv.lo { av.iv.lo = tval.iv.lo; }
+                                            if tval.iv.hi < av.iv.hi { av.iv.hi = tval.iv.hi; }
+                                            if tval.nonzero { av.nonzero = true; }
+                                            if tval.is_proven_zero() { av.iv = Interval { lo: 0, hi: 0 }; av.nonzero = false; }
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                        if rv.iv.lo == rv.iv.hi {
+                            let k = rv.iv.lo;
+                            refine_origin_with_val(state, lo, |av| {
+                                if av.iv.lo == k { av.iv.lo = k.saturating_add(1); }
+                                if av.iv.hi == k { av.iv.hi = k.saturating_sub(1); }
+                            });
+                            if let Some(fk) = origin_key(lo) {
+                                let peers: Vec<(String, i64)> = state.diffs.iter().filter_map(|((da, db), &c1)| {
+                                    if db == &fk && state.diffs.get(&(fk.clone(), da.clone())).copied() == Some(c1.saturating_neg()) {
+                                        Some((da.clone(), c1))
+                                    } else {
+                                        None
+                                    }
+                                }).collect();
+                                for (other, c1) in peers {
+                                    let excl = k.saturating_add(c1);
+                                    state.refine_var(&other, |av| {
+                                        if excl == 0 { av.nonzero = true; }
+                                        if av.iv.lo == excl { av.iv.lo = excl.saturating_add(1); }
+                                        if av.iv.hi == excl { av.iv.hi = excl.saturating_sub(1); }
+                                    });
                                 }
                             }
                         }
@@ -1860,6 +2021,7 @@ fn step_block(
     mut call_arg_field_collector: Option<&mut FxHashMap<(String, u16, String), AbstractVal>>,
     mut field_write_collector: Option<&mut FxHashMap<String, AbstractVal>>,
     mut div_narrow_reasons: Option<&mut FxHashMap<u32, String>>,
+    mut div_zero_evidence: Option<&mut FxHashSet<u32>>,
 ) -> Option<(u8, u32)> {
     let mut term_cond: Option<(u8, u32)> = None;
     let mut return_states = return_states;
@@ -2133,6 +2295,16 @@ fn step_block(
                         state.var_nullable_ret.insert(sym.to_string());
                     } else {
                         state.var_nullable_ret.remove(sym);
+                    }
+                    if let Some((cv_name, tv, fv)) = state.val_select_implies.get(&inst.src2_val).cloned() {
+                        if cv_name != sym {
+                            if tv != AbstractVal::TOP {
+                                state.select_implies.entry((cv_name.clone(), true)).or_default().insert(sym.to_string(), tv);
+                            }
+                            if fv != AbstractVal::TOP {
+                                state.select_implies.entry((cv_name, false)).or_default().insert(sym.to_string(), fv);
+                            }
+                        }
                     }
                     // Boolean-cached guard: `ok = (p != NULL)` or `ok = (x > 0)` => `ok != 0 => p != NULL` / `x > 0`
                     if let Some(ValOrigin::Cmp { op: cop, lhs, rhs }) = rhs_orig_for_flag {
@@ -3010,6 +3182,18 @@ fn step_block(
                                 dnr.entry(inst.cpg_node).or_insert_with(|| reason.clone());
                             }
                         }
+                        if let Some(ref mut dze) = div_zero_evidence {
+                            let non_trivial_hi = b.iv.hi < MAX_B / 4
+                                && b.iv.hi != i32::MAX as i64
+                                && b.iv.hi != u32::MAX as i64;
+                            let non_trivial_lo = b.iv.lo > MIN_B / 4
+                                && b.iv.lo != i32::MIN as i64;
+                            if (b.iv.lo == 0 && non_trivial_hi)
+                                || (b.iv.lo < 0 && non_trivial_lo && b.iv.hi >= 0)
+                            {
+                                dze.insert(inst.cpg_node);
+                            }
+                        }
                     }
                     // Post-division assumption: if execution continues past `x / d`, `d != 0` holds along surviving paths
                     // (prevents cascading downstream DivZero FPs from the same divisor or derived quotient).
@@ -3337,6 +3521,15 @@ fn step_block(
                             sel_msb = Some((b2, eff_t2.max(tv.iv.hi.saturating_add(1))));
                         }
                         _ => {}
+                    }
+                    if inst.dst_val != SYM_NONE && inst.sym_id != SYM_NONE {
+                        if let Some(ValOrigin::Var(cv_name)) = state.origins.get(&inst.sym_id).cloned() {
+                            state.val_select_implies.insert(inst.dst_val, (cv_name, tv, fv));
+                        } else if let Some(ValOrigin::LogNot(inner)) = state.origins.get(&inst.sym_id).cloned() {
+                            if let Some(ValOrigin::Var(cv_name)) = state.origins.get(&inner).cloned() {
+                                state.val_select_implies.insert(inst.dst_val, (cv_name, fv, tv));
+                            }
+                        }
                     }
                     tv.join(fv)
                 };
@@ -4326,6 +4519,7 @@ fn analyze_function_ssa_core(
         st.val_log2_src.clear();
         st.val_msb_cond.clear();
         st.val_byte_mask.clear();
+        st.val_select_implies.clear();
         st.origins.clear();
         st.pending_call_out_args.clear();
         st.pending_call_explicit_out_args.clear();
@@ -4367,6 +4561,7 @@ fn analyze_function_ssa_core(
             None,
             None,
             None,
+            None,
         );
 
         if st.is_bottom {
@@ -4374,6 +4569,11 @@ fn analyze_function_ssa_core(
         }
 
         if let Some(out_edges) = adj.get(&bid) {
+            let sw_cases: Vec<i64> = if matches!(term, Some((top, _)) if top == SsaOp::Switch as u8) {
+                out_edges.iter().filter(|e| e.edge_kind == 3 && e.case_val != NO_INT_VAL).map(|e| e.case_val).collect()
+            } else {
+                Vec::new()
+            };
             for &edge in out_edges {
                 let mut edge_st = st.clone();
                 if let Some((top, cval)) = term {
@@ -4383,11 +4583,33 @@ fn analyze_function_ssa_core(
                         } else if edge.edge_kind == 2 {
                             refine_branch(&mut edge_st, cval, false, rel_summaries, 0);
                         }
-                    } else if top == SsaOp::Switch as u8 && edge.edge_kind == 3 && edge.case_val != NO_INT_VAL {
-                        if let Some(orig) = edge_st.origins.get(&cval).cloned() {
-                            refine_origin_with_val(&mut edge_st, &orig, |av| {
-                                *av = AbstractVal::from_const(edge.case_val);
-                            });
+                    } else if top == SsaOp::Switch as u8 {
+                        if edge.edge_kind == 3 && edge.case_val != NO_INT_VAL {
+                            if let Some(orig) = edge_st.origins.get(&cval).cloned() {
+                                refine_origin_with_val(&mut edge_st, &orig, |av| {
+                                    *av = AbstractVal::from_const(edge.case_val);
+                                });
+                            }
+                        } else if !sw_cases.is_empty() {
+                            if let Some(orig) = edge_st.origins.get(&cval).cloned() {
+                                refine_origin_with_val(&mut edge_st, &orig, |av| {
+                                    if sw_cases.contains(&0) {
+                                        av.nonzero = true;
+                                    }
+                                    loop {
+                                        let mut moved = false;
+                                        if av.iv.lo <= av.iv.hi && sw_cases.contains(&av.iv.lo) {
+                                            av.iv.lo = av.iv.lo.saturating_add(1);
+                                            moved = true;
+                                        }
+                                        if av.iv.lo <= av.iv.hi && sw_cases.contains(&av.iv.hi) {
+                                            av.iv.hi = av.iv.hi.saturating_sub(1);
+                                            moved = true;
+                                        }
+                                        if !moved { break; }
+                                    }
+                                });
+                            }
                         }
                     }
                 }
@@ -4436,6 +4658,7 @@ fn analyze_function_ssa_core(
         st.val_log2_src.clear();
         st.val_msb_cond.clear();
         st.val_byte_mask.clear();
+        st.val_select_implies.clear();
             st.origins.clear();
             st.pending_call_out_args.clear();
             st.pending_call_explicit_out_args.clear();
@@ -4475,11 +4698,17 @@ fn analyze_function_ssa_core(
                 None,
                 None,
                 None,
+                None,
             );
             if st.is_bottom {
                 continue;
             }
             if let Some(out_edges) = adj.get(&blk.block_id) {
+                let sw_cases: Vec<i64> = if matches!(term, Some((top, _)) if top == SsaOp::Switch as u8) {
+                    out_edges.iter().filter(|e| e.edge_kind == 3 && e.case_val != NO_INT_VAL).map(|e| e.case_val).collect()
+                } else {
+                    Vec::new()
+                };
                 for &edge in out_edges {
                     let mut edge_st = st.clone();
                     if let Some((top, cval)) = term {
@@ -4489,11 +4718,33 @@ fn analyze_function_ssa_core(
                             } else if edge.edge_kind == 2 {
                                 refine_branch(&mut edge_st, cval, false, rel_summaries, 0);
                             }
-                        } else if top == SsaOp::Switch as u8 && edge.edge_kind == 3 && edge.case_val != NO_INT_VAL {
-                            if let Some(orig) = edge_st.origins.get(&cval).cloned() {
-                                refine_origin_with_val(&mut edge_st, &orig, |av| {
-                                    *av = AbstractVal::from_const(edge.case_val);
-                                });
+                        } else if top == SsaOp::Switch as u8 {
+                            if edge.edge_kind == 3 && edge.case_val != NO_INT_VAL {
+                                if let Some(orig) = edge_st.origins.get(&cval).cloned() {
+                                    refine_origin_with_val(&mut edge_st, &orig, |av| {
+                                        *av = AbstractVal::from_const(edge.case_val);
+                                    });
+                                }
+                            } else if !sw_cases.is_empty() {
+                                if let Some(orig) = edge_st.origins.get(&cval).cloned() {
+                                    refine_origin_with_val(&mut edge_st, &orig, |av| {
+                                        if sw_cases.contains(&0) {
+                                            av.nonzero = true;
+                                        }
+                                        loop {
+                                            let mut moved = false;
+                                            if av.iv.lo <= av.iv.hi && sw_cases.contains(&av.iv.lo) {
+                                                av.iv.lo = av.iv.lo.saturating_add(1);
+                                                moved = true;
+                                            }
+                                            if av.iv.lo <= av.iv.hi && sw_cases.contains(&av.iv.hi) {
+                                                av.iv.hi = av.iv.hi.saturating_sub(1);
+                                                moved = true;
+                                            }
+                                            if !moved { break; }
+                                        }
+                                    });
+                                }
                             }
                         }
                     }
@@ -4537,6 +4788,7 @@ fn analyze_function_ssa_core(
         st.val_log2_src.clear();
         st.val_msb_cond.clear();
         st.val_byte_mask.clear();
+        st.val_select_implies.clear();
         st.origins.clear();
         st.pending_call_out_args.clear();
         st.pending_call_explicit_out_args.clear();
@@ -4568,6 +4820,7 @@ fn analyze_function_ssa_core(
             call_arg_field_collector.as_deref_mut(),
             field_write_collector.as_deref_mut(),
             Some(&mut verdicts.div_narrow_reasons),
+            Some(&mut verdicts.div_zero_evidence),
         );
         let has_return = insts.iter().any(|i| i.op == SsaOp::Return as u8);
         if (is_exit_blk || has_return) && !st.is_bottom {
