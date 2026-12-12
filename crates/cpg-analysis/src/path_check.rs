@@ -3588,7 +3588,7 @@ mod tests {
                 &shards, &andersen, &FunctionSummaries::default(), &LibraryModelDb::builtin(), &["cfg_div.c".to_string()],
             );
             assert_eq!(rep.div_zero_findings, 1, "field `{field_name}` unknown must emit 1 finding, got {:?}", rep.findings);
-            assert_eq!(rep.findings[0].confidence, Confidence::Low, "field `{field_name}` unknown must have Low confidence");
+            assert_eq!(rep.findings[0].confidence, Confidence::May, "field `{field_name}` unknown must produce identical May confidence regardless of field name");
         }
     }
 }
