@@ -844,10 +844,18 @@ fn main() -> Result<()> {
     let summaries = compute_function_summaries_with_db(&shards, &lib_db);
     let andersen = solve_andersen_points_to(&shards);
     let svfg = Svfg::build(&shards, &andersen, &lib_db);
-    let ifds_taint = run_ifds_taint(&shards, &svfg, &analysis_cfg, &lib_db);
-    let linked = link_whole_program(&shards, &analysis_cfg, &andersen);
-    let path_rep =
-        run_path_sensitive_checks_with_db(&shards, &andersen, &summaries, &lib_db, &tu_file_names);
+    // IFDS and path checks use distinct summary contexts. Share only immutable
+    // inputs and the existing Rayon pool, and keep the output order unchanged.
+    let (ifds_taint, (linked, path_rep)) = rayon::join(
+        || run_ifds_taint(&shards, &svfg, &analysis_cfg, &lib_db),
+        || {
+            let linked = link_whole_program(&shards, &analysis_cfg, &andersen);
+            let path_rep = run_path_sensitive_checks_with_db(
+                &shards, &andersen, &summaries, &lib_db, &tu_file_names,
+            );
+            (linked, path_rep)
+        },
+    );
     let deep_dt = t_deep.elapsed();
 
     // 3. Direct-to-MmapMut Slab Write (drops heavy shard & extra columns immediately to minimize peak RSS)

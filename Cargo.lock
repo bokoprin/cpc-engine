@@ -154,6 +154,7 @@ dependencies = [
  "cpg-fuzzy",
  "cpg-io",
  "cpg-query",
+ "rayon",
  "rustc-hash",
  "serde",
  "serde_json",

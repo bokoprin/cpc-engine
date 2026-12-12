@@ -1046,7 +1046,7 @@ impl AbstractState {
 }
 
 /// Whole-program bottom-up relational summaries inferred directly from V2 SSA IR.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct V2RelationalSummaries {
     /// `callee -> set of arg indices` guaranteed NonNull when callee returns `0`.
     pub ret_zero_nonnull_outs: FxHashMap<String, FxHashSet<u16>>,
@@ -1987,6 +1987,53 @@ struct OneCfaCtx<'a> {
     fn_edges: &'a FxHashMap<u32, Vec<&'a SsaEdgeMeta>>,
     cache: FxHashMap<(u32, Vec<(u16, i64, i64, bool, u8)>), AbstractVal>,
     depth: u8,
+}
+
+/// Immutable per-TU lookup tables. Only the context cache is pass-specific.
+struct FunctionIndex<'a> {
+    names: FxHashMap<String, u32>,
+    blocks: FxHashMap<u32, Vec<&'a SsaBlockMeta>>,
+    edges: FxHashMap<u32, Vec<&'a SsaEdgeMeta>>,
+}
+
+impl<'a> FunctionIndex<'a> {
+    fn new(shard: &'a TuShard) -> Self {
+        let mut fn_blocks: FxHashMap<u32, Vec<&SsaBlockMeta>> = FxHashMap::default();
+        let mut fn_edges: FxHashMap<u32, Vec<&SsaEdgeMeta>> = FxHashMap::default();
+        for b in &shard.ssa_blocks {
+            fn_blocks.entry(b.enclosing_fn).or_default().push(b);
+        }
+        for e in &shard.ssa_edges {
+            fn_edges.entry(e.enclosing_fn).or_default().push(e);
+        }
+        let mut fn_name_to_id: FxHashMap<String, u32> = FxHashMap::default();
+        for &fn_id in fn_blocks.keys() {
+            let idx = fn_id as usize;
+            if idx < shard.node_sym.len() {
+                let raw = shard.symbol_str(shard.node_sym[idx].0);
+                if !raw.is_empty() {
+                    let is_static = idx < shard.node_flags.len()
+                        && (shard.node_flags[idx] & cpg_core::NodeFlags::IS_STATIC) != 0;
+                    if is_static {
+                        fn_name_to_id.insert(format!("{}::{raw}", shard.tu_name), fn_id);
+                    } else {
+                        fn_name_to_id.insert(raw.to_string(), fn_id);
+                    }
+                }
+            }
+        }
+        Self { names: fn_name_to_id, blocks: fn_blocks, edges: fn_edges }
+    }
+
+    fn context(&self) -> OneCfaCtx<'_> {
+        OneCfaCtx {
+            fn_name_to_id: &self.names,
+            fn_blocks: &self.blocks,
+            fn_edges: &self.edges,
+            cache: FxHashMap::default(),
+            depth: 0,
+        }
+    }
 }
 
 fn ptr_tag(p: PtrNullness) -> u8 {
@@ -5234,55 +5281,26 @@ pub fn compute_v2_relational_summaries(
     // --- Step 2: 8-pass Bottom-Up + 2-hop Top-Down Relational Summary Propagation ---
     let mut global_field_writes: FxHashMap<String, AbstractVal> = FxHashMap::default();
     let mut global_call_args: FxHashMap<(String, u16), AbstractVal> = FxHashMap::default();
+    let indexed: Vec<_> = shards.iter()
+        .filter(|shard| !shard.ssa_blocks.is_empty())
+        .map(|shard| (shard, FunctionIndex::new(shard)))
+        .collect();
     for pass in 0..8 {
         let prev_rel = rel.clone();
-        let mut pass_changed = false;
         if pass >= 2 {
             global_field_writes.clear();
             global_call_args.clear();
         }
 
-        for shard in shards {
-            if shard.ssa_blocks.is_empty() {
-                continue;
-            }
-            let mut fn_blocks: FxHashMap<u32, Vec<&SsaBlockMeta>> = FxHashMap::default();
-            let mut fn_edges: FxHashMap<u32, Vec<&SsaEdgeMeta>> = FxHashMap::default();
-            for b in &shard.ssa_blocks {
-                fn_blocks.entry(b.enclosing_fn).or_default().push(b);
-            }
-            for e in &shard.ssa_edges {
-                fn_edges.entry(e.enclosing_fn).or_default().push(e);
-            }
-
-            let mut fn_name_to_id: FxHashMap<String, u32> = FxHashMap::default();
-            for &fid in fn_blocks.keys() {
-                let idx = fid as usize;
-                if idx < shard.node_sym.len() {
-                    let raw = shard.symbol_str(shard.node_sym[idx].0);
-                    if !raw.is_empty() {
-                        let is_static = idx < shard.node_flags.len()
-                            && (shard.node_flags[idx] & cpg_core::NodeFlags::IS_STATIC) != 0;
-                        if is_static {
-                            fn_name_to_id.insert(format!("{}::{raw}", shard.tu_name), fid);
-                        } else {
-                            fn_name_to_id.insert(raw.to_string(), fid);
-                        }
-                    }
-                }
-            }
-            let mut cfa = OneCfaCtx {
-                fn_name_to_id: &fn_name_to_id,
-                fn_blocks: &fn_blocks,
-                fn_edges: &fn_edges,
-                cache: FxHashMap::default(),
-                depth: 0,
-            };
+        for (shard, index) in &indexed {
+            let mut cfa = index.context();
+            let fn_blocks = &index.blocks;
+            let fn_edges = &index.edges;
             let mut tu_call_args: FxHashMap<(String, u16), AbstractVal> = FxHashMap::default();
             let mut tu_call_arg_fields: FxHashMap<(String, u16, String), AbstractVal> = FxHashMap::default();
             let collect_topdown = pass >= 2;
 
-            for (&fn_id, blocks) in &fn_blocks {
+            for (&fn_id, blocks) in fn_blocks {
                 let idx = fn_id as usize;
                 if idx >= shard.node_sym.len() {
                     continue;
@@ -5365,9 +5383,7 @@ pub fn compute_v2_relational_summaries(
                 }
                 rel.analyzed_fns.insert(fn_name.to_string());
                 if fv_sum.all_exits_unreachable {
-                    if rel.v2_noreturn_fns.insert(fn_name.to_string()) {
-                        pass_changed = true;
-                    }
+                    rel.v2_noreturn_fns.insert(fn_name.to_string());
                 }
                 for (fv_name, cv_name, free_when_nz) in &fv_sum.cond_freed_vars_at_exit {
                     if let (Some((fidx, _)), Some((cidx, _))) = (
@@ -5378,16 +5394,13 @@ pub fn compute_v2_relational_summaries(
                         let tup = (*fidx, *cidx, *free_when_nz);
                         if !entry.contains(&tup) {
                             entry.push(tup);
-                            pass_changed = true;
                         }
                     }
                 }
                 if !fv_sum.freed_vars_at_exit.is_empty() {
                     for (pidx, pname) in &param_indices {
                         if fv_sum.freed_vars_at_exit.contains(pname) {
-                            if rel.frees_arg.entry(fn_name.to_string()).or_default().insert(*pidx) {
-                                pass_changed = true;
-                            }
+                            rel.frees_arg.entry(fn_name.to_string()).or_default().insert(*pidx);
                         }
                     }
                 }
@@ -5485,7 +5498,6 @@ pub fn compute_v2_relational_summaries(
                         let entry = rel.return_field_vals.entry(fn_name.to_string()).or_default();
                         if entry.get(&fsuf).copied() != Some(fv) {
                             entry.insert(fsuf, fv);
-                            pass_changed = true;
                         }
                     }
                 }
@@ -5503,22 +5515,17 @@ pub fn compute_v2_relational_summaries(
                     };
                     if prev_v != Some(next_v) {
                         rel.return_vals.insert(fn_name.to_string(), next_v);
-                        pass_changed = true;
                     }
                 }
                 if zero_ret_count > 0 {
                     for (pidx, cnt) in zero_nonnull_counts {
-                        if cnt == zero_ret_count
-                            && rel.ret_zero_nonnull_outs.entry(fn_name.to_string()).or_default().insert(pidx)
-                        {
-                            pass_changed = true;
+                        if cnt == zero_ret_count {
+                            rel.ret_zero_nonnull_outs.entry(fn_name.to_string()).or_default().insert(pidx);
                         }
                     }
                     for (pidx, cnt) in zero_unchanged_counts {
-                        if cnt == zero_ret_count
-                            && rel.ret_zero_unchanged_outs.entry(fn_name.to_string()).or_default().insert(pidx)
-                        {
-                            pass_changed = true;
+                        if cnt == zero_ret_count {
+                            rel.ret_zero_unchanged_outs.entry(fn_name.to_string()).or_default().insert(pidx);
                         }
                     }
                     for (pidx, pv) in zero_param_joined {
@@ -5526,7 +5533,6 @@ pub fn compute_v2_relational_summaries(
                             let entry = rel.ret_zero_param_vals.entry(fn_name.to_string()).or_default();
                             if entry.get(&pidx).copied() != Some(pv) {
                                 entry.insert(pidx, pv);
-                                pass_changed = true;
                             }
                         }
                     }
@@ -5535,24 +5541,19 @@ pub fn compute_v2_relational_summaries(
                             let entry = rel.ret_zero_param_fields.entry(fn_name.to_string()).or_default();
                             if entry.get(&(pidx, fsuf.clone())).copied() != Some(fv) {
                                 entry.insert((pidx, fsuf), fv);
-                                pass_changed = true;
                             }
                         }
                     }
                 }
                 if nonzero_ret_count > 0 {
                     for (pidx, cnt) in nonzero_nonnull_counts {
-                        if cnt == nonzero_ret_count
-                            && rel.ret_nonzero_nonnull_outs.entry(fn_name.to_string()).or_default().insert(pidx)
-                        {
-                            pass_changed = true;
+                        if cnt == nonzero_ret_count {
+                            rel.ret_nonzero_nonnull_outs.entry(fn_name.to_string()).or_default().insert(pidx);
                         }
                     }
                     for (pidx, cnt) in nonzero_unchanged_counts {
-                        if cnt == nonzero_ret_count
-                            && rel.ret_nonzero_unchanged_outs.entry(fn_name.to_string()).or_default().insert(pidx)
-                        {
-                            pass_changed = true;
+                        if cnt == nonzero_ret_count {
+                            rel.ret_nonzero_unchanged_outs.entry(fn_name.to_string()).or_default().insert(pidx);
                         }
                     }
                     for (pidx, pv) in nonzero_param_joined {
@@ -5560,7 +5561,6 @@ pub fn compute_v2_relational_summaries(
                             let entry = rel.ret_nonzero_param_vals.entry(fn_name.to_string()).or_default();
                             if entry.get(&pidx).copied() != Some(pv) {
                                 entry.insert(pidx, pv);
-                                pass_changed = true;
                             }
                         }
                     }
@@ -5569,7 +5569,6 @@ pub fn compute_v2_relational_summaries(
                             let entry = rel.ret_nonzero_param_fields.entry(fn_name.to_string()).or_default();
                             if entry.get(&(pidx, fsuf.clone())).copied() != Some(fv) {
                                 entry.insert((pidx, fsuf), fv);
-                                pass_changed = true;
                             }
                         }
                     }
@@ -5584,7 +5583,7 @@ pub fn compute_v2_relational_summaries(
                         .and_modify(|cur| *cur = cur.join(av))
                         .or_insert(av);
                 }
-                for (&fn_id, _) in &fn_blocks {
+                for &fn_id in fn_blocks.keys() {
                     let idx = fn_id as usize;
                     if idx >= shard.node_flags.len() {
                         continue;
@@ -5645,8 +5644,11 @@ pub fn compute_v2_relational_summaries(
                 }
             }
         }
-        if pass == 1 && !pass_changed {
-            // Still run pass 2 & 3 to collect 2-hop top-down static/whole-prog param vals
+        // Top-down transfer starts on pass 2. Earlier passes use different
+        // transfer functions, so their equality alone cannot prove convergence.
+        // Compare *all* outputs, including fields and whole-program parameters.
+        if pass >= 2 && rel == prev_rel {
+            break;
         }
     }
 
@@ -5663,38 +5665,10 @@ pub fn analyze_shard_v2(
     if shard.ssa_blocks.is_empty() {
         return out;
     }
-    let mut fn_blocks: FxHashMap<u32, Vec<&SsaBlockMeta>> = FxHashMap::default();
-    let mut fn_edges: FxHashMap<u32, Vec<&SsaEdgeMeta>> = FxHashMap::default();
-    for b in &shard.ssa_blocks {
-        fn_blocks.entry(b.enclosing_fn).or_default().push(b);
-    }
-    for e in &shard.ssa_edges {
-        fn_edges.entry(e.enclosing_fn).or_default().push(e);
-    }
-    let mut fn_name_to_id: FxHashMap<String, u32> = FxHashMap::default();
-    for &fn_id in fn_blocks.keys() {
-        let idx = fn_id as usize;
-        if idx < shard.node_sym.len() {
-            let raw = shard.symbol_str(shard.node_sym[idx].0);
-            if !raw.is_empty() {
-                let is_static = idx < shard.node_flags.len()
-                    && (shard.node_flags[idx] & cpg_core::NodeFlags::IS_STATIC) != 0;
-                if is_static {
-                    fn_name_to_id.insert(format!("{}::{raw}", shard.tu_name), fn_id);
-                } else {
-                    fn_name_to_id.insert(raw.to_string(), fn_id);
-                }
-            }
-        }
-    }
-    let mut cfa = OneCfaCtx {
-        fn_name_to_id: &fn_name_to_id,
-        fn_blocks: &fn_blocks,
-        fn_edges: &fn_edges,
-        cache: FxHashMap::default(),
-        depth: 0,
-    };
-    for (&fn_id, blocks) in &fn_blocks {
+    let index = FunctionIndex::new(shard);
+    let mut cfa = index.context();
+    let fn_edges = &index.edges;
+    for (&fn_id, blocks) in &index.blocks {
         let edges = fn_edges.get(&fn_id).map(|v| v.as_slice()).unwrap_or(&[]);
         let (verdicts, _) = analyze_function_ssa_core(
             shard,

@@ -272,6 +272,9 @@ fn analyze_tu_path_sensitive(
         }
     }
 
+    // Index pointer writes and scoped declarations once per TU, preserving
+    // their original order and the nearest owning function.
+    let mut reassigns_by_fn: FxHashMap<u32, Vec<(u32, &str)>> = FxHashMap::default();
     let mut heap_alloc_vars_by_fn: FxHashMap<u32, FxHashSet<&str>> = FxHashMap::default();
     // Alloc kind per (fn_id, var): 0 = malloc/calloc, 1 = C++ scalar new, 2 = C++ array new[]
     let mut alloc_kind_by_fn: FxHashMap<u32, FxHashMap<&str, u8>> = FxHashMap::default();
@@ -280,6 +283,13 @@ fn analyze_tu_path_sensitive(
     for &pc in &s.ptr_constraints {
         if pc.enclosing_fn == u32::MAX {
             continue;
+        }
+        if matches!(pc.kind, 0 | 1 | 4) {
+            let lv = s.symbol_str(pc.lhs_sym);
+            let rv = s.symbol_str(pc.rhs_sym);
+            if !lv.is_empty() && !matches!(rv, "NULL" | "nullptr" | "0") {
+                reassigns_by_fn.entry(pc.enclosing_fn).or_default().push((pc.node_id, lv));
+            }
         }
         if pc.kind == 4 {
             let v = s.symbol_str(pc.lhs_sym);
@@ -323,6 +333,22 @@ fn analyze_tu_path_sensitive(
     let mut fn_signed_params_by_fn: FxHashMap<u32, FxHashSet<&str>> = FxHashMap::default();
     let mut fn_mut_char_params_by_fn: FxHashMap<u32, FxHashSet<&str>> = FxHashMap::default();
     for nid in 0..n {
+        if s.node_kind[nid] == NodeKind::VarDecl.as_u8() {
+            let var = s.symbol_str(s.node_sym[nid].0);
+            let mut cur = nid;
+            for _ in 0..32 {
+                let parent = ast_parent[cur];
+                if parent == u32::MAX || var.is_empty() {
+                    break;
+                }
+                cur = parent as usize;
+                let kind = s.node_kind[cur];
+                if kind == NodeKind::FunctionDecl.as_u8() || kind == NodeKind::MethodDecl.as_u8() {
+                    reassigns_by_fn.entry(parent).or_default().push((nid as u32, var));
+                    break;
+                }
+            }
+        }
         if s.node_kind[nid] == NodeKind::ParamDecl.as_u8() {
             let p = ast_parent[nid];
             if p != u32::MAX {
@@ -384,43 +410,9 @@ fn analyze_tu_path_sensitive(
                 cfg_reassigns.entry(lift_to_cfg(nid)).or_default().push(v);
             }
         }
-        // Record `p = &x` and pointer copy reassignments (`kind == 0 | 1`) for disjunctive NULL path-splitting
-        for &pc in &s.ptr_constraints {
-            if pc.enclosing_fn == fn_id && matches!(pc.kind, 0 | 1 | 4) {
-                let lv = s.symbol_str(pc.lhs_sym);
-                let rv = s.symbol_str(pc.rhs_sym);
-                if !lv.is_empty() && !matches!(rv, "NULL" | "nullptr" | "0") {
-                    let cn = lift_to_cfg(pc.node_id);
-                    cfg_reassigns.entry(cn).or_default().push(lv);
-                }
-            }
-        }
-        // Block/loop-scoped VarDecl inside `fn_id` re-initializes the local variable on each iteration
-        for nid in 0..n {
-            if s.node_kind[nid] == NodeKind::VarDecl.as_u8() {
-                let mut cur = nid as u32;
-                let mut in_this_fn = false;
-                for _ in 0..32 {
-                    let parent = ast_parent[cur as usize];
-                    if parent == u32::MAX {
-                        break;
-                    }
-                    if parent == fn_id {
-                        in_this_fn = true;
-                        break;
-                    }
-                    let pk = s.node_kind[parent as usize];
-                    if pk == NodeKind::FunctionDecl.as_u8() || pk == NodeKind::MethodDecl.as_u8() {
-                        break;
-                    }
-                    cur = parent;
-                }
-                if in_this_fn {
-                    let v = s.symbol_str(s.node_sym[nid].0);
-                    if !v.is_empty() {
-                        cfg_reassigns.entry(lift_to_cfg(nid as u32)).or_default().push(v);
-                    }
-                }
+        if let Some(entries) = reassigns_by_fn.get(&fn_id) {
+            for &(nid, var) in entries {
+                cfg_reassigns.entry(lift_to_cfg(nid)).or_default().push(var);
             }
         }
         // Address-of out-parameter calls (e.g. `redisFormatCommand(&buf, ...)`, `asprintf(&p, ...)`) redefine `buf`
