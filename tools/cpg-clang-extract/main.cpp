@@ -21,6 +21,7 @@
 #include <clang/Index/USRGeneration.h>
 #include <clang/Tooling/Tooling.h>
 #include <llvm/ADT/SmallString.h>
+#include <llvm/Support/Path.h>
 
 #include <cerrno>
 #include <cstdint>
@@ -888,7 +889,33 @@ class CpgExtractorVisitor {
         return SM.isInSystemHeader(SM.getExpansionLoc(loc));
     }
 
+    static std::string normalize_path_id(llvm::StringRef raw) {
+        if (raw.empty()) return "";
+        llvm::SmallString<256> buf(raw);
+        llvm::sys::path::remove_dots(buf, /*remove_dot_dot=*/true);
+        std::string out(buf.str());
+        for (char& c : out) {
+            if (c == '\\') c = '/';
+        }
+        return out;
+    }
+
+    static bool is_internal_linkage(const Decl* D, bool is_static) {
+        if (const auto* nd = dyn_cast_or_null<NamedDecl>(D)) {
+            return !nd->isExternallyVisible();
+        }
+        return is_static;
+    }
+
+    std::string normalized_decl_file(const Decl* D) const {
+        if (!D) return "";
+        SourceLocation loc = SM.getExpansionLoc(D->getLocation());
+        if (loc.isInvalid()) return "";
+        return normalize_path_id(SM.getFilename(loc));
+    }
+
     void emit_usr(uint32_t nid, const Decl* D, const std::string& scoped_name, bool is_static) {
+        bool internal = is_internal_linkage(D, is_static);
         llvm::SmallString<128> usr_buf;
         std::string usr_str;
         if (D && !clang::index::generateUSRForDecl(D, usr_buf)) {
@@ -896,11 +923,19 @@ class CpgExtractorVisitor {
         } else {
             usr_str = scoped_name;
         }
+        if (internal && !usr_str.empty()) {
+            std::string tu_norm = normalize_path_id(S.tu_name);
+            std::string decl_file = normalized_decl_file(D);
+            usr_str += "#tu=" + tu_norm;
+            if (!decl_file.empty()) {
+                usr_str += "#file=" + decl_file;
+            }
+        }
         SymbolUsrMeta um{};
         um.node_id = nid;
         um.usr_sym = S.intern(usr_str);
         um.scoped_sym = S.intern(scoped_name);
-        um.is_static = is_static ? 1 : 0;
+        um.is_static = internal ? 1 : 0;
         S.symbol_usrs.push_back(um);
     }
 
@@ -2743,7 +2778,7 @@ class CpgExtractorVisitor {
             S.edges_ast.emplace_back(parent_ast, nid);
             stmt_to_nid[E] = nid;
             if (direct) {
-                emit_usr(nid, direct->getCanonicalDecl(), callee_name, direct->getStorageClass() == SC_Static);
+                emit_usr(nid, direct->getCanonicalDecl(), callee_name, !direct->isExternallyVisible());
             }
 
             CallSiteMeta meta{};
@@ -3492,7 +3527,7 @@ class CpgExtractorVisitor {
                 }
             }
             bool is_method = isa<CXXMethodDecl>(fd);
-            bool is_static_fn = (fd->getStorageClass() == SC_Static);
+            bool is_static_fn = !fd->isExternallyVisible();
             if (fd->isThisDeclarationADefinition()) flags |= NF_IS_DEFINITION;
             if (is_static_fn) flags |= NF_IS_STATIC;
             if (const auto* md = dyn_cast<CXXMethodDecl>(fd)) {

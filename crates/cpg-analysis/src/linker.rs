@@ -259,10 +259,14 @@ pub fn link_whole_program(
     let mut fn_defs: FxHashMap<u32, u32> = FxHashMap::default();
     let mut fn_def_counts: FxHashMap<u32, usize> = FxHashMap::default();
     let mut static_fn_defs: FxHashMap<(usize, u32), u32> = FxHashMap::default();
+    let mut static_fn_is_def: FxHashSet<(usize, u32)> = FxHashSet::default();
+    let mut static_usr_fn_defs: FxHashMap<(usize, u32), u32> = FxHashMap::default();
+    let mut static_usr_fn_is_def: FxHashSet<(usize, u32)> = FxHashSet::default();
     let mut overload_fn_defs: FxHashMap<(u32, usize), u32> = FxHashMap::default();
     let mut overload_typed_defs: FxHashMap<(u32, usize), Vec<(u32, Vec<String>, bool)>> =
         FxHashMap::default();
     let mut usr_fn_defs: FxHashMap<u32, u32> = FxHashMap::default();
+    let mut usr_fn_is_def: FxHashSet<u32> = FxHashSet::default();
     let mut fn_params: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
     let mut fn_param_names: FxHashMap<u32, Vec<String>> = FxHashMap::default();
     let mut fn_returns: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
@@ -282,26 +286,65 @@ pub fn link_whole_program(
         for (name, gid, is_def, is_static, arity, param_types, usr_info) in part.defs {
             fn_id_to_name.insert(gid, name.clone());
             let nid_sym = sym_pool.intern(&name);
-            if let Some((usr, scoped, u_static)) = usr_info {
+            let internal_linkage = is_static || usr_info.as_ref().is_some_and(|(_, _, us)| *us);
+            if internal_linkage {
+                if let Some((usr, scoped, _)) = usr_info {
+                    if !usr.is_empty() {
+                        let uid = sym_pool.intern(&usr);
+                        if !static_usr_fn_defs.contains_key(&(t, uid))
+                            || (is_def && !static_usr_fn_is_def.contains(&(t, uid)))
+                        {
+                            static_usr_fn_defs.insert((t, uid), gid);
+                            if is_def {
+                                static_usr_fn_is_def.insert((t, uid));
+                            }
+                        }
+                    }
+                    if !scoped.is_empty() {
+                        let scid = sym_pool.intern(&scoped);
+                        if !static_usr_fn_defs.contains_key(&(t, scid))
+                            || (is_def && !static_usr_fn_is_def.contains(&(t, scid)))
+                        {
+                            static_usr_fn_defs.insert((t, scid), gid);
+                            if is_def {
+                                static_usr_fn_is_def.insert((t, scid));
+                            }
+                        }
+                    }
+                }
+                if !static_fn_defs.contains_key(&(t, nid_sym))
+                    || (is_def && !static_fn_is_def.contains(&(t, nid_sym)))
+                {
+                    static_fn_defs.insert((t, nid_sym), gid);
+                    if is_def {
+                        static_fn_is_def.insert((t, nid_sym));
+                    }
+                }
+                continue;
+            }
+            if let Some((usr, scoped, _)) = usr_info {
                 if !usr.is_empty() {
                     let uid = sym_pool.intern(&usr);
-                    if is_def || !usr_fn_defs.contains_key(&uid) {
+                    if !usr_fn_defs.contains_key(&uid)
+                        || (is_def && !usr_fn_is_def.contains(&uid))
+                    {
                         usr_fn_defs.insert(uid, gid);
+                        if is_def {
+                            usr_fn_is_def.insert(uid);
+                        }
                     }
                 }
                 if !scoped.is_empty() {
                     let scid = sym_pool.intern(&scoped);
-                    if is_def || !usr_fn_defs.contains_key(&scid) {
+                    if !usr_fn_defs.contains_key(&scid)
+                        || (is_def && !usr_fn_is_def.contains(&scid))
+                    {
                         usr_fn_defs.insert(scid, gid);
+                        if is_def {
+                            usr_fn_is_def.insert(scid);
+                        }
                     }
                 }
-                if u_static || is_static {
-                    static_fn_defs.insert((t, nid_sym), gid);
-                    continue;
-                }
-            } else if is_static {
-                static_fn_defs.insert((t, nid_sym), gid);
-                continue;
             }
 
             if is_def || !overload_fn_defs.contains_key(&(nid_sym, arity)) {
@@ -392,14 +435,14 @@ pub fn link_whole_program(
     // Pass 2: Collect Function Pointer Tables, Ops Structs, vtable Overrides & Dynamic Callbacks
     // -------------------------------------------------------------------------
     // Exact canonical USR maps for direct calls (`call_node -> callee_usr`) and virtual overrides (`base_usr -> {override_gid}`).
-    let mut call_node_usr: FxHashMap<(usize, u32), String> = FxHashMap::default();
+    let mut call_node_usr: FxHashMap<(usize, u32), (String, bool)> = FxHashMap::default();
     for (t, s) in shards.iter().enumerate() {
         for um in &s.symbol_usrs {
             let lid = um.node_id as usize;
             if lid < s.node_kind.len() && s.node_kind[lid] == NodeKind::CallExpr.as_u8() {
                 let ustr = s.symbol_str(um.usr_sym);
                 if !ustr.is_empty() {
-                    call_node_usr.insert((t, um.node_id), ustr.to_string());
+                    call_node_usr.insert((t, um.node_id), (ustr.to_string(), um.is_static != 0));
                 }
             }
         }
@@ -1158,22 +1201,36 @@ pub fn link_whole_program(
                                 })
                                 .collect()
                         });
+                    let intra_target_opt = intra_call_target.get(&cs.call_node).copied();
+                    let intra_target_is_def = intra_target_opt.is_some_and(|igid| {
+                        let ilid = (igid - base) as usize;
+                        ilid < s.node_flags.len()
+                            && (s.node_flags[ilid] & NodeFlags::IS_DEFINITION) != 0
+                    });
                     let call_usr_opt = call_node_usr.get(&(t, cs.call_node));
-                    let resolved_target = if let Some(custr) = call_usr_opt {
-                        if let Some(tf) = sym_pool.get(custr).and_then(|cuid| usr_fn_defs.get(&cuid).copied()) {
-                            if intra_call_target.get(&cs.call_node) != Some(&tf) {
+                    let resolved_target = if intra_target_is_def {
+                        // Locally resolved to an in-TU definition: never add candidates from other TUs.
+                        intra_target_opt
+                    } else if let Some((custr, is_internal_call)) = call_usr_opt {
+                        let tf_opt = sym_pool.get(custr.as_str()).and_then(|cuid| {
+                            if *is_internal_call {
+                                static_usr_fn_defs.get(&(t, cuid)).copied()
+                            } else {
+                                static_usr_fn_defs
+                                    .get(&(t, cuid))
+                                    .copied()
+                                    .or_else(|| usr_fn_defs.get(&cuid).copied())
+                            }
+                        });
+                        if let Some(tf) = tf_opt {
+                            if intra_target_opt != Some(tf) {
                                 part.calls.push((call_gid, tf));
                             }
                             Some(tf)
-                        } else if let Some(&intra_t) = intra_call_target.get(&cs.call_node) {
-                            Some(intra_t)
                         } else {
-                            None
+                            intra_target_opt
                         }
-                    } else if let Some(&intra_t) = intra_call_target
-                        .get(&cs.call_node)
-                        .filter(|_| callee_name.contains("::"))
-                    {
+                    } else if let Some(intra_t) = intra_target_opt.filter(|_| callee_name.contains("::")) {
                         Some(intra_t)
                     } else {
                         let cand =
@@ -1187,13 +1244,13 @@ pub fn link_whole_program(
                             if is_overloaded && tf == base + cs.enclosing_fn {
                                 None
                             } else {
-                                if intra_call_target.get(&cs.call_node) != Some(&tf) {
+                                if intra_target_opt != Some(tf) {
                                     part.calls.push((call_gid, tf));
                                 }
                                 Some(tf)
                             }
                         } else {
-                            None
+                            intra_target_opt
                         }
                     };
                     if let Some(ov_set) = ptr_key_to_fns.get(callee_name) {
@@ -1231,11 +1288,21 @@ pub fn link_whole_program(
                     // Precision-first indirect call resolution:
                     // Stage 0: Exact Clang virtual method USR dispatch (eliminates C++ overload collisions).
                     let mut targets: FxHashSet<u32> = FxHashSet::default();
-                    if let Some(custr) = call_node_usr.get(&(t, cs.call_node)) {
-                        if let Some(ov_set) = usr_overrides.get(custr) {
+                    if let Some((custr, is_internal_call)) = call_node_usr.get(&(t, cs.call_node)) {
+                        if let Some(ov_set) = usr_overrides.get(custr.as_str()) {
                             targets.extend(ov_set.iter().copied());
                         }
-                        if let Some(base_def) = sym_pool.get(custr).and_then(|cuid| usr_fn_defs.get(&cuid).copied()) {
+                        let base_def_opt = sym_pool.get(custr.as_str()).and_then(|cuid| {
+                            if *is_internal_call {
+                                static_usr_fn_defs.get(&(t, cuid)).copied()
+                            } else {
+                                static_usr_fn_defs
+                                    .get(&(t, cuid))
+                                    .copied()
+                                    .or_else(|| usr_fn_defs.get(&cuid).copied())
+                            }
+                        });
+                        if let Some(base_def) = base_def_opt {
                             targets.insert(base_def);
                         }
                         for &target_fn in &targets {
