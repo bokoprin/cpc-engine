@@ -1790,6 +1790,65 @@ class CpgExtractorVisitor {
                         val_cache[E] = av;
                         return av;
                     }
+                    // Semantically inline pure 2-arg ternary min/max helpers (e.g., header static inline
+                    // `return a < b ? a : b;` / `std::min` / `std::max`) as SSA_Cmp* + SSA_Select so V2 AI
+                    // preserves exact bounds/non-zero intervals across call sites.
+                    if (const FunctionDecl* callee = call->getDirectCallee()) {
+                        const FunctionDecl* def = callee->getDefinition();
+                        if (def && def->hasBody() && def->getNumParams() == 2 && call->getNumArgs() == 2) {
+                            const CompoundStmt* cbody = dyn_cast<CompoundStmt>(def->getBody());
+                            const ReturnStmt* ret_s = nullptr;
+                            if (cbody && cbody->size() == 1) {
+                                ret_s = dyn_cast<ReturnStmt>(*cbody->body_begin());
+                            }
+                            if (ret_s && ret_s->getRetValue()) {
+                                const Expr* rv = ret_s->getRetValue()->IgnoreParenImpCasts();
+                                if (const auto* co = dyn_cast<ConditionalOperator>(rv)) {
+                                    const auto* bo = dyn_cast<BinaryOperator>(co->getCond()->IgnoreParenImpCasts());
+                                    if (bo && (bo->getOpcode() == BO_LT || bo->getOpcode() == BO_LE
+                                            || bo->getOpcode() == BO_GT || bo->getOpcode() == BO_GE)) {
+                                        const ParmVarDecl* p0 = def->getParamDecl(0);
+                                        const ParmVarDecl* p1 = def->getParamDecl(1);
+                                        auto match_param = [&](const Expr* ex) -> int {
+                                            if (!ex) return -1;
+                                            const auto* dre = dyn_cast<DeclRefExpr>(ex->IgnoreParenImpCasts());
+                                            if (!dre) return -1;
+                                            if (dre->getDecl() == p0) return 0;
+                                            if (dre->getDecl() == p1) return 1;
+                                            return -1;
+                                        };
+                                        int il = match_param(bo->getLHS());
+                                        int ir = match_param(bo->getRHS());
+                                        int it = match_param(co->getTrueExpr());
+                                        int if_ = match_param(co->getFalseExpr());
+                                        if (il >= 0 && ir >= 0 && il != ir && it >= 0 && if_ >= 0 && it != if_) {
+                                            uint32_t a0 = lower_expr(call->getArg(0), depth + 1);
+                                            uint32_t a1 = lower_expr(call->getArg(1), depth + 1);
+                                            uint32_t args2[2] = {a0, a1};
+                                            SsaOp cop = SSA_CmpLt;
+                                            switch (bo->getOpcode()) {
+                                                case BO_LT: cop = SSA_CmpLt; break;
+                                                case BO_LE: cop = SSA_CmpLe; break;
+                                                case BO_GT: cop = SSA_CmpGt; break;
+                                                case BO_GE: cop = SSA_CmpGe; break;
+                                                default: break;
+                                            }
+                                            uint8_t cmp_fl = SSAF_None;
+                                            if (p0->getType()->isUnsignedIntegerType() || p1->getType()->isUnsignedIntegerType()) {
+                                                cmp_fl |= SSAF_IsUnsigned;
+                                            }
+                                            uint32_t cv = next_val++;
+                                            emit(cop, cv, args2[il], args2[ir], SYM_NONE, SYM_NONE, NO_INT_VAL, cpg_nid, cmp_fl);
+                                            uint32_t dst = next_val++;
+                                            emit(SSA_Select, dst, args2[it], args2[if_], cv, SYM_NONE, NO_INT_VAL, cpg_nid, fl);
+                                            val_cache[E] = dst;
+                                            return dst;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     if (is_nullable_alloc_name(cname)) cfl |= SSAF_IsNullableAlloc;
                     if (is_nonnull_alloc_name(cname)) cfl |= SSAF_IsNonnullAlloc;
                     uint32_t dst = next_val++;

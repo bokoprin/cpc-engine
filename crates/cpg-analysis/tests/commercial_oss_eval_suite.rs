@@ -878,3 +878,81 @@ int tp_expat_unguarded_post_reassign(Parser* oldParser) {
         nulls
     );
 }
+
+#[test]
+fn phase8_array_elem_bounds_guard_not_ptr_arith_oob() {
+    let code = r#"
+#include <stddef.h>
+
+// TN (brotli literal_cost.c pattern): comparing array element against a constant >= sizeof(counts)
+// must NOT collide with GuardMeta kind=1 pointer-arithmetic OOB `*(counts + 500)`.
+size_t tn_array_elem_cmp_not_oob(size_t x) {
+    size_t counts[3] = { 0, 1, 2 };
+    counts[2] += x;
+    if (counts[2] < 500) {
+        return 1;
+    }
+    return 2;
+}
+
+// TP: actual out-of-bounds subscript on fixed array must still be detected.
+size_t tp_real_array_oob(void) {
+    size_t counts[3] = { 0, 1, 2 };
+    return counts[5];
+}
+"#;
+    let findings = analyze_code("array_elem_bounds_guard", "c", code);
+    let oobs: Vec<_> = findings
+        .iter()
+        .filter(|f| f.rule_id == "CWE-119-OOB" || f.rule_id == "CWE-125-OOB" || f.rule_id == "CWE-787-OOB")
+        .collect();
+    assert_eq!(
+        oobs.len(),
+        1,
+        "Expected exactly 1 OOB (TP real counts[5] only, TN counts[2] < 500 safe), got: {:?}",
+        oobs
+    );
+}
+
+#[test]
+fn phase8_inline_minmax_interproc_nonzero_div_precision_and_recall() {
+    let code = r#"
+#include <stddef.h>
+
+static inline size_t my_min_sz(size_t a, size_t b) {
+    return a < b ? a : b;
+}
+
+static size_t tn_helper_div(size_t n, size_t total) {
+    size_t denom = n;
+    for (size_t i = 0; i < 4; ++i) {
+        denom += my_min_sz(i, 2u);
+    }
+    return total / denom;
+}
+
+// TN (brotli compress_fragment.c pattern): input_size == 0 guarded -> my_min_sz(input_size, 98304) >= 1 -> denom >= 1.
+size_t tn_entry_guarded_min(size_t input_size, size_t total) {
+    if (input_size == 0) return 0;
+    size_t block_size = my_min_sz(input_size, 98304u);
+    return tn_helper_div(block_size, total);
+}
+
+// TP: unguarded input_size passed through my_min_sz can still be 0 -> DivZero must be caught!
+size_t tp_entry_unguarded_min(size_t input_size, size_t total) {
+    size_t block_size = my_min_sz(input_size, 98304u);
+    return total / block_size;
+}
+"#;
+    let findings = analyze_code("inline_minmax_nonzero_div", "c", code);
+    let divs: Vec<_> = findings
+        .iter()
+        .filter(|f| f.rule_id == "CWE-369-DIV-ZERO")
+        .collect();
+    assert_eq!(
+        divs.len(),
+        1,
+        "Expected exactly 1 DivZero (TP unguarded min only, TN guarded min safe), got: {:?}",
+        divs
+    );
+}

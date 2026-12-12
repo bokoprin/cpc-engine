@@ -1107,8 +1107,9 @@ fn analyze_tu_path_sensitive(
 
             match gm.kind {
                 1 => {
-                    // Pointer arithmetic fixed-array OOB check: `*(buf + idx)` with Zone + Z3
-                    if !v.is_empty() {
+                    // Pointer arithmetic fixed-array OOB check: `*(buf + idx)` with Zone + Z3.
+                    // Note: GuardMeta kind=1 with is_guarded==1 is a BoundsGuard (`if (x < N)`), not a deref.
+                    if gm.is_guarded == 0 && !v.is_empty() {
                         if let Some(&arr_sz) = array_sizes.get(v) {
                             let idx_sym = s.symbol_str(gm.aux_sym);
                             let cfg_n = lift_to_cfg(gm.node_id);
