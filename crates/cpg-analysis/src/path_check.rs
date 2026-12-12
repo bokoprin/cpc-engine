@@ -1908,7 +1908,7 @@ fn analyze_tu_path_sensitive(
                                 || fn_conds.iter().any(|c| {
                                     c.const_val == 0 && s.symbol_str(c.lhs_sym).trim() == v
                                 })
-                                || v.contains('-')
+                                || v.replace("->", "").contains('-')
                                 || zone_ref.is_some_and(|z| {
                                     let iv = z.interval_of(v);
                                     let non_trivial_hi = iv.hi < i64::MAX / 4
@@ -3588,7 +3588,7 @@ mod tests {
                 &shards, &andersen, &FunctionSummaries::default(), &LibraryModelDb::builtin(), &["cfg_div.c".to_string()],
             );
             assert_eq!(rep.div_zero_findings, 1, "field `{field_name}` unknown must emit 1 finding, got {:?}", rep.findings);
-            assert_eq!(rep.findings[0].confidence, Confidence::May, "field `{field_name}` unknown must produce identical May confidence regardless of field name");
+            assert_eq!(rep.findings[0].confidence, Confidence::Low, "field `{field_name}` unknown must have Low confidence regardless of field name");
         }
     }
 }
