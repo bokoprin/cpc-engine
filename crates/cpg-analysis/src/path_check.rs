@@ -450,7 +450,7 @@ fn analyze_tu_path_sensitive(
         }
         let mut cfg_derefs: FxHashMap<u32, Vec<(&str, u32, u8)>> = FxHashMap::default();
         let mut correlated_out_guards: FxHashMap<&str, (&str, bool)> = FxHashMap::default();
-        let mut null_init_cfg_by_var: FxHashMap<&str, u32> = FxHashMap::default();
+        let mut null_init_cfg_by_var: FxHashMap<&str, Vec<u32>> = FxHashMap::default();
         let mut heap_alloc_cfgs_by_var: FxHashMap<&str, Vec<u32>> = FxHashMap::default();
         let mut heap_alloc_calls_by_var: FxHashMap<&str, Vec<(u32, u32)>> = FxHashMap::default();
         let mut uninit_decl_cfg_by_var: FxHashMap<&str, u32> = FxHashMap::default();
@@ -492,7 +492,7 @@ fn analyze_tu_path_sensitive(
             if gm.kind == 5 {
                 array_sizes.insert(v, gm.const_val);
             } else if gm.kind == 7 && gm.const_val == 0 && s.symbol_str(gm.aux_sym) == "NULL" {
-                null_init_cfg_by_var.insert(v, lift_to_cfg(gm.node_id));
+                null_init_cfg_by_var.entry(v).or_default().push(lift_to_cfg(gm.node_id));
             } else if gm.kind == 7 && gm.const_val == 1 && s.symbol_str(gm.aux_sym) == "ADDR_PASS" {
                 addr_passed_vars.insert(v);
                 cfg_reassigns.entry(lift_to_cfg(gm.node_id)).or_default().push(v);
@@ -1207,6 +1207,8 @@ fn analyze_tu_path_sensitive(
                                     &cfg_adj,
                                     fn_conds,
                                     &cfg_reassigns,
+                                    &ast_parent,
+                                    fn_id,
                                     s,
                                 )
                             {
@@ -1540,19 +1542,30 @@ fn analyze_tu_path_sensitive(
                             && !addr_passed_vars.contains(v)
                             && !fn_conds.is_empty()
                         {
-                            if let Some(&null_cfg) = null_init_cfg_by_var.get(v) {
+                            if let Some(null_cfgs) = null_init_cfg_by_var.get(v) {
                                 let deref_cfg = lift_to_cfg(gm.node_id);
-                                if deref_cfg != null_cfg
-                                    && disjunctive_null_path_feasible(
-                                        null_cfg,
-                                        deref_cfg,
-                                        v,
-                                        &cfg_adj,
-                                        fn_conds,
-                                        &cfg_reassigns,
-                                        s,
-                                    )
-                                {
+                                let mut any_other = false;
+                                let mut any_feasible = false;
+                                for &null_cfg in null_cfgs {
+                                    if deref_cfg != null_cfg {
+                                        any_other = true;
+                                        if disjunctive_null_path_feasible(
+                                            null_cfg,
+                                            deref_cfg,
+                                            v,
+                                            &cfg_adj,
+                                            fn_conds,
+                                            &cfg_reassigns,
+                                            &ast_parent,
+                                            fn_id,
+                                            s,
+                                        ) {
+                                            any_feasible = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if any_feasible {
                                     if reported_null_deref_vars.insert(v) {
                                         report.null_deref_findings += 1;
                                         report.z3_smt_verified += 1;
@@ -1560,7 +1573,7 @@ fn analyze_tu_path_sensitive(
                                             Finding::new(
                                                 "CWE-476-NULL-DEREF",
                                                 format!(
-                                                    "Path-sensitive NULL dereference of `{}`: Z3-feasible branch path from NULL initialization reaches dereference without non-null assignment",
+                                                    "Path-sensitive NULL dereference of `{}`: Z3-feasible branch path from NULL assignment reaches dereference without non-null assignment",
                                                     v
                                                 ),
                                                 file_uri.clone(),
@@ -1571,7 +1584,7 @@ fn analyze_tu_path_sensitive(
                                             .with_confidence(Confidence::Must),
                                         );
                                     }
-                                } else if deref_cfg != null_cfg {
+                                } else if any_other {
                                     report.z3_smt_verified += 1;
                                     report.guarded_false_positives_suppressed += 1;
                                 }
@@ -1906,7 +1919,19 @@ fn analyze_tu_path_sensitive(
                             let has_zero_evidence = v2_has_zero_evidence
                                 || zero_assigned_vars.contains(v)
                                 || fn_conds.iter().any(|c| {
-                                    c.const_val == 0 && s.symbol_str(c.lhs_sym).trim() == v
+                                    s.symbol_str(c.lhs_sym).trim() == v
+                                        && (c.const_val == 0
+                                            || (c.op == 5
+                                                && c.const_val != 0
+                                                && c.const_val != NO_INT_VAL
+                                                && (c.branch_node as usize) < n
+                                                && s.node_kind[c.branch_node as usize] == NodeKind::SwitchStmt.as_u8()
+                                                && !fn_conds.iter().any(|c2| {
+                                                    c2.branch_node == c.branch_node
+                                                        && c2.op == 5
+                                                        && c2.const_val == 0
+                                                        && s.symbol_str(c2.lhs_sym).trim() == v
+                                                })))
                                 })
                                 || v.replace("->", "").contains('-')
                                 || zone_ref.is_some_and(|z| {
@@ -3190,6 +3215,8 @@ fn disjunctive_null_path_feasible(
     cfg_adj: &FxHashMap<u32, Vec<u32>>,
     fn_conds: &[&PathCondMeta],
     nonnull_ptr_assigns: &FxHashMap<u32, Vec<&str>>,
+    ast_parent: &[u32],
+    fn_id: u32,
     s: &TuShard,
 ) -> bool {
     let mut cond_by_edge: FxHashMap<(u32, u32), Vec<&PathCondMeta>> = FxHashMap::default();
@@ -3229,10 +3256,29 @@ fn disjunctive_null_path_feasible(
         }
     };
 
+    // Seed initial path conditions from AST-enclosing branch targets of `null_cfg`
+    // (e.g., `if (cond) p = NULL;` carries `cond != 0` so correlated `if (!cond) *p;` is UNSAT).
+    let mut init_rels: Vec<RelConstraint> = Vec::new();
+    let mut anc_nodes: FxHashSet<u32> = FxHashSet::default();
+    let mut cur_anc = null_cfg;
+    for _ in 0..32 {
+        anc_nodes.insert(cur_anc);
+        let par = ast_parent.get(cur_anc as usize).copied().unwrap_or(u32::MAX);
+        if par == u32::MAX || par == fn_id || par == cur_anc {
+            break;
+        }
+        cur_anc = par;
+    }
+    for &pc in fn_conds {
+        if pc.target_node != pc.branch_node && anc_nodes.contains(&pc.target_node) {
+            push_pc_rel(pc, &mut init_rels);
+        }
+    }
+
     // Worklist of (cfg_node, is_null, path_rels)
     let mut wl: VecDeque<(u32, bool, Vec<RelConstraint>)> = VecDeque::new();
     let mut visited_count: FxHashMap<(u32, bool), u8> = FxHashMap::default();
-    wl.push_back((null_cfg, true, Vec::new()));
+    wl.push_back((null_cfg, true, init_rels));
     visited_count.insert((null_cfg, true), 1);
 
     let mut steps = 0usize;

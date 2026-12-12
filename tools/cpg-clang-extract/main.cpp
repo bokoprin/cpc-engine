@@ -858,6 +858,7 @@ class CpgExtractorVisitor {
     uint32_t current_switch_cond = SYM_NONE;
     uint32_t lock_seq = 0;
     int loop_depth = 0;
+    const Expr* addr_of_subexpr = nullptr;
 
     struct RaiiVarEntry {
         uint32_t var_sym;
@@ -3060,7 +3061,10 @@ class CpgExtractorVisitor {
                     }
                 }
                 if (!lhs_s.empty() && !is_pointee_write) {
-                    GuardMeta gm{0, nid, current_fn, S.intern(lhs_s), SYM_NONE, 7, 0, {}};
+                    bool is_ptr_null_assign = bo->getOpcode() == BO_Assign
+                        && bo->getLHS()->getType()->isPointerType()
+                        && (bo->getRHS()->IgnoreParenImpCasts()->isNullPointerConstant(Ctx, Expr::NPC_ValueDependentIsNotNull) != Expr::NPCK_NotNull);
+                    GuardMeta gm{0, nid, current_fn, S.intern(lhs_s), is_ptr_null_assign ? S.intern("NULL") : SYM_NONE, 7, 0, {}};
                     S.guard_metas.push_back(gm);
                     // Phase A: Record whole-program struct field & global variable write invariant observation (kind == 16)
                     std::string inv_lhs_key = canonical_field_or_global_key(bo->getLHS());
@@ -3316,7 +3320,12 @@ class CpgExtractorVisitor {
                     }
                 }
             }
+            const Expr* prev_addr_sub = addr_of_subexpr;
+            if (uo->getOpcode() == UO_AddrOf && uo->getSubExpr()) {
+                addr_of_subexpr = uo->getSubExpr()->IgnoreParens();
+            }
             uint32_t sub = visit_expr(uo->getSubExpr(), nid, uo->isIncrementDecrementOp());
+            addr_of_subexpr = prev_addr_sub;
             if (sub != SYM_NONE) S.edges_df.emplace_back(sub, nid);
             return nid;
         }
@@ -3357,6 +3366,7 @@ class CpgExtractorVisitor {
             std::string full = extract_expr_symbol(me);
             uint32_t sym = S.intern(full);
             uint32_t nid = S.add_node(NK_MemberExpr, flags, sym, ty_sym, sp);
+            expr_to_nid[me] = nid;
             S.edges_ast.emplace_back(parent_ast, nid);
             if (me->isArrow()) {
                 std::string base_s = extract_expr_symbol(me->getBase());
@@ -3372,10 +3382,17 @@ class CpgExtractorVisitor {
         }
 
         if (const auto* ase = dyn_cast<ArraySubscriptExpr>(E)) {
-            uint32_t sym = S.intern(extract_expr_symbol(ase->getBase()));
+            std::string base_s = extract_expr_symbol(ase->getBase());
+            uint32_t sym = S.intern(base_s);
             uint32_t nid = S.add_node(NK_ArraySubscript, flags, sym, ty_sym, sp);
             expr_to_nid[ase] = nid;
             S.edges_ast.emplace_back(parent_ast, nid);
+            if (ase != addr_of_subexpr && !base_s.empty() && ase->getBase() &&
+                ase->getBase()->IgnoreParenCasts()->getType()->isPointerType()) {
+                uint8_t guarded = active_null_guards.count(base_s) ? 1 : 0;
+                GuardMeta gm{0, nid, current_fn, sym, SYM_NONE, 2, guarded, {}};
+                S.guard_metas.push_back(gm);
+            }
             uint32_t b = visit_expr(ase->getBase(), nid, is_write_ctx);
             visit_expr(ase->getIdx(), nid, false);
             if (b != SYM_NONE) S.edges_df.emplace_back(b, nid);

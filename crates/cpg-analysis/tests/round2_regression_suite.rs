@@ -405,3 +405,162 @@ fn p2_struct_callback_register_reregister_reset_and_object_isolation() {
 
     let _ = std::fs::remove_file(&slab);
 }
+
+#[test]
+fn p3_conditional_null_assignment_vs_correlated_branch() {
+    use cpg_analysis::run_path_sensitive_checks;
+    use cpg_builder::{GuardMeta, PathCondMeta};
+
+    let build_case = |correlated_safe: bool| {
+        let mut b = TuShardBuilder::with_capacity("p3_cond_null.c", 32, 32);
+        let sym_fn = b.intern("f");
+        let sym_ty = b.intern("int ()");
+        let sym_p = b.intern("p");
+        let sym_cond = b.intern("cond");
+        let sym_null = b.intern("NULL");
+
+        let fn_n = b.add_node(NodeKind::FunctionDecl, NodeFlags::IS_DEFINITION, sym_fn, sym_ty, Span { file_id: 1, start_byte: 0, len: 100 });
+        let if1 = b.add_node(NodeKind::IfStmt, NodeFlags::NONE, sym_cond, SymbolId::NONE, Span { file_id: 1, start_byte: 10, len: 20 });
+        let null_assign = b.add_node(NodeKind::BinaryOp, NodeFlags::NONE, sym_p, SymbolId::NONE, Span { file_id: 1, start_byte: 20, len: 8 });
+        let if2 = b.add_node(NodeKind::IfStmt, NodeFlags::NONE, sym_cond, SymbolId::NONE, Span { file_id: 1, start_byte: 40, len: 20 });
+        let deref = b.add_node(NodeKind::UnaryOp, NodeFlags::NONE, sym_p, SymbolId::NONE, Span { file_id: 1, start_byte: 50, len: 4 });
+
+        b.add_edge(EdgeLayer::Ast, fn_n, if1);
+        b.add_edge(EdgeLayer::Ast, if1, null_assign);
+        b.add_edge(EdgeLayer::Ast, fn_n, if2);
+        b.add_edge(EdgeLayer::Ast, if2, deref);
+
+        b.add_edge(EdgeLayer::Cfg, fn_n, if1);
+        b.add_edge(EdgeLayer::Cfg, if1, null_assign);
+        b.add_edge(EdgeLayer::Cfg, if1, if2);
+        b.add_edge(EdgeLayer::Cfg, null_assign, if2);
+        b.add_edge(EdgeLayer::Cfg, if2, deref);
+
+        // `if (cond) p = NULL;` -> cond != 0 on edge (if1 -> null_assign)
+        b.add_path_cond(PathCondMeta {
+            const_val: 0,
+            branch_node: if1.0,
+            target_node: null_assign.0,
+            enclosing_fn: fn_n.0,
+            lhs_sym: sym_cond.0,
+            rhs_sym: SymbolId::NONE.0,
+            op: 6, // truthy (cond != 0)
+            is_true_branch: 1,
+            _pad: [0; 2],
+        });
+        if correlated_safe {
+            // `if (!cond) *p;` -> cond == 0 on edge (if2 -> deref)
+            b.add_path_cond(PathCondMeta {
+                const_val: 0,
+                branch_node: if2.0,
+                target_node: deref.0,
+                enclosing_fn: fn_n.0,
+                lhs_sym: sym_cond.0,
+                rhs_sym: SymbolId::NONE.0,
+                op: 7, // falsy (cond == 0)
+                is_true_branch: 1,
+                _pad: [0; 2],
+            });
+        }
+
+        b.add_guard_meta(GuardMeta {
+            const_val: 0,
+            node_id: null_assign.0,
+            enclosing_fn: fn_n.0,
+            var_sym: sym_p.0,
+            aux_sym: sym_null.0,
+            kind: 7,
+            is_guarded: 0,
+            _pad: [0; 6],
+        });
+        b.add_guard_meta(GuardMeta {
+            const_val: 0,
+            node_id: deref.0,
+            enclosing_fn: fn_n.0,
+            var_sym: sym_p.0,
+            aux_sym: SymbolId::NONE.0,
+            kind: 2,
+            is_guarded: 0,
+            _pad: [0; 6],
+        });
+
+        let shard = b.finish();
+        let andersen = solve_andersen_points_to(std::slice::from_ref(&shard));
+        let summaries = cpg_analysis::compute_function_summaries(std::slice::from_ref(&shard));
+        run_path_sensitive_checks(std::slice::from_ref(&shard), &andersen, &summaries, &["test.c".to_string()])
+    };
+
+    let bad = build_case(false);
+    assert!(
+        bad.findings.iter().any(|f| f.rule_id == "CWE-476-NULL-DEREF"),
+        "unguarded deref after conditional `p = NULL` must report CWE-476-NULL-DEREF"
+    );
+
+    let safe = build_case(true);
+    assert!(
+        !safe.findings.iter().any(|f| f.rule_id == "CWE-476-NULL-DEREF"),
+        "correlated `if (cond) p = NULL; if (!cond) *p;` must NOT report CWE-476-NULL-DEREF"
+    );
+}
+
+#[test]
+fn p3_switch_default_div_zero_vs_case_zero_guard() {
+    use cpg_analysis::run_path_sensitive_checks;
+    use cpg_builder::{GuardMeta, PathCondMeta};
+    use cpg_io::Confidence;
+
+    let build_switch = |case_val: i64| {
+        let mut b = TuShardBuilder::with_capacity("p3_switch_dz.c", 32, 32);
+        let sym_fn = b.intern("f");
+        let sym_ty = b.intern("int ()");
+        let sym_mode = b.intern("mode");
+
+        let fn_n = b.add_node(NodeKind::FunctionDecl, NodeFlags::IS_DEFINITION, sym_fn, sym_ty, Span { file_id: 1, start_byte: 0, len: 100 });
+        let sw_n = b.add_node(NodeKind::SwitchStmt, NodeFlags::NONE, sym_mode, SymbolId::NONE, Span { file_id: 1, start_byte: 10, len: 80 });
+        let def_div = b.add_node(NodeKind::BinaryOp, NodeFlags::NONE, sym_mode, SymbolId::NONE, Span { file_id: 1, start_byte: 50, len: 10 });
+
+        b.add_edge(EdgeLayer::Ast, fn_n, sw_n);
+        b.add_edge(EdgeLayer::Ast, sw_n, def_div);
+        b.add_edge(EdgeLayer::Cfg, fn_n, sw_n);
+        b.add_edge(EdgeLayer::Cfg, sw_n, def_div);
+
+        // default: branch has `mode != case_val`
+        b.add_path_cond(PathCondMeta {
+            const_val: case_val,
+            branch_node: sw_n.0,
+            target_node: def_div.0,
+            enclosing_fn: fn_n.0,
+            lhs_sym: sym_mode.0,
+            rhs_sym: SymbolId::NONE.0,
+            op: 5, // !=
+            is_true_branch: 1,
+            _pad: [0; 2],
+        });
+        b.add_guard_meta(GuardMeta {
+            const_val: NO_INT_VAL,
+            node_id: def_div.0,
+            enclosing_fn: fn_n.0,
+            var_sym: sym_mode.0,
+            aux_sym: SymbolId::NONE.0,
+            kind: 3, // DivZero
+            is_guarded: if case_val == 0 { 1 } else { 0 },
+            _pad: [0; 6],
+        });
+
+        let shard = b.finish();
+        let andersen = solve_andersen_points_to(std::slice::from_ref(&shard));
+        let summaries = cpg_analysis::compute_function_summaries(std::slice::from_ref(&shard));
+        run_path_sensitive_checks(std::slice::from_ref(&shard), &andersen, &summaries, &["test.c".to_string()])
+    };
+
+    let bad = build_switch(1);
+    let bad_dz: Vec<_> = bad.findings.iter().filter(|f| f.rule_id == "CWE-369-DIV-ZERO").collect();
+    assert_eq!(bad_dz.len(), 1, "switch default without case 0 must report CWE-369-DIV-ZERO");
+    assert_ne!(bad_dz[0].confidence, Confidence::Low, "switch default without case 0 must have May/Must confidence (not filtered in bug-only)");
+
+    let safe = build_switch(0);
+    assert!(
+        !safe.findings.iter().any(|f| f.rule_id == "CWE-369-DIV-ZERO"),
+        "switch default with case 0 handled must NOT report CWE-369-DIV-ZERO"
+    );
+}
