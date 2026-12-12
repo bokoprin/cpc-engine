@@ -265,3 +265,143 @@ fn p0_internal_linkage_order_invariance_and_external_link() {
         "external function call from one.c must link to definition in two.c"
     );
 }
+
+#[test]
+fn p2_struct_callback_register_reregister_reset_and_object_isolation() {
+    use cpg_builder::{CallArgMeta, PtrConstraint};
+
+    let mut b = TuShardBuilder::with_capacity("cb_struct.c", 64, 64);
+    let sym_ty = b.intern("void ()");
+    let sym_f1 = b.intern("f1");
+    let sym_f2 = b.intern("f2");
+    let sym_f3 = b.intern("f3");
+    let sym_reg = b.intern("reg");
+    let sym_reset = b.intern("reset");
+    let sym_main = b.intern("main");
+    let sym_obj = b.intern("obj");
+    let sym_cb = b.intern("cb");
+    let sym_null = b.intern("__null");
+    let sym_a = b.intern("a");
+    let sym_b = b.intern("b");
+    let sym_amp_a = b.intern("&a");
+    let sym_amp_b = b.intern("&b");
+    let sym_a_cb = b.intern("a.cb");
+    let sym_b_cb = b.intern("b.cb");
+
+    let f1 = b.add_node(NodeKind::FunctionDecl, NodeFlags::IS_DEFINITION | NodeFlags::IS_STATIC, sym_f1, sym_ty, Span { file_id: 1, start_byte: 0, len: 5 });
+    let f2 = b.add_node(NodeKind::FunctionDecl, NodeFlags::IS_DEFINITION | NodeFlags::IS_STATIC, sym_f2, sym_ty, Span { file_id: 1, start_byte: 10, len: 5 });
+    let f3 = b.add_node(NodeKind::FunctionDecl, NodeFlags::IS_DEFINITION | NodeFlags::IS_STATIC, sym_f3, sym_ty, Span { file_id: 1, start_byte: 20, len: 5 });
+
+    // void reg(Obj *obj, Fn cb) { obj->cb = cb; }
+    let reg_fn = b.add_node(NodeKind::FunctionDecl, NodeFlags::IS_DEFINITION | NodeFlags::IS_STATIC, sym_reg, sym_ty, Span { file_id: 1, start_byte: 30, len: 20 });
+    let reg_p0 = b.add_node(NodeKind::ParamDecl, NodeFlags::NONE, sym_obj, sym_ty, Span { file_id: 1, start_byte: 32, len: 3 });
+    let reg_p1 = b.add_node(NodeKind::ParamDecl, NodeFlags::NONE, sym_cb, sym_ty, Span { file_id: 1, start_byte: 36, len: 2 });
+    b.add_edge(EdgeLayer::Ast, reg_fn, reg_p0);
+    b.add_edge(EdgeLayer::Ast, reg_fn, reg_p1);
+    let reg_store = b.add_node(NodeKind::BinaryOp, NodeFlags::NONE, sym_cb, SymbolId::NONE, Span { file_id: 1, start_byte: 40, len: 8 });
+    b.add_ptr_constraint(PtrConstraint {
+        node_id: reg_store.0,
+        enclosing_fn: reg_fn.0,
+        lhs_sym: sym_obj.0,
+        rhs_sym: sym_cb.0,
+        field_sym: sym_cb.0,
+        kind: 6,
+        _pad: [0; 3],
+    });
+
+    // void reset(Obj *obj) { obj->cb = NULL; }
+    let reset_fn = b.add_node(NodeKind::FunctionDecl, NodeFlags::IS_DEFINITION | NodeFlags::IS_STATIC, sym_reset, sym_ty, Span { file_id: 1, start_byte: 60, len: 20 });
+    let reset_p0 = b.add_node(NodeKind::ParamDecl, NodeFlags::NONE, sym_obj, sym_ty, Span { file_id: 1, start_byte: 62, len: 3 });
+    b.add_edge(EdgeLayer::Ast, reset_fn, reset_p0);
+    let reset_store = b.add_node(NodeKind::BinaryOp, NodeFlags::NONE, sym_cb, SymbolId::NONE, Span { file_id: 1, start_byte: 70, len: 8 });
+    b.add_ptr_constraint(PtrConstraint {
+        node_id: reset_store.0,
+        enclosing_fn: reset_fn.0,
+        lhs_sym: sym_obj.0,
+        rhs_sym: sym_null.0,
+        field_sym: sym_cb.0,
+        kind: 6,
+        _pad: [0; 3],
+    });
+
+    // main:
+    //   reg(&a, f1); reg(&b, f2); a.cb(); b.cb();
+    //   reg(&a, f3); a.cb();
+    //   reset(&a); a.cb(); b.cb();
+    let main_fn = b.add_node(NodeKind::FunctionDecl, NodeFlags::IS_DEFINITION, sym_main, sym_ty, Span { file_id: 1, start_byte: 100, len: 200 });
+
+    let mk_reg_call = |b: &mut TuShardBuilder, off: u32, obj_sym: SymbolId, fn_sym: SymbolId| {
+        let c = b.add_node(NodeKind::CallExpr, NodeFlags::NONE, sym_reg, SymbolId::NONE, Span { file_id: 1, start_byte: off, len: 8 });
+        b.add_edge(EdgeLayer::Call, c, reg_fn);
+        b.add_call_site(CallSiteMeta {
+            call_node: c.0, enclosing_fn: main_fn.0, callee_sym: sym_reg.0,
+            arg0_sym: obj_sym.0, arg1_sym: fn_sym.0, arg2_sym: SymbolId::NONE.0,
+            arg0_int: NO_INT_VAL, arg1_int: NO_INT_VAL, arg2_int: NO_INT_VAL,
+            is_indirect: 0, _pad: [0; 7],
+        });
+        b.add_call_arg(CallArgMeta { call_node: c.0, arg_node: c.0, arg_sym: obj_sym.0, arg_index: 0, arg_int: NO_INT_VAL, _pad: [0; 2] });
+        b.add_call_arg(CallArgMeta { call_node: c.0, arg_node: c.0, arg_sym: fn_sym.0, arg_index: 1, arg_int: NO_INT_VAL, _pad: [0; 2] });
+        c
+    };
+    let mk_ind_call = |b: &mut TuShardBuilder, off: u32, callee: SymbolId| {
+        let c = b.add_node(NodeKind::CallExpr, NodeFlags::IS_INDIRECT, callee, SymbolId::NONE, Span { file_id: 1, start_byte: off, len: 6 });
+        b.add_call_site(CallSiteMeta {
+            call_node: c.0, enclosing_fn: main_fn.0, callee_sym: callee.0,
+            arg0_sym: SymbolId::NONE.0, arg1_sym: SymbolId::NONE.0, arg2_sym: SymbolId::NONE.0,
+            arg0_int: NO_INT_VAL, arg1_int: NO_INT_VAL, arg2_int: NO_INT_VAL,
+            is_indirect: 1, _pad: [0; 7],
+        });
+        c
+    };
+
+    let _ = (f1, f2, f3, sym_a, sym_b);
+    mk_reg_call(&mut b, 110, sym_amp_a, sym_f1);
+    mk_reg_call(&mut b, 120, sym_amp_b, sym_f2);
+    let call_a1 = mk_ind_call(&mut b, 130, sym_a_cb);
+    let call_b1 = mk_ind_call(&mut b, 140, sym_b_cb);
+    mk_reg_call(&mut b, 150, sym_amp_a, sym_f3);
+    let call_a2 = mk_ind_call(&mut b, 160, sym_a_cb);
+
+    let c_rst = b.add_node(NodeKind::CallExpr, NodeFlags::NONE, sym_reset, SymbolId::NONE, Span { file_id: 1, start_byte: 170, len: 8 });
+    b.add_edge(EdgeLayer::Call, c_rst, reset_fn);
+    b.add_call_site(CallSiteMeta {
+        call_node: c_rst.0, enclosing_fn: main_fn.0, callee_sym: sym_reset.0,
+        arg0_sym: sym_amp_a.0, arg1_sym: SymbolId::NONE.0, arg2_sym: SymbolId::NONE.0,
+        arg0_int: NO_INT_VAL, arg1_int: NO_INT_VAL, arg2_int: NO_INT_VAL,
+        is_indirect: 0, _pad: [0; 7],
+    });
+    b.add_call_arg(CallArgMeta { call_node: c_rst.0, arg_node: c_rst.0, arg_sym: sym_amp_a.0, arg_index: 0, arg_int: NO_INT_VAL, _pad: [0; 2] });
+
+    let call_a3 = mk_ind_call(&mut b, 180, sym_a_cb);
+    let call_b2 = mk_ind_call(&mut b, 190, sym_b_cb);
+
+    let shard = b.finish();
+    let cfg = AnalysisConfig::default();
+    let andersen = solve_andersen_points_to(std::slice::from_ref(&shard));
+    let linked = link_whole_program(std::slice::from_ref(&shard), &cfg, &andersen);
+    let slab = std::env::temp_dir().join(format!(
+        "cpg_round2_p2_cb_{}.cpgslab",
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+    ));
+    merge_and_write_slab_with_extras(std::slice::from_ref(&shard), &linked.extra_nodes, &linked.extra_edges, &slab).unwrap();
+    let g = MmapGraph::open(&slab).unwrap();
+    let syms = g.node_syms();
+    let ind_csr = g.edge_layer(EdgeLayer::IndirectCall).expect("IndirectCall layer");
+    let targets_of = |n: cpg_core::NodeId| -> Vec<String> {
+        let mut out: Vec<String> = ind_csr
+            .neighbors(n)
+            .iter()
+            .map(|v| g.symbol_str(syms[v.0 as usize]).to_string())
+            .collect();
+        out.sort();
+        out
+    };
+
+    assert_eq!(targets_of(call_a1), vec!["f1"], "a.cb after reg(&a, f1)");
+    assert_eq!(targets_of(call_b1), vec!["f2"], "b.cb isolated from a.cb");
+    assert_eq!(targets_of(call_a2), vec!["f3"], "a.cb replaced after reg(&a, f3)");
+    assert!(targets_of(call_a3).is_empty(), "a.cb cleared after reset(&a)");
+    assert_eq!(targets_of(call_b2), vec!["f2"], "b.cb unaffected by reset(&a)");
+
+    let _ = std::fs::remove_file(&slab);
+}

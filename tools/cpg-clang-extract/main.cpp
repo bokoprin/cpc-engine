@@ -3242,12 +3242,25 @@ class CpgExtractorVisitor {
                             }
                         }
                         bool is_null_rhs = term_rhs && term_rhs->isNullPointerConstant(Ctx, Expr::NPC_ValueDependentIsNull);
-                        if (!is_null_rhs) {
-                            std::string rs = extract_expr_symbol(term_rhs);
-                            if (!rs.empty()) {
-                                pc.kind = 1;
-                                pc.rhs_sym = S.intern(rs);
-                                S.ptr_constraints.push_back(pc);
+                        std::string rs = is_null_rhs ? "__null" : extract_expr_symbol(term_rhs);
+                        if (!is_null_rhs && !rs.empty()) {
+                            pc.kind = 1;
+                            pc.rhs_sym = S.intern(rs);
+                            S.ptr_constraints.push_back(pc);
+                        } else if (is_null_rhs && bo->getLHS()->getType()->isFunctionPointerType()) {
+                            pc.kind = 1;
+                            pc.rhs_sym = S.intern("__null");
+                            S.ptr_constraints.push_back(pc);
+                        }
+                        if (const auto* me_l = dyn_cast_or_null<MemberExpr>(bo->getLHS()->IgnoreParenImpCasts())) {
+                            if (me_l->getMemberDecl() && !rs.empty() &&
+                                (bo->getLHS()->getType()->isFunctionPointerType() || !is_null_rhs)) {
+                                std::string bvar = extract_expr_symbol(me_l->getBase());
+                                std::string fld = me_l->getMemberDecl()->getNameAsString();
+                                if (!bvar.empty() && !fld.empty()) {
+                                    PtrConstraint fpc{nid, current_fn, S.intern(bvar), S.intern(rs), S.intern(fld), 6, {}};
+                                    S.ptr_constraints.push_back(fpc);
+                                }
                             }
                         }
                     }
@@ -3402,16 +3415,24 @@ class CpgExtractorVisitor {
             std::vector<std::string> tn, en, tb, eb;
             collect_cond_guards(co->getCond(), parent_ast, tn, en, tb, eb);
             visit_expr(co->getCond(), parent_ast, false);
+            uint32_t cond_nid = S.add_node(NK_BlockStmt, flags, S.intern("ternary"), SYM_NONE, sp);
+            S.edges_ast.emplace_back(parent_ast, cond_nid);
             auto saved_null = active_null_guards;
             auto saved_bounds = active_bounds_guards;
             for (const auto& g : tn) active_null_guards.insert(g);
             for (const auto& g : tb) active_bounds_guards.insert(g);
-            visit_expr(co->getTrueExpr(), parent_ast, false);
+            uint32_t t_blk = S.add_node(NK_BlockStmt, NF_NONE, SYM_NONE, SYM_NONE, get_span(co->getTrueExpr()->getSourceRange()));
+            S.edges_ast.emplace_back(cond_nid, t_blk);
+            emit_path_conds(co->getCond(), cond_nid, t_blk, true);
+            visit_expr(co->getTrueExpr(), t_blk, false);
             active_null_guards = saved_null;
             active_bounds_guards = saved_bounds;
             for (const auto& g : en) active_null_guards.insert(g);
             for (const auto& g : eb) active_bounds_guards.insert(g);
-            uint32_t res = visit_expr(co->getFalseExpr(), parent_ast, false);
+            uint32_t f_blk = S.add_node(NK_BlockStmt, NF_NONE, SYM_NONE, SYM_NONE, get_span(co->getFalseExpr()->getSourceRange()));
+            S.edges_ast.emplace_back(cond_nid, f_blk);
+            emit_path_conds(co->getCond(), cond_nid, f_blk, false);
+            uint32_t res = visit_expr(co->getFalseExpr(), f_blk, false);
             active_null_guards = std::move(saved_null);
             active_bounds_guards = std::move(saved_bounds);
             return res;

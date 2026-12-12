@@ -6,6 +6,7 @@ pub mod config;
 pub mod ifds;
 pub mod interner;
 pub mod lib_models;
+pub mod fp_flow;
 pub mod linker;
 pub mod misra;
 pub mod path_check;

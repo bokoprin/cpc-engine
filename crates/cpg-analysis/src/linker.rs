@@ -1146,6 +1146,15 @@ pub fn link_whole_program(
         }
     }
 
+    let flow_fp_targets = crate::fp_flow::compute_flow_sensitive_fp_targets(
+        shards,
+        &node_bases,
+        &fn_param_names,
+        &fn_id_to_name,
+        andersen,
+        &resolve_fn,
+    );
+
     // Pass 3: Parallel Cross-TU Direct Call Linking + Precision Indirect Call Resolution + Interproc DF
     // -------------------------------------------------------------------------
     struct Pass3Part {
@@ -1177,6 +1186,12 @@ pub fn link_whole_program(
             if let Ok(pos) = s.edges.binary_search_by_key(&EdgeLayer::Call.as_u32(), |(l, _)| *l) {
                 for &(u, v) in &s.edges[pos].1 {
                     intra_call_target.entry(u).or_insert(base + v);
+                }
+            }
+            let mut ast_children: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
+            if let Ok(pos) = s.edges.binary_search_by_key(&EdgeLayer::Ast.as_u32(), |(l, _)| *l) {
+                for &(u, v) in &s.edges[pos].1 {
+                    ast_children.entry(u).or_default().push(v);
                 }
             }
 
@@ -1306,6 +1321,30 @@ pub fn link_whole_program(
                             targets.insert(base_def);
                         }
                         for &target_fn in &targets {
+                            part.indirects.push((call_gid, target_fn));
+                            if cs.enclosing_fn != u32::MAX {
+                                part.fn_to_callee_fns.push((base + cs.enclosing_fn, target_fn));
+                            }
+                            if let Some(params) = fn_params.get(&target_fn) {
+                                if let Some(actual_args) = call_args_map.get(&cs.call_node) {
+                                    for &(idx, arg_gid) in actual_args {
+                                        if let Some(&param_gid) = params.get(idx as usize) {
+                                            part.dfs.push((arg_gid, param_gid));
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(rets) = fn_returns.get(&target_fn) {
+                                for &r in rets {
+                                    part.dfs.push((r, call_gid));
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    // Stage 0.5: Flow-sensitive callback / function-pointer state tracking
+                    if let Some(fset) = flow_fp_targets.get(&(t, cs.call_node)) {
+                        for &target_fn in fset {
                             part.indirects.push((call_gid, target_fn));
                             if cs.enclosing_fn != u32::MAX {
                                 part.fn_to_callee_fns.push((base + cs.enclosing_fn, target_fn));
@@ -1539,6 +1578,120 @@ pub fn link_whole_program(
                                                 .collect();
                                             if !pruned.is_empty() {
                                                 targets = pruned;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Stage 4B: Direct table-indexed dispatch pruning (`table[idx].field(...)` or `table[idx](...)`)
+                    if targets.len() > 1 && cs.enclosing_fn != u32::MAX && !all_table_bindings.is_empty() {
+                        let mut table_expr: Option<String> = None;
+                        let mut queue = std::collections::VecDeque::new();
+                        queue.push_back((cs.call_node, 0u8));
+                        while let Some((cur, depth)) = queue.pop_front() {
+                            if depth > 0 && (cur as usize) < s.node_sym.len() {
+                                let sym_s = s.symbol_str(s.node_sym[cur as usize].0);
+                                if sym_s.contains('[') && sym_s.contains(']') {
+                                    table_expr = Some(sym_s.to_string());
+                                    break;
+                                }
+                            }
+                            if depth < 4 {
+                                if let Some(ch) = ast_children.get(&cur) {
+                                    for &nxt in ch {
+                                        queue.push_back((nxt, depth + 1));
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(texpr) = table_expr {
+                            if let (Some(lb), Some(rb)) = (texpr.find('['), texpr.rfind(']')) {
+                                if lb < rb {
+                                    let tname = texpr[..lb].trim();
+                                    let idx_expr = texpr[lb + 1..rb].trim().replace("->", ".");
+                                    let rest = texpr[rb + 1..].trim();
+                                    let field_opt = rest
+                                        .strip_prefix('.')
+                                        .or_else(|| rest.strip_prefix("->"))
+                                        .map(|f| f.trim());
+                                    if let Some(bindings) = all_table_bindings.get(tname) {
+                                        let call_start = s.node_span[cs.call_node as usize].start_byte;
+                                        let mut lo = i64::MIN / 2;
+                                        let mut hi = i64::MAX / 2;
+                                        let mut excluded: FxHashSet<i64> = FxHashSet::default();
+                                        for pcond in &s.path_conds {
+                                            if pcond.enclosing_fn != cs.enclosing_fn
+                                                || pcond.const_val == cpg_builder::NO_INT_VAL
+                                            {
+                                                continue;
+                                            }
+                                            let lhs_norm = s.symbol_str(pcond.lhs_sym).trim().replace("->", ".");
+                                            if lhs_norm != idx_expr {
+                                                continue;
+                                            }
+                                            if pcond.target_node != u32::MAX
+                                                && (pcond.target_node as usize) < s.node_span.len()
+                                            {
+                                                let tsp = s.node_span[pcond.target_node as usize];
+                                                let in_branch = pcond.target_node != pcond.branch_node
+                                                    && call_start >= tsp.start_byte
+                                                    && call_start < tsp.start_byte.saturating_add(tsp.len);
+                                                let post_early_exit = pcond.target_node == pcond.branch_node
+                                                    && call_start >= tsp.start_byte.saturating_add(tsp.len);
+                                                if in_branch || post_early_exit {
+                                                    match pcond.op {
+                                                        0 => hi = hi.min(pcond.const_val.saturating_sub(1)),
+                                                        1 => hi = hi.min(pcond.const_val),
+                                                        2 => lo = lo.max(pcond.const_val.saturating_add(1)),
+                                                        3 => lo = lo.max(pcond.const_val),
+                                                        4 => {
+                                                            lo = lo.max(pcond.const_val);
+                                                            hi = hi.min(pcond.const_val);
+                                                        }
+                                                        5 => {
+                                                            excluded.insert(pcond.const_val);
+                                                        }
+                                                        _ => {}
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if lo > i64::MIN / 2 || hi < i64::MAX / 2 || !excluded.is_empty() {
+                                            let mut feasible_fns: FxHashSet<u32> = FxHashSet::default();
+                                            for &(bt, _, b) in bindings {
+                                                if b.row_idx < 0 {
+                                                    continue;
+                                                }
+                                                let r = b.row_idx as i64;
+                                                if r < lo || r > hi || excluded.contains(&r) {
+                                                    continue;
+                                                }
+                                                let bs = &shards[bt];
+                                                if let Some(want_f) = field_opt {
+                                                    let bf = bs.symbol_str(b.field_sym).trim();
+                                                    if !bf.is_empty() && bf != want_f {
+                                                        continue;
+                                                    }
+                                                }
+                                                let val_name = bs.symbol_str(b.val_sym);
+                                                if !val_name.is_empty() {
+                                                    if let Some(fgid) = resolve_fn(bt, val_name, None) {
+                                                        feasible_fns.insert(fgid);
+                                                    }
+                                                }
+                                            }
+                                            if !feasible_fns.is_empty() {
+                                                let pruned: FxHashSet<u32> = targets
+                                                    .iter()
+                                                    .copied()
+                                                    .filter(|gid| feasible_fns.contains(gid))
+                                                    .collect();
+                                                if !pruned.is_empty() {
+                                                    targets = pruned;
+                                                }
                                             }
                                         }
                                     }
