@@ -2819,6 +2819,17 @@ class CpgExtractorVisitor {
         Span sp = get_span(E->getSourceRange());
         uint32_t ty_sym = S.intern(E->getType().getAsString());
 
+        if (const auto* stmt_expr = dyn_cast<StmtExpr>(E)) {
+            // A GNU statement expression has a CompoundStmt child. The
+            // expression-only fallback would skip all calls inside its body.
+            const auto* body = stmt_expr->getSubStmt();
+            auto exits = visit_stmt(body, parent_ast, {}, SYM_NONE);
+            const uint32_t block = stmt_to_nid.at(body);
+            stmt_to_nid[E] = block;
+            if (!E->getType()->isVoidType() && exits.size() == 1) return exits.front();
+            return block;
+        }
+
         if (const auto* ce = dyn_cast<CallExpr>(E)) {
             const FunctionDecl* direct = ce->getDirectCallee();
             bool is_indirect = (direct == nullptr);

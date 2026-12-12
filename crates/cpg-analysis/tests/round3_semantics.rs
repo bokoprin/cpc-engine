@@ -182,3 +182,23 @@ fn constant_xor_tracks_zero_and_nonzero_divisors() {
         assert_eq!(result.div_zero_findings, count, "{expr}");
     }
 }
+
+#[test]
+fn statement_expression_visits_evaluated_calls_once() {
+    let s = extract(
+        "statement_expression",
+        r#"
+        int read_value(int n) { return n + 2; }
+        #define APPLY(n) ((void)sizeof(read_value(n)), __extension__ ({ \
+            int local = read_value(n); if (local > 4) local = read_value(local); local; }))
+        int f(int n) { return APPLY(n); }
+        "#,
+    );
+    assert_eq!(
+        s.call_sites
+            .iter()
+            .filter(|c| s.symbol_str(c.callee_sym) == "read_value")
+            .count(),
+        2
+    );
+}
