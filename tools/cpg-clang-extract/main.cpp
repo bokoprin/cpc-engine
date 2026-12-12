@@ -397,8 +397,14 @@ struct ShardData {
     std::vector<std::string> file_table;
     std::unordered_map<std::string, uint32_t> file_table_map;
 
-    uint32_t intern_file(const std::string& path) {
-        if (path.empty()) return 0;
+    uint32_t intern_file(const std::string& raw_path) {
+        if (raw_path.empty()) return 0;
+        llvm::SmallString<256> buf(raw_path);
+        llvm::sys::path::remove_dots(buf, /*remove_dot_dot=*/true);
+        std::string path(buf.str());
+        for (char& c : path) {
+            if (c == '\\') c = '/';
+        }
         auto it = file_table_map.find(path);
         if (it != file_table_map.end()) return it->second;
         uint32_t id = static_cast<uint32_t>(file_table.size());
@@ -635,8 +641,21 @@ static bool is_const_float_nonneg(const Expr* E, bool& is_zero_out) {
     return false;
 }
 
+static bool can_eval_as_int(const Expr* E) {
+    if (!E) return false;
+    if (E->isValueDependent() || E->isTypeDependent() || E->isInstantiationDependent() ||
+        E->containsUnexpandedParameterPack() || E->containsErrors()) {
+        return false;
+    }
+    QualType qt = E->getType();
+    if (qt.isNull() || qt->isDependentType() || !qt->isIntegralOrEnumerationType()) {
+        return false;
+    }
+    return true;
+}
+
 static int64_t eval_const_int(const Expr* E, const ASTContext& Ctx) {
-    if (!E || E->isValueDependent()) return NO_INT_VAL;
+    if (!can_eval_as_int(E)) return NO_INT_VAL;
     Expr::EvalResult res;
     if (E->EvaluateAsInt(res, Ctx)) {
         const llvm::APSInt& iv = res.Val.getInt();
@@ -1582,7 +1601,7 @@ class CpgExtractorVisitor {
                 if (const auto* uett = dyn_cast<UnaryExprOrTypeTraitExpr>(E)) {
                     int64_t sz = 1;
                     Expr::EvalResult er;
-                    if (!uett->isValueDependent() && uett->EvaluateAsInt(er, Ctx)) {
+                    if (can_eval_as_int(uett) && uett->EvaluateAsInt(er, Ctx)) {
                         sz = safeSExt64(er.Val.getInt());
                         if (sz <= 0) sz = 1;
                     }
@@ -1632,7 +1651,7 @@ class CpgExtractorVisitor {
                         if (vd->getType().isConstQualified() && vd->hasInit() &&
                             !vd->getType()->isDependentType() && !vd->getInit()->isValueDependent()) {
                             Expr::EvalResult er;
-                            if (vd->getInit()->EvaluateAsInt(er, Ctx)) {
+                            if (can_eval_as_int(vd->getInit()) && vd->getInit()->EvaluateAsInt(er, Ctx)) {
                                 cval = safeSExt64(er.Val.getInt());
                                 vfl |= SSAF_HasConstVal | SSAF_IsStaticConst;
                             }
@@ -1978,7 +1997,7 @@ class CpgExtractorVisitor {
                 // Fallback: compile-time constant expression evaluation
                 if (!E->isValueDependent() && E->getType()->isIntegerType()) {
                     Expr::EvalResult er;
-                    if (E->EvaluateAsInt(er, Ctx)) {
+                    if (can_eval_as_int(E) && E->EvaluateAsInt(er, Ctx)) {
                         int64_t cv = safeSExt64(er.Val.getInt());
                         uint32_t dst = next_val++;
                         emit(SSA_ConstInt, dst, SYM_NONE, SYM_NONE, SYM_NONE, SYM_NONE,
@@ -2165,7 +2184,7 @@ class CpgExtractorVisitor {
                             if (const auto* cs = dyn_cast<CaseStmt>(lbl)) {
                                 em.edge_kind = 3;
                                 Expr::EvalResult er;
-                                if (cs->getLHS() && !cs->getLHS()->isValueDependent() &&
+                                if (can_eval_as_int(cs->getLHS()) &&
                                     cs->getLHS()->EvaluateAsInt(er, Ctx)) {
                                     em.case_val = safeSExt64(er.Val.getInt());
                                 }
@@ -3398,6 +3417,25 @@ class CpgExtractorVisitor {
             return res;
         }
 
+        if (const auto* le = dyn_cast<LambdaExpr>(E)) {
+            for (const Expr* cap_init : le->capture_inits()) {
+                if (cap_init) visit_expr(cap_init, parent_ast, false);
+            }
+            if (const CXXRecordDecl* lcls = le->getLambdaClass()) {
+                for (const Decl* lsub : lcls->decls()) {
+                    if (isa<CXXMethodDecl>(lsub) || isa<FunctionTemplateDecl>(lsub) ||
+                        isa<RecordDecl>(lsub) || isa<ClassTemplateDecl>(lsub)) {
+                        visit_decl(lsub, parent_ast);
+                    }
+                }
+            } else if (const CXXMethodDecl* call_op = le->getCallOperator()) {
+                visit_decl(call_op, parent_ast);
+            } else if (const Stmt* lbody = le->getBody()) {
+                visit_stmt(lbody, parent_ast, {}, SYM_NONE);
+            }
+            return SYM_NONE;
+        }
+
         uint32_t last = SYM_NONE;
         for (const Stmt* child : E->children()) {
             if (const auto* cex = dyn_cast_or_null<Expr>(child)) {
@@ -3610,6 +3648,11 @@ class CpgExtractorVisitor {
             maybe_zero_vars.clear();
 
             if (const auto* ctor = dyn_cast<CXXConstructorDecl>(fd)) {
+                for (const CXXCtorInitializer* ci : ctor->inits()) {
+                    if (ci && ci->isWritten() && ci->getInit()) {
+                        visit_expr(ci->getInit(), nid, false);
+                    }
+                }
                 if (const auto* parent_rd = ctor->getParent()) {
                     std::string rname = parent_rd->getNameAsString();
                     if (!rname.empty()) {
@@ -3797,6 +3840,8 @@ class CpgExtractorVisitor {
                 const Expr* stripped = init->IgnoreParenImpCasts();
                 if (const auto* ile = dyn_cast<InitListExpr>(stripped)) {
                     extract_init_list(sym, nid, ile, -1, -1, 0);
+                    uint32_t init_nid = visit_expr(init, nid, false);
+                    if (init_nid != SYM_NONE) S.edges_df.emplace_back(init_nid, nid);
                 } else {
                     std::string fn_name;
                     if (is_func_ref(init, fn_name)) {
@@ -3857,6 +3902,13 @@ class CpgExtractorVisitor {
                 }
             }
             return nid;
+        }
+
+        if (const auto* sad = dyn_cast<StaticAssertDecl>(D)) {
+            if (const Expr* ae = sad->getAssertExpr()) {
+                visit_expr(ae, parent_ast, false);
+            }
+            return SYM_NONE;
         }
 
         if (const auto* ls = dyn_cast<LinkageSpecDecl>(D)) {
