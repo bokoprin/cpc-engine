@@ -517,6 +517,9 @@ impl AbstractState {
             return;
         }
         self.vars.insert(name.to_string(), cur);
+        if cur.is_proven_nonnull() {
+            self.var_nullable_ret.remove(name);
+        }
         if cur.is_proven_zero() || cur.is_proven_nonzero() {
             let is_zero = cur.is_proven_zero();
             let mut cleared = Vec::new();
@@ -2144,6 +2147,25 @@ fn step_block(
                                 state.heap_vars.insert(sym.to_string(), rhs_hs);
                             }
                         }
+                        Some(ValOrigin::Sum(s1, s2)) => {
+                            state.set_heap_live(sym, false);
+                            let v1 = state.get_val(s1);
+                            let v2 = state.get_val(s2);
+                            if v2.iv.lo >= 0 {
+                                if let Some(k1) = state.origins.get(&s1).and_then(origin_key) {
+                                    if k1 != sym {
+                                        state.add_diff(&k1, sym, v2.iv.lo.saturating_neg());
+                                    }
+                                }
+                            }
+                            if v1.iv.lo >= 0 {
+                                if let Some(k2) = state.origins.get(&s2).and_then(origin_key) {
+                                    if k2 != sym {
+                                        state.add_diff(&k2, sym, v1.iv.lo.saturating_neg());
+                                    }
+                                }
+                            }
+                        }
                         _ => {
                             state.set_heap_live(sym, false);
                             if inst.src2_val != SYM_NONE && !matches!(state.origins.get(&inst.src2_val), Some(ValOrigin::CallRet { .. })) {
@@ -3649,9 +3671,23 @@ fn step_block(
                 // Record allocated buffer capacity for `dst = alloc(..., cap)` during fixpoint & verdict passes
                 if inst.dst_val != SYM_NONE && !sym.is_empty() {
                     let alloc_cap_idx: Option<u16> = match sym {
-                        "malloc" | "alloca" | "zmalloc" | "xmalloc" | "ngx_alloc" | "calloc" | "zcalloc" | "xcalloc" => Some(0),
+                        "malloc" | "alloca" | "zmalloc" | "xmalloc" | "ngx_alloc" | "calloc" | "zcalloc" | "xcalloc"
+                        | "allocate" => Some(0),
                         "realloc" | "zrealloc" | "xrealloc" | "ngx_palloc" | "ngx_pnalloc"
                         | "ngx_pcalloc" | "ngx_pmemalign" => Some(1),
+                        _ if sym.ends_with("::allocate") => Some(0),
+                        _ if rel_summaries.alloc_wrappers.contains(sym)
+                            || rel_summaries.alloc_fn_fields.contains(sym)
+                            || rel_summaries.alloc_fn_fields.contains(sym.rsplit(['.', '>', ':']).next().unwrap_or(sym)) =>
+                        {
+                            if arg_vals.len() == 1 {
+                                Some(0)
+                            } else if arg_vals.len() == 2 {
+                                Some(1)
+                            } else {
+                                None
+                            }
+                        }
                         _ => None,
                     };
                     if let Some(cidx) = alloc_cap_idx {

@@ -534,6 +534,44 @@ static std::string extract_arg_symbol(const Expr* E) {
     return extract_expr_symbol(cur);
 }
 
+static std::string safe_string_literal(const StringLiteral* sl) {
+    if (!sl) return "";
+    if (sl->getCharByteWidth() == 1) {
+        return sl->getString().str();
+    }
+    std::string out;
+    unsigned len = sl->getLength();
+    out.reserve(len);
+    for (unsigned i = 0; i < len && out.size() < 256; ++i) {
+        uint32_t cp = sl->getCodeUnit(i);
+        if (cp < 0x80) {
+            out.push_back(static_cast<char>(cp));
+        } else if (cp < 0x800) {
+            out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+        } else if (cp < 0x10000) {
+            out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+            out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+        } else if (cp <= 0x10FFFF) {
+            out.push_back(static_cast<char>(0xF0 | (cp >> 18)));
+            out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
+            out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+        }
+    }
+    return out;
+}
+
+static std::unordered_map<const ValueDecl*, std::string> g_shadow_decl_names;
+
+static std::string decl_unique_name(const ValueDecl* d) {
+    if (!d) return "";
+    auto it = g_shadow_decl_names.find(d);
+    if (it != g_shadow_decl_names.end()) return it->second;
+    return d->getNameAsString();
+}
+
 static std::string extract_expr_symbol(const Expr* E) {
     E = strip_expr(E);
     if (!E) return "";
@@ -543,7 +581,7 @@ static std::string extract_expr_symbol(const Expr* E) {
         }
     }
     if (const auto* dre = dyn_cast<DeclRefExpr>(E)) {
-        if (const auto* d = dre->getDecl()) return d->getNameAsString();
+        if (const auto* d = dre->getDecl()) return decl_unique_name(d);
     }
     if (const auto* me = dyn_cast<MemberExpr>(E)) {
         std::string field = me->getMemberDecl() ? me->getMemberDecl()->getNameAsString() : "";
@@ -558,7 +596,7 @@ static std::string extract_expr_symbol(const Expr* E) {
         return base;
     }
     if (const auto* sl = dyn_cast<StringLiteral>(E)) {
-        return sl->getString().str();
+        return safe_string_literal(sl);
     }
     return "";
 }
@@ -783,6 +821,7 @@ class CpgExtractorVisitor {
     std::unordered_map<std::string, uint32_t> func_nodes;
     uint32_t current_fn = SYM_NONE;
     std::string current_fn_name;
+    std::unordered_map<std::string, uint32_t> fn_local_name_count;
     uint32_t current_switch_cond = SYM_NONE;
     uint32_t lock_seq = 0;
     int loop_depth = 0;
@@ -1324,7 +1363,7 @@ class CpgExtractorVisitor {
                 lhs = lhs->IgnoreParens();
                 if (const auto* dre = dyn_cast<DeclRefExpr>(lhs)) {
                     if (const auto* vd = dyn_cast<VarDecl>(dre->getDecl())) {
-                        std::string vname = vd->getNameAsString();
+                        std::string vname = decl_unique_name(vd);
                         if (!vname.empty()) {
                             uint8_t fl = type_flags(vd->getType());
                             if (vd->hasGlobalStorage() && !vd->isStaticLocal()) fl |= SSAF_IsGlobal;
@@ -1410,7 +1449,7 @@ class CpgExtractorVisitor {
                         uint32_t dst = next_val++;
                         uint32_t sym = SYM_NONE;
                         if (const auto* dre = dyn_cast<DeclRefExpr>(ce->getSubExpr()->IgnoreParens())) {
-                            if (dre->getDecl()) sym = S.intern(dre->getDecl()->getNameAsString());
+                            if (dre->getDecl()) sym = S.intern(decl_unique_name(dre->getDecl()));
                         }
                         emit(SSA_AddrOf, dst, sv, SYM_NONE, sym, SYM_NONE,
                              NO_INT_VAL, cpg_nid, fl | SSAF_IsPointer);
@@ -1518,7 +1557,7 @@ class CpgExtractorVisitor {
                         return dst;
                     }
                     if (const auto* vd = dyn_cast_or_null<VarDecl>(d)) {
-                        std::string vname = vd->getNameAsString();
+                        std::string vname = decl_unique_name(vd);
                         uint32_t vsym = S.intern(vname);
                         uint32_t dst = next_val++;
                         if (vd->getType()->isArrayType()) {
@@ -1579,7 +1618,7 @@ class CpgExtractorVisitor {
                         const Expr* sub = uo->getSubExpr()->IgnoreParens();
                         uint32_t sym = SYM_NONE;
                         if (const auto* dre = dyn_cast<DeclRefExpr>(sub)) {
-                            if (dre->getDecl()) sym = S.intern(dre->getDecl()->getNameAsString());
+                            if (dre->getDecl()) sym = S.intern(decl_unique_name(dre->getDecl()));
                         }
                         uint32_t dst = next_val++;
                         emit(SSA_AddrOf, dst, SYM_NONE, SYM_NONE, sym, SYM_NONE,
@@ -1687,6 +1726,13 @@ class CpgExtractorVisitor {
                     return SYM_NONE;
                 }
                 if (const auto* co = dyn_cast<ConditionalOperator>(E)) {
+                    bool true_split = co->getTrueExpr() && cfg_split_subexprs.count(co->getTrueExpr()->IgnoreParenImpCasts());
+                    bool false_split = co->getFalseExpr() && cfg_split_subexprs.count(co->getFalseExpr()->IgnoreParenImpCasts());
+                    if (co->getType()->isVoidType() && (true_split || false_split)) {
+                        // Both branches were already lowered in their own CFG blocks (e.g. assert() -> cond ? (void)0 : __assert_fail(...)).
+                        // Re-evaluating them in the merge block would spuriously execute the untaken branch (including noreturn calls).
+                        return SYM_NONE;
+                    }
                     uint32_t cv = lower_expr(co->getCond(), depth + 1);
                     bool prev_sup = suppress_verdicts;
                     if (co->getTrueExpr() && cfg_split_subexprs.count(co->getTrueExpr()->IgnoreParenImpCasts())) {
@@ -1717,7 +1763,15 @@ class CpgExtractorVisitor {
                     uint8_t cfl = fl;
                     if (const FunctionDecl* callee = call->getDirectCallee()) {
                         cname = callee->getNameAsString();
-                        if (callee->isNoReturn()) cfl |= SSAF_IsNoreturn;
+                        if (callee->isNoReturn()) {
+                            if (suppress_verdicts) {
+                                // A noreturn call in a CFG-split branch could not have been taken on paths reaching the merge block.
+                                return SYM_NONE;
+                            }
+                            cfl |= SSAF_IsNoreturn;
+                        }
+                    } else if (call->getCallee()) {
+                        cname = extract_expr_symbol(call->getCallee());
                     }
                     if (cname == "__builtin_expect" && call->getNumArgs() >= 1) {
                         uint32_t av = lower_expr(call->getArg(0), depth + 1);
@@ -1741,7 +1795,7 @@ class CpgExtractorVisitor {
                                     const Expr* inner = uo->getSubExpr()->IgnoreParens();
                                     if (const auto* dre = dyn_cast<DeclRefExpr>(inner)) {
                                         if (dre->getDecl()) {
-                                            out_var_sym = S.intern(dre->getDecl()->getNameAsString());
+                                            out_var_sym = S.intern(decl_unique_name(dre->getDecl()));
                                         }
                                     }
                                 }
@@ -1751,7 +1805,7 @@ class CpgExtractorVisitor {
                                         QualType pt = callee->getParamDecl(ai)->getType();
                                         if (pt->isLValueReferenceType() && !pt.getNonReferenceType().isConstQualified()) {
                                             if (dre->getDecl()) {
-                                                out_var_sym = S.intern(dre->getDecl()->getNameAsString());
+                                                out_var_sym = S.intern(decl_unique_name(dre->getDecl()));
                                             }
                                         }
                                     }
@@ -1839,7 +1893,7 @@ class CpgExtractorVisitor {
                         if (const auto* ds = dyn_cast<DeclStmt>(st)) {
                             for (const Decl* d : ds->decls()) {
                                 if (const auto* vd = dyn_cast<VarDecl>(d)) {
-                                    std::string vname = vd->getNameAsString();
+                                    std::string vname = decl_unique_name(vd);
                                     if (vname.empty()) continue;
                                     uint32_t vsym = S.intern(vname);
                                     uint8_t vfl = type_flags(vd->getType());
@@ -2091,6 +2145,81 @@ class CpgExtractorVisitor {
             for (uint32_t dst_nid : targets) {
                 push_edge(src_nid, dst_nid);
             }
+            if (const auto* sw_term = dyn_cast_or_null<SwitchStmt>(b->getTerminatorStmt())) {
+                std::string sw_var = extract_expr_symbol(sw_term->getCond());
+                if (!sw_var.empty()) {
+                    uint32_t sw_sym = S.intern(sw_var);
+                    std::vector<int64_t> all_case_vals;
+                    for (const CFGBlock::AdjacentBlock& succ : b->succs()) {
+                        const CFGBlock* sb = succ.getReachableBlock();
+                        if (!sb || sb == exit_blk || !reachable.count(sb)) continue;
+                        if (const auto* cs = dyn_cast_or_null<CaseStmt>(sb->getLabel())) {
+                            int64_t cv = eval_const_int(cs->getLHS(), Ctx);
+                            if (cv != NO_INT_VAL && !cs->getRHS()) {
+                                all_case_vals.push_back(cv);
+                            }
+                        }
+                    }
+                    auto find_first_entry = [&](const CFGBlock* start_sb) -> uint32_t {
+                        std::unordered_set<const CFGBlock*> vis;
+                        std::queue<const CFGBlock*> bq;
+                        if (start_sb && start_sb != exit_blk && reachable.count(start_sb)) {
+                            vis.insert(start_sb);
+                            bq.push(start_sb);
+                        }
+                        while (!bq.empty()) {
+                            const CFGBlock* cur = bq.front();
+                            bq.pop();
+                            auto it = blk_nids.find(cur);
+                            if (it != blk_nids.end() && !it->second.empty()) {
+                                return it->second.front();
+                            }
+                            for (const CFGBlock::AdjacentBlock& s2 : cur->succs()) {
+                                const CFGBlock* nb = s2.getReachableBlock();
+                                if (nb && nb != exit_blk && reachable.count(nb) && vis.insert(nb).second) {
+                                    bq.push(nb);
+                                }
+                            }
+                        }
+                        return SYM_NONE;
+                    };
+                    for (const CFGBlock::AdjacentBlock& succ : b->succs()) {
+                        const CFGBlock* sb = succ.getReachableBlock();
+                        if (!sb || sb == exit_blk || !reachable.count(sb)) continue;
+                        uint32_t dst_nid = find_first_entry(sb);
+                        if (dst_nid == SYM_NONE || dst_nid == src_nid) continue;
+                        if (const auto* cs = dyn_cast_or_null<CaseStmt>(sb->getLabel())) {
+                            int64_t cv = eval_const_int(cs->getLHS(), Ctx);
+                            if (cv != NO_INT_VAL && !cs->getRHS()) {
+                                PathCondMeta pm{};
+                                pm.const_val = cv;
+                                pm.branch_node = src_nid;
+                                pm.target_node = dst_nid;
+                                pm.enclosing_fn = fn_nid;
+                                pm.lhs_sym = sw_sym;
+                                pm.rhs_sym = SYM_NONE;
+                                pm.op = 4; // ==
+                                pm.is_true_branch = 1;
+                                S.path_conds.push_back(pm);
+                            }
+                        } else if (isa_and_nonnull<DefaultStmt>(sb->getLabel()) || !sb->getLabel()) {
+                            size_t cap = std::min<size_t>(all_case_vals.size(), 32);
+                            for (size_t ci = 0; ci < cap; ++ci) {
+                                PathCondMeta pm{};
+                                pm.const_val = all_case_vals[ci];
+                                pm.branch_node = src_nid;
+                                pm.target_node = dst_nid;
+                                pm.enclosing_fn = fn_nid;
+                                pm.lhs_sym = sw_sym;
+                                pm.rhs_sym = SYM_NONE;
+                                pm.op = 5; // !=
+                                pm.is_true_branch = 1;
+                                S.path_conds.push_back(pm);
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         if (!new_edges.empty()) {
@@ -2233,8 +2362,12 @@ class CpgExtractorVisitor {
             if (cdg_ctrl != SYM_NONE) S.edges_cdg.emplace_back(cdg_ctrl, nid);
             visit_expr(sw->getCond(), nid, false);
             uint32_t saved_cond = current_switch_cond;
+            auto saved_null = active_null_guards;
+            auto saved_bounds = active_bounds_guards;
             current_switch_cond = cond_sym;
             auto exits = visit_stmt(sw->getBody(), nid, {nid}, nid);
+            active_null_guards = std::move(saved_null);
+            active_bounds_guards = std::move(saved_bounds);
             current_switch_cond = saved_cond;
             exits.push_back(nid);
             return exits;
@@ -2956,7 +3089,7 @@ class CpgExtractorVisitor {
 
         if (const auto* dre = dyn_cast<DeclRefExpr>(E)) {
             const ValueDecl* vd = dre->getDecl();
-            std::string name = vd ? vd->getNameAsString() : "";
+            std::string name = vd ? decl_unique_name(vd) : "";
             uint32_t sym = S.intern(name);
             uint32_t nid = S.add_node(NK_Identifier, flags, sym, ty_sym, sp);
             S.edges_ast.emplace_back(parent_ast, nid);
@@ -3038,7 +3171,7 @@ class CpgExtractorVisitor {
         if (isa<IntegerLiteral>(E) || isa<FloatingLiteral>(E) || isa<StringLiteral>(E) ||
             isa<CharacterLiteral>(E) || isa<CXXBoolLiteralExpr>(E)) {
             std::string lit_s;
-            if (const auto* sl = dyn_cast<StringLiteral>(E)) lit_s = sl->getString().str();
+            if (const auto* sl = dyn_cast<StringLiteral>(E)) lit_s = safe_string_literal(sl);
             uint32_t nid = S.add_node(NK_Literal, flags, S.intern(lit_s), ty_sym, sp);
             S.edges_ast.emplace_back(parent_ast, nid);
             return nid;
@@ -3213,6 +3346,10 @@ class CpgExtractorVisitor {
             auto saved_mul = active_mul_factors;
             auto saved_nzc = nonzero_const_vars;
             auto saved_mzv = maybe_zero_vars;
+            auto saved_shadow_names = std::move(g_shadow_decl_names);
+            auto saved_local_counts = std::move(fn_local_name_count);
+            g_shadow_decl_names.clear();
+            fn_local_name_count.clear();
             current_fn = nid;
             current_fn_name = scoped_fn;
             active_null_guards.clear();
@@ -3254,6 +3391,7 @@ class CpgExtractorVisitor {
                 );
                 S.edges_ast.emplace_back(nid, pnid);
                 decl_nodes[p] = pnid;
+                if (!p->getNameAsString().empty()) fn_local_name_count[p->getNameAsString()]++;
                 emit_usr(pnid, p, scoped_fn + "::" + p->getNameAsString(), false);
             }
             auto saved_stmt_map = std::move(stmt_to_nid);
@@ -3271,6 +3409,8 @@ class CpgExtractorVisitor {
             active_mul_factors = std::move(saved_mul);
             nonzero_const_vars = std::move(saved_nzc);
             maybe_zero_vars = std::move(saved_mzv);
+            g_shadow_decl_names = std::move(saved_shadow_names);
+            fn_local_name_count = std::move(saved_local_counts);
             return nid;
         }
 
@@ -3284,7 +3424,15 @@ class CpgExtractorVisitor {
             if (vd->getType().isConstQualified()) flags |= NF_IS_CONST;
             if (vd->hasInit()) flags |= NF_IS_DEFINITION;
 
-            std::string vname = vd->getNameAsString();
+            std::string base_vname = vd->getNameAsString();
+            std::string vname = base_vname;
+            if (current_fn != SYM_NONE && !vd->hasGlobalStorage() && !base_vname.empty()) {
+                uint32_t cnt = ++fn_local_name_count[base_vname];
+                if (cnt > 1) {
+                    vname = base_vname + "#" + std::to_string(cnt);
+                    g_shadow_decl_names[vd] = vname;
+                }
+            }
             std::string tname = vd->getType().getAsString();
             uint32_t sym = S.intern(vname);
             uint32_t ty = S.intern(tname);

@@ -342,3 +342,255 @@ int tp_oob_bug(void) {
         oobs
     );
 }
+
+#[test]
+fn phase5_wide_utf_string_literals_no_clang_crash() {
+    let code = r#"
+#include <cstddef>
+
+const wchar_t* wide_str() { return L"wide_literal"; }
+const char16_t* u16_str() { return u"utf16_literal"; }
+const char32_t* u32_str() { return U"utf32_literal"; }
+
+// TP: verify Clang extraction succeeds and still detects real NULL deref
+int tp_null_after_wide() {
+    int* p = nullptr;
+    return *p;
+}
+"#;
+    let findings = analyze_code("wide_utf_lit", "cpp", code);
+    let nulls: Vec<_> = findings
+        .iter()
+        .filter(|f| f.rule_id == "CWE-476-NULL-DEREF")
+        .collect();
+    assert!(
+        !nulls.is_empty(),
+        "Expected wide/UTF string TU to extract cleanly via Clang and detect TP NULL deref, got: {:?}",
+        findings
+    );
+}
+
+#[test]
+fn phase5_shadowed_local_var_double_free_precision_and_recall() {
+    let code = r#"
+#include <stdlib.h>
+
+// TN (libyaml pattern): inner block shadows outer local `value`; freeing both is safe
+void tn_shadowed_free(int n) {
+    char* value = (char*)malloc(16);
+    if (!value) return;
+    while (n > 0) {
+        char* value = (char*)malloc(8);
+        if (value) {
+            free(value);
+        }
+        n--;
+    }
+    free(value);
+}
+
+// TP: genuine double-free inside inner shadowed block must still be caught
+void tp_shadowed_double_free(int n) {
+    char* value = (char*)malloc(16);
+    if (!value) return;
+    if (n > 0) {
+        char* value = (char*)malloc(8);
+        if (value) {
+            free(value);
+            free(value);
+        }
+    }
+    free(value);
+}
+"#;
+    let findings = analyze_code("shadowed_df", "c", code);
+    let dfs: Vec<_> = findings
+        .iter()
+        .filter(|f| f.rule_id == "CWE-415-DOUBLE-FREE" || f.rule_id == "CWE-416-UAF")
+        .collect();
+    assert_eq!(
+        dfs.len(),
+        1,
+        "Expected exactly 1 double-free (TP inner only, TN shadowed outer/inner safe), got: {:?}",
+        dfs
+    );
+}
+
+#[test]
+fn phase5_correlated_switch_null_deref_precision_and_recall() {
+    let code = r#"
+#include <stddef.h>
+
+typedef struct { int val; } Node;
+#include <stdlib.h>
+static Node* lookup_node(int key) { (void)key; return (Node*)malloc(sizeof(Node)); }
+
+// TN (yyjson pattern): correlated switch on same enum guarantees `from != NULL` in case 2
+int tn_correlated_switch(int op, int key) {
+    Node* from = NULL;
+    switch (op) {
+        case 1:
+        case 2:
+            from = lookup_node(key);
+            if (!from) return -1;
+            break;
+        default:
+            break;
+    }
+    switch (op) {
+        case 2:
+            return from->val;
+        default:
+            return 0;
+    }
+}
+
+// TP: definite NULL deref inside switch case must still be caught
+int tp_null_in_switch(int op) {
+    switch (op) {
+        case 2: {
+            Node* from = NULL;
+            return from->val;
+        }
+        default:
+            return 0;
+    }
+}
+"#;
+    let findings = analyze_code("corr_switch", "c", code);
+    let nulls: Vec<_> = findings
+        .iter()
+        .filter(|f| f.rule_id == "CWE-476-NULL-DEREF")
+        .collect();
+    assert_eq!(
+        nulls.len(),
+        1,
+        "Expected exactly 1 NULL deref (TP uncorrelated switch only), got: {:?}",
+        nulls
+    );
+}
+
+#[test]
+fn phase5_guarded_nullable_return_switch_merge_precision_and_recall() {
+    let code = r#"
+#include <stdlib.h>
+
+static char* alloc_buf(size_t n) {
+    return (char*)malloc(n);
+}
+
+// TN (yyjson write_root_single pattern): every switch branch guards `!cur` before merge
+int tn_guarded_switch_merge(int kind) {
+    char* cur = NULL;
+    switch (kind) {
+        case 1:
+            cur = alloc_buf(16);
+            if (!cur) goto fail;
+            break;
+        case 2:
+            cur = alloc_buf(32);
+            if (!cur) goto fail;
+            break;
+        default:
+            goto fail;
+    }
+    *cur = 'x';
+    free(cur);
+    return 1;
+fail:
+    return 0;
+}
+
+// TP: unguarded nullable return must still be caught
+int tp_unguarded_nullable_ret(void) {
+    char* cur = alloc_buf(16);
+    *cur = 'x';
+    free(cur);
+    return 1;
+}
+"#;
+    let findings = analyze_code("guarded_merge", "c", code);
+    let nulls: Vec<_> = findings
+        .iter()
+        .filter(|f| f.rule_id == "CWE-476-NULL-DEREF")
+        .collect();
+    assert_eq!(
+        nulls.len(),
+        1,
+        "Expected exactly 1 NULL deref (TP unguarded only), got: {:?}",
+        nulls
+    );
+}
+
+#[test]
+fn phase5_assert_and_indirect_allocator_memcpy_precision_and_recall() {
+    let code = r#"
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <cassert>
+#include <cstdio>
+
+typedef void* (*alloc_fn)(size_t);
+struct xml_mem {
+    static alloc_fn allocate;
+};
+alloc_fn xml_mem::allocate = nullptr;
+
+size_t get_prefix(const uint8_t* data, size_t len) {
+    size_t i = 0;
+    while (i < len && data[i] < 128) ++i;
+    return i;
+}
+size_t extra_len(const uint8_t* p, size_t n);
+
+// TN (pugixml convert_buffer_latin1 pattern): assert + indirect allocator + Sum capacity
+bool tn_pugi_memcpy_safe(const void* contents, size_t size) {
+    const uint8_t* data = static_cast<const uint8_t*>(contents);
+    size_t data_length = size;
+    size_t prefix_length = get_prefix(data, data_length);
+    assert(prefix_length <= data_length);
+    const uint8_t* postfix = data + prefix_length;
+    size_t postfix_length = data_length - prefix_length;
+    if (postfix_length == 0) return true;
+    size_t length = prefix_length + extra_len(postfix, postfix_length);
+    char* buffer = static_cast<char*>(xml_mem::allocate((length + 1) * sizeof(char)));
+    if (!buffer) return false;
+    memcpy(buffer, data, prefix_length);
+    return true;
+}
+
+// TP: bug AFTER assert() must still be reachable and caught (assert must not kill v2_ai state)
+int tp_null_after_assert(int x) {
+    assert(x >= 0);
+    int* p = nullptr;
+    return *p;
+}
+
+void entry(FILE* f) {
+    char buf[256];
+    size_t n = fread(buf, 1, sizeof(buf), f);
+    tn_pugi_memcpy_safe(buf, n);
+}
+"#;
+    let findings = analyze_code("pugi_assert_memcpy", "cpp", code);
+    let taints: Vec<_> = findings
+        .iter()
+        .filter(|f| f.rule_id == "CPP-TAINT-FLOW")
+        .collect();
+    assert!(
+        taints.is_empty(),
+        "Expected 0 CPP-TAINT-FLOW FPs on allocator-bounded memcpy after assert, got: {:?}",
+        taints
+    );
+    let nulls: Vec<_> = findings
+        .iter()
+        .filter(|f| f.rule_id == "CWE-476-NULL-DEREF")
+        .collect();
+    assert_eq!(
+        nulls.len(),
+        1,
+        "Expected TP NULL deref after assert() to remain reachable and be caught, got: {:?}",
+        nulls
+    );
+}
