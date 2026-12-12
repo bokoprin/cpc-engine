@@ -553,10 +553,12 @@ pub fn link_whole_program(
         }
     }
 
-    // Multi-round propagation: callback arguments (`foo(my_cb)` -> `callee::cb`)
-    // and Copy / FieldStore (`D->writer = writer`, `f = G(L)->frealloc`)
+    // Multi-round propagation: callback arguments (`foo(my_cb)` -> `callee::cb`),
+    // struct-valued callback arguments (`foo(&h)` -> `callee::hooks.malloc_fn`),
+    // and Copy / FieldStore (`D->writer = writer`, `global_hooks.allocate = hooks->malloc_fn`)
     let mut seen_pts_edges: FxHashSet<(u32, u32)> = points_to_edges.iter().copied().collect();
-    for _round in 0..4 {
+    let mut owner_to_fields: FxHashMap<String, FxHashSet<String>> = FxHashMap::default();
+    for _round in 0..6 {
         let mut changed = false;
         for (t, s) in shards.iter().enumerate() {
             let base = node_bases[t];
@@ -641,6 +643,41 @@ pub fn link_whole_program(
                             }
                         }
                     }
+
+                    // Propagate struct-instance function-pointer fields across call arguments (`&h` -> `callee::hooks.field`)
+                    let mut struct_owner_key: Option<String> = None;
+                    if !caller_name.is_empty() {
+                        let scoped_arg = format!("{}::{}", caller_name, arg_clean);
+                        if owner_to_fields.contains_key(&scoped_arg) {
+                            struct_owner_key = Some(scoped_arg);
+                        }
+                    }
+                    if struct_owner_key.is_none() && owner_to_fields.contains_key(arg_clean) {
+                        struct_owner_key = Some(arg_clean.to_string());
+                    }
+                    if let Some(src_owner) = struct_owner_key {
+                        let flds: Vec<String> = owner_to_fields
+                            .get(&src_owner)
+                            .map(|s| s.iter().cloned().collect())
+                            .unwrap_or_default();
+                        let dst_owner = format!("{}::{}", callee_fn_name, pname);
+                        for fld in flds {
+                            let src_key = format!("{}.{}", src_owner, fld);
+                            if let Some(fns) = ptr_key_to_fns.get(&src_key).cloned() {
+                                let dst_key = format!("{}.{}", dst_owner, fld);
+                                let entry = ptr_key_to_fns.entry(dst_key).or_default();
+                                for tf in fns {
+                                    if entry.insert(tf) {
+                                        changed = true;
+                                    }
+                                    if seen_pts_edges.insert((base + cs.call_node, tf)) {
+                                        points_to_edges.push((base + cs.call_node, tf));
+                                    }
+                                }
+                                owner_to_fields.entry(dst_owner.clone()).or_default().insert(fld);
+                            }
+                        }
+                    }
                 }
             }
 
@@ -666,15 +703,27 @@ pub fn link_whole_program(
                 if let Some(tf) = resolve_fn(t, rhs, None) {
                     rhs_fns.push(tf);
                 }
+                let rhs_dot = rhs.replace("->", ".");
                 if !enc_name.is_empty() {
                     let scoped_r = format!("{}::{}", enc_name, rhs);
                     if let Some(set) = ptr_key_to_fns.get(&scoped_r) {
                         rhs_fns.extend(set.iter().copied());
                     }
+                    if rhs_dot != rhs {
+                        let scoped_r_dot = format!("{}::{}", enc_name, rhs_dot);
+                        if let Some(set) = ptr_key_to_fns.get(&scoped_r_dot) {
+                            rhs_fns.extend(set.iter().copied());
+                        }
+                    }
                 }
                 if rhs_fns.is_empty() {
                     if let Some(set) = ptr_key_to_fns.get(rhs) {
                         rhs_fns.extend(set.iter().copied());
+                    }
+                    if rhs_dot != rhs {
+                        if let Some(set) = ptr_key_to_fns.get(&rhs_dot) {
+                            rhs_fns.extend(set.iter().copied());
+                        }
                     }
                 }
                 if rhs_fns.is_empty() {
@@ -683,11 +732,30 @@ pub fn link_whole_program(
                 if pc.kind == 6 {
                     let fld = s.symbol_str(pc.field_sym);
                     if !fld.is_empty() {
-                        let qual_key = format!("{}.{}", lhs, fld);
-                        let entry = ptr_key_to_fns.entry(qual_key).or_default();
+                        let owner_key = if !enc_name.is_empty()
+                            && !lhs.contains("::")
+                            && !lhs.contains('.')
+                            && !lhs.contains("->")
+                        {
+                            format!("{}::{}", enc_name, lhs)
+                        } else {
+                            lhs.to_string()
+                        };
+                        let scoped_qual_key = format!("{}.{}", owner_key, fld);
+                        let entry = ptr_key_to_fns.entry(scoped_qual_key).or_default();
                         for &tf in &rhs_fns {
                             if entry.insert(tf) {
                                 changed = true;
+                            }
+                        }
+                        owner_to_fields.entry(owner_key).or_default().insert(fld.to_string());
+                        if !enc_name.is_empty() && !lhs.contains("::") && !lhs.contains('.') && !lhs.contains("->") {
+                            let qual_key = format!("{}.{}", lhs, fld);
+                            let e_unscoped = ptr_key_to_fns.entry(qual_key).or_default();
+                            for &tf in &rhs_fns {
+                                if e_unscoped.insert(tf) {
+                                    changed = true;
+                                }
                             }
                         }
                         let b_entry = bare_field_to_fns.entry(fld.to_string()).or_default();

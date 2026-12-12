@@ -1228,6 +1228,11 @@ class CpgExtractorVisitor {
                     cb.table_sym = S.intern(canonical_field);
                     S.init_bindings.push_back(cb);
                 }
+                // Emit FieldStore PtrConstraint (`var.field = fn_or_ptr`) for interprocedural struct callback propagation.
+                if (field_sym != SYM_NONE && (is_fn || !sym_str.empty())) {
+                    PtrConstraint pc{var_node, current_fn, table_sym, S.intern(sym_str), field_sym, 6, {}};
+                    S.ptr_constraints.push_back(pc);
+                }
             }
         }
     }
@@ -3131,6 +3136,16 @@ class CpgExtractorVisitor {
                         S.global_accesses.push_back(gm);
                         PtrConstraint pc{nid, current_fn, S.intern(canon_lhs), S.intern(rhs_fn), SYM_NONE, 0, {}};
                         S.ptr_constraints.push_back(pc);
+                    }
+                    if (const auto* me_l = dyn_cast_or_null<MemberExpr>(bo->getLHS()->IgnoreParenImpCasts())) {
+                        if (me_l->getMemberDecl()) {
+                            std::string bvar = extract_expr_symbol(me_l->getBase());
+                            std::string fld = me_l->getMemberDecl()->getNameAsString();
+                            if (!bvar.empty() && !fld.empty()) {
+                                PtrConstraint fpc{nid, current_fn, S.intern(bvar), S.intern(rhs_fn), S.intern(fld), 6, {}};
+                                S.ptr_constraints.push_back(fpc);
+                            }
+                        }
                     }
                 } else if (!canon_lhs.empty() && rhs_raw) {
                     PtrConstraint pc{};
