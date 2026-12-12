@@ -2544,6 +2544,32 @@ fn analyze_tu_path_sensitive(
                     conds_by_branch.entry(pc.branch_node).or_default().push(pc);
                 }
             }
+            // A switch body is one AST block. Its sibling labels are alternatives,
+            // never simultaneous requirements. Only a unique incoming arm can
+            // constrain the point of interest (fallthrough can make it ambiguous).
+            let unique_switch_arm = |branch: u32, point: u32| -> Option<u32> {
+                let mut arm = None;
+                for &entry in cfg_adj.get(&branch)? {
+                    let mut work = vec![entry];
+                    let mut seen = FxHashSet::default();
+                    while let Some(u) = work.pop() {
+                        if u == branch || !seen.insert(u) {
+                            continue;
+                        }
+                        if u == point {
+                            if arm.is_some() {
+                                return None;
+                            }
+                            arm = Some(entry);
+                            break;
+                        }
+                        if let Some(next) = cfg_adj.get(&u) {
+                            work.extend(next);
+                        }
+                    }
+                }
+                arm
+            };
             let collect_branch_conds = |start_nid: u32| -> Vec<&PathCondMeta> {
                 let mut res = Vec::new();
                 let mut cur = start_nid;
@@ -2553,9 +2579,15 @@ fn analyze_tu_path_sensitive(
                         break;
                     }
                     if let Some(pcs) = conds_by_branch.get(&par) {
-                        for &pc in pcs {
-                            if is_ast_anc_or_eq(cur, pc.target_node) || is_ast_anc_or_eq(pc.target_node, start_nid) {
-                                res.push(pc);
+                        if s.node_kind[par as usize] == NodeKind::SwitchStmt.as_u8() {
+                            if let Some(entry) = unique_switch_arm(par, lift_to_cfg(start_nid)) {
+                                res.extend(pcs.iter().copied().filter(|pc| pc.target_node == entry));
+                            }
+                        } else {
+                            for &pc in pcs {
+                                if is_ast_anc_or_eq(cur, pc.target_node) || is_ast_anc_or_eq(pc.target_node, start_nid) {
+                                    res.push(pc);
+                                }
                             }
                         }
                     }

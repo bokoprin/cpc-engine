@@ -83,8 +83,8 @@ impl TuCache {
     pub fn hash_tu(cmd: &CompileCommand) -> Result<[u8; 32]> {
         let mut hasher = Hasher::new();
         hasher.update(&SHARD_MAGIC);
-        // Round 2 changed USRs and extracted metadata without changing the layout.
-        hasher.update(b"clang-metadata-v2\0");
+        // Invalidate older USRs, call edges and element-write metadata even with the same shard layout.
+        hasher.update(b"clang-metadata-v3\0");
         hasher.update(cmd.directory.to_string_lossy().as_bytes());
         hasher.update(&[0]);
         hasher.update(cmd.file.to_string_lossy().as_bytes());

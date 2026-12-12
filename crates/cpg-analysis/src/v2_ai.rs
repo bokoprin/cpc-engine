@@ -1193,6 +1193,14 @@ fn eval_binop(op: u8, a: AbstractVal, b: AbstractVal, is_unsigned: bool) -> Abst
                 if is_unsigned { AbstractVal::unsigned_top() } else { AbstractVal::TOP }
             }
         }
+        // The endpoints may represent saturated values. Only fold exact
+        // nonnegative operands, where sign extension cannot affect the result.
+        x if x == SsaOp::BitXor as u8
+            && a.iv.lo == a.iv.hi && b.iv.lo == b.iv.hi
+            && (0..MAX_B).contains(&a.iv.lo) && (0..MAX_B).contains(&b.iv.lo) =>
+        {
+            AbstractVal::from_const(a.iv.lo ^ b.iv.lo)
+        }
         x if x == SsaOp::BitOr as u8 => {
             let mut r = if is_unsigned || (a.iv.lo >= 0 && b.iv.lo >= 0) {
                 AbstractVal::from_interval(a.iv.lo.max(b.iv.lo).max(0), MAX_B)

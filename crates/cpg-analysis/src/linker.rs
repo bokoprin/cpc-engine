@@ -1317,7 +1317,7 @@ pub fn link_whole_program(
                                     .or_else(|| usr_fn_defs.get(&cuid).copied())
                             }
                         });
-                        if let Some(base_def) = base_def_opt {
+                        if let Some(base_def) = base_def_opt.filter(|_| cs.is_indirect != 2) {
                             targets.insert(base_def);
                         }
                         for &target_fn in &targets {

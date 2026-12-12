@@ -10,12 +10,14 @@
 #include <clang/AST/ASTConsumer.h>
 #include <clang/Analysis/CFG.h>
 #include <clang/AST/ASTContext.h>
+#include <clang/AST/DeclFriend.h>
 #include <clang/AST/Expr.h>
 #include <clang/AST/ExprCXX.h>
 #include <clang/AST/RecordLayout.h>
 #include <clang/AST/Stmt.h>
 #include <clang/AST/StmtCXX.h>
 #include <clang/Basic/SourceManager.h>
+#include <clang/Basic/Version.h>
 #include <clang/Frontend/CompilerInstance.h>
 #include <clang/Frontend/FrontendAction.h>
 #include <clang/Index/USRGeneration.h>
@@ -934,11 +936,28 @@ class CpgExtractorVisitor {
         return normalize_path_id(SM.getFilename(loc));
     }
 
+    // Clang may give operator T<X>() and operator T<Y>() the same USR.
+    // Keep the conversion type in the key for definitions, calls and overrides.
+    bool generate_decl_usr(const Decl* decl, llvm::SmallVectorImpl<char>& out) {
+        if (clang::index::generateUSRForDecl(decl, out)) return true;
+        if (const auto* conversion = dyn_cast<CXXConversionDecl>(decl)) {
+            QualType type = conversion->getConversionType();
+            if (!type.isNull() && !type->isDependentType()) {
+                llvm::SmallString<128> key;
+                if (!clang::index::generateUSRForType(type.getCanonicalType(), Ctx, key)) {
+                    out.push_back('#');
+                    out.append(key.begin(), key.end());
+                }
+            }
+        }
+        return false;
+    }
+
     void emit_usr(uint32_t nid, const Decl* D, const std::string& scoped_name, bool is_static) {
         bool internal = is_internal_linkage(D, is_static);
         llvm::SmallString<128> usr_buf;
         std::string usr_str;
-        if (D && !clang::index::generateUSRForDecl(D, usr_buf)) {
+        if (D && !generate_decl_usr(D, usr_buf)) {
             usr_str = std::string(usr_buf.str());
         } else {
             usr_str = scoped_name;
@@ -2637,6 +2656,10 @@ class CpgExtractorVisitor {
                 ++loop_depth; body_exits = visit_stmt(ds->getBody(), nid, {nid}, nid); --loop_depth;
                 ++loop_depth; visit_expr(ds->getCond(), nid, false); --loop_depth;
             } else if (const auto* rfs = dyn_cast<CXXForRangeStmt>(St)) {
+                // The range is evaluated once. Avoid traversing the compiler's
+                // synthetic __range, __begin and __end declarations as well.
+                if (const Stmt* init = rfs->getInit()) visit_stmt(init, nid, {nid}, nid);
+                if (const Expr* range = rfs->getRangeInit()) visit_expr(range, nid, false);
                 ++loop_depth; body_exits = visit_stmt(rfs->getBody(), nid, {nid}, nid); --loop_depth;
             }
             for (uint32_t e : body_exits) {
@@ -2763,6 +2786,30 @@ class CpgExtractorVisitor {
         return prev_cfg;
     }
 
+    // Keep virtual calls indirect, but use the final overrider's USR when a
+    // local reference binds directly to a concrete object of a final class.
+    // A pointer, parameter, explicit qualification or rebinding expression
+    // lacks that proof. Leave those calls to the normal hierarchy lookup.
+    const FunctionDecl* dispatch_decl(const CallExpr* call, const FunctionDecl* callee) {
+        const auto* method = dyn_cast<CXXMethodDecl>(callee);
+        const auto* member = dyn_cast<CXXMemberCallExpr>(call);
+        if (!method || !member || !method->isVirtual() || call->isTypeDependent()) return callee;
+        const auto* access = dyn_cast<MemberExpr>(call->getCallee()->IgnoreParenImpCasts());
+        if (!access || access->isArrow() || access->hasQualifier()) return callee;
+        const auto* ref = dyn_cast<DeclRefExpr>(access->getBase()->IgnoreParenImpCasts());
+        const auto* binding = ref ? dyn_cast<VarDecl>(ref->getDecl()) : nullptr;
+        if (!binding || !binding->isLocalVarDecl() || !binding->getType()->isReferenceType() ||
+            !binding->hasInit() || binding->getInit()->isTypeDependent()) return callee;
+        const auto* init = dyn_cast<DeclRefExpr>(binding->getInit()->IgnoreParenImpCasts());
+        const auto* object = init ? dyn_cast<VarDecl>(init->getDecl()) : nullptr;
+        if (!object || object->getType()->isReferenceType()) return callee;
+        const auto* cls = object->getType()->getAsCXXRecordDecl();
+        if (!cls || !cls->hasDefinition() || !cls->hasAttr<FinalAttr>() ||
+            !cls->isDerivedFrom(method->getParent())) return callee;
+        const auto* target = method->getCorrespondingMethodDeclaredInClass(cls);
+        return target ? target : callee;
+    }
+
     uint32_t visit_expr(const Expr* E, uint32_t parent_ast, bool is_write_ctx) {
         if (!E) return SYM_NONE;
         if (isa<UnaryExprOrTypeTraitExpr>(E->IgnoreParenImpCasts())) return SYM_NONE;
@@ -2797,8 +2844,10 @@ class CpgExtractorVisitor {
             uint32_t nid = S.add_node(NK_CallExpr, flags, csym, ty_sym, sp);
             S.edges_ast.emplace_back(parent_ast, nid);
             stmt_to_nid[E] = nid;
-            if (direct) {
-                emit_usr(nid, direct->getCanonicalDecl(), callee_name, !direct->isExternallyVisible());
+            const auto* target = direct && is_indirect ? dispatch_decl(ce, direct) : direct;
+            if (target) {
+                emit_usr(nid, target->getCanonicalDecl(), target == direct ? callee_name : target->getQualifiedNameAsString(),
+                         !target->isExternallyVisible());
             }
 
             CallSiteMeta meta{};
@@ -2812,6 +2861,17 @@ class CpgExtractorVisitor {
             meta.arg1_sym = SYM_NONE;
             meta.arg2_sym = SYM_NONE;
             meta.is_indirect = is_indirect ? 1 : 0;
+            // An unqualified virtual call cannot dispatch to a pure base.
+            // Keep qualified calls (which may invoke a pure method's body).
+            if (is_indirect && target) {
+                const auto* access = dyn_cast<MemberExpr>(ce->getCallee()->IgnoreParenImpCasts());
+#if CLANG_VERSION_MAJOR >= 18
+                const bool pure = target->isPureVirtual();
+#else
+                const bool pure = target->isPure();
+#endif
+                if (pure && access && !access->hasQualifier()) meta.is_indirect = 2;
+            }
 
             bool is_input_source = (!is_indirect && (
                 callee_name == "read" || callee_name == "recv" || callee_name == "recvfrom" ||
@@ -3043,6 +3103,10 @@ class CpgExtractorVisitor {
                 }
 
                 // Record Reassign (`kind = 7`) ONLY for direct variable assignment (`p = ...`), NOT pointee writes (`*p = ...`)!
+                const Expr* write_target = bo->getLHS()->IgnoreParenImpCasts();
+                // extract_expr_symbol(p[constant]) can be "p". Storing an
+                // element must not clear the lifetime or nullness of p.
+                const bool is_element_write = isa<ArraySubscriptExpr>(write_target);
                 bool is_pointee_write = false;
                 if (const auto* uo_chk = dyn_cast<UnaryOperator>(bo->getLHS()->IgnoreParenImpCasts())) {
                     if (uo_chk->getOpcode() == UO_Deref) is_pointee_write = true;
@@ -3060,7 +3124,7 @@ class CpgExtractorVisitor {
                         }
                     }
                 }
-                if (!lhs_s.empty() && !is_pointee_write) {
+                if (!lhs_s.empty() && !is_pointee_write && !is_element_write) {
                     bool is_ptr_null_assign = bo->getOpcode() == BO_Assign
                         && bo->getLHS()->getType()->isPointerType()
                         && (bo->getRHS()->IgnoreParenImpCasts()->isNullPointerConstant(Ctx, Expr::NPC_ValueDependentIsNotNull) != Expr::NPCK_NotNull);
@@ -3560,6 +3624,13 @@ class CpgExtractorVisitor {
                     );
                     S.edges_ast.emplace_back(nid, fnid);
                     decl_nodes[fd] = fnid;
+                } else if (const auto* fr = dyn_cast<FriendDecl>(sub)) {
+                    // Hidden friends are namespace functions nested lexically
+                    // in the record. Type friends do not supply a callable.
+                    const NamedDecl* target = fr->getFriendDecl();
+                    if (target && (isa<FunctionDecl>(target) || isa<FunctionTemplateDecl>(target))) {
+                        visit_decl(target, nid);
+                    }
                 } else if (isa<CXXMethodDecl>(sub) || isa<FunctionTemplateDecl>(sub) ||
                            isa<ClassTemplateDecl>(sub) || isa<RecordDecl>(sub)) {
                     visit_decl(sub, nid);
@@ -3646,8 +3717,8 @@ class CpgExtractorVisitor {
                     b.is_func_ptr = 1;
                     S.init_bindings.push_back(b);
                     llvm::SmallString<128> base_usr_buf, md_usr_buf;
-                    if (!clang::index::generateUSRForDecl(base_m->getCanonicalDecl(), base_usr_buf) &&
-                        !clang::index::generateUSRForDecl(md->getCanonicalDecl(), md_usr_buf)) {
+                    if (!generate_decl_usr(base_m->getCanonicalDecl(), base_usr_buf) &&
+                        !generate_decl_usr(md->getCanonicalDecl(), md_usr_buf)) {
                         InitBinding ub{};
                         ub.row_idx = -2;
                         ub.col_idx = -1;
