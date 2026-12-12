@@ -349,6 +349,8 @@ pub struct TuShard {
     pub ssa_blocks: Vec<SsaBlockMeta>,
     pub ssa_edges: Vec<SsaEdgeMeta>,
     pub ssa_insts: Vec<SsaInstMeta>,
+    /// Per-TU local file table: index 0 is the main TU source file, indices >= 1 are included project headers.
+    pub file_table: Vec<String>,
 }
 
 impl TuShard {
@@ -430,6 +432,7 @@ pub struct TuShardBuilder {
     ssa_blocks: Vec<SsaBlockMeta>,
     ssa_edges: Vec<SsaEdgeMeta>,
     ssa_insts: Vec<SsaInstMeta>,
+    file_table: Vec<String>,
 }
 
 impl TuShardBuilder {
@@ -469,6 +472,7 @@ impl TuShardBuilder {
             ssa_blocks: Vec::new(),
             ssa_edges: Vec::new(),
             ssa_insts: Vec::new(),
+            file_table: Vec::new(),
         }
     }
 
@@ -620,6 +624,7 @@ impl TuShardBuilder {
             ssa_blocks: self.ssa_blocks,
             ssa_edges: self.ssa_edges,
             ssa_insts: self.ssa_insts,
+            file_table: self.file_table,
         }
     }
 }

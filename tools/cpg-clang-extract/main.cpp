@@ -57,7 +57,7 @@ static inline int64_t safeLit64(const llvm::APInt &ap) {
 
 namespace {
 
-static constexpr char SHARD_MAGIC[8] = {'T','U','S','H','A','R','D','5'};
+static constexpr char SHARD_MAGIC[8] = {'T','U','S','H','A','R','D','6'};
 static constexpr uint32_t SYM_NONE = 0xFFFFFFFFu;
 static constexpr int64_t NO_INT_VAL = std::numeric_limits<int64_t>::min();
 
@@ -393,6 +393,18 @@ struct ShardData {
     std::vector<SsaBlockMeta> ssa_blocks;
     std::vector<SsaEdgeMeta> ssa_edges;
     std::vector<SsaInstMeta> ssa_insts;
+    std::vector<std::string> file_table;
+    std::unordered_map<std::string, uint32_t> file_table_map;
+
+    uint32_t intern_file(const std::string& path) {
+        if (path.empty()) return 0;
+        auto it = file_table_map.find(path);
+        if (it != file_table_map.end()) return it->second;
+        uint32_t id = static_cast<uint32_t>(file_table.size());
+        file_table_map.emplace(path, id);
+        file_table.push_back(path);
+        return id;
+    }
 
     static std::string sanitize_utf8(const std::string& raw) {
         bool clean = true;
@@ -816,6 +828,7 @@ class CpgExtractorVisitor {
     SourceManager& SM;
     ShardData& S;
     std::unordered_map<const Decl*, uint32_t> decl_nodes;
+    std::unordered_set<const Decl*> visited_decls;
     std::unordered_map<const Stmt*, uint32_t> stmt_to_nid;
     std::unordered_map<const Stmt*, uint32_t> expr_to_nid;
     std::unordered_map<std::string, uint32_t> func_nodes;
@@ -853,14 +866,21 @@ class CpgExtractorVisitor {
     }
 
     Span get_span(SourceRange R) {
-        if (R.isInvalid()) return Span{S.tu_file_id, 0, 0};
+        if (R.isInvalid()) return Span{0, 0, 0};
         SourceLocation b = SM.getExpansionLoc(R.getBegin());
         SourceLocation e = SM.getExpansionLoc(R.getEnd());
-        if (b.isInvalid()) return Span{S.tu_file_id, 0, 0};
+        if (b.isInvalid()) return Span{0, 0, 0};
+        uint32_t fid = 0;
+        if (!SM.isInMainFile(b)) {
+            llvm::StringRef fn = SM.getFilename(b);
+            if (!fn.empty()) {
+                fid = S.intern_file(fn.str());
+            }
+        }
         uint32_t off_b = SM.getFileOffset(b);
         uint32_t off_e = e.isValid() ? SM.getFileOffset(e) : off_b;
         uint32_t len = (off_e >= off_b) ? (off_e - off_b + 1) : 0;
-        return Span{S.tu_file_id, off_b, len};
+        return Span{fid, off_b, len};
     }
 
     bool is_system_loc(SourceLocation loc) {
@@ -2717,6 +2737,9 @@ class CpgExtractorVisitor {
             uint32_t nid = S.add_node(NK_CallExpr, flags, csym, ty_sym, sp);
             S.edges_ast.emplace_back(parent_ast, nid);
             stmt_to_nid[E] = nid;
+            if (direct) {
+                emit_usr(nid, direct->getCanonicalDecl(), callee_name, direct->getStorageClass() == SC_Static);
+            }
 
             CallSiteMeta meta{};
             meta.arg0_int = NO_INT_VAL;
@@ -2735,6 +2758,22 @@ class CpgExtractorVisitor {
                 callee_name == "fread" || callee_name == "fgets" || callee_name == "recv_msg" ||
                 callee_name == "xQueueReceive" || callee_name == "msgrcv"
             ));
+
+            // Visit receiver / callee sub-expressions so chained calls like `FirstChild()->Value()`
+            // or `get_fn()(arg)` emit their inner CallExpr nodes too.
+            if (const Expr* callee_e = ce->getCallee()) {
+                const Expr* callee_unw = callee_e->IgnoreParenImpCasts();
+                if (const auto* me_c = dyn_cast<MemberExpr>(callee_unw)) {
+                    const Expr* base_e = me_c->getBase();
+                    if (base_e && !base_e->isImplicitCXXThis()) {
+                        uint32_t base_nid = visit_expr(base_e, nid, false);
+                        if (base_nid != SYM_NONE) S.edges_df.emplace_back(base_nid, nid);
+                    }
+                } else if (!isa<DeclRefExpr>(callee_unw)) {
+                    uint32_t callee_nid = visit_expr(callee_unw, nid, false);
+                    if (callee_nid != SYM_NONE) S.edges_df.emplace_back(callee_nid, nid);
+                }
+            }
 
             unsigned nargs = ce->getNumArgs();
             for (unsigned a = 0; a < nargs; ++a) {
@@ -2866,13 +2905,10 @@ class CpgExtractorVisitor {
 
             if (!is_indirect && direct) {
                 const FunctionDecl* def = direct->getDefinition();
-                const Decl* key = def ? static_cast<const Decl*>(def) : static_cast<const Decl*>(direct);
+                const Decl* key = def ? static_cast<const Decl*>(def) : static_cast<const Decl*>(direct->getCanonicalDecl());
                 auto dit = decl_nodes.find(key);
                 if (dit != decl_nodes.end()) {
                     S.edges_call.emplace_back(nid, dit->second);
-                } else if (!isa<CXXMethodDecl>(direct)) {
-                    auto it = func_nodes.find(callee_name);
-                    if (it != func_nodes.end()) S.edges_call.emplace_back(nid, it->second);
                 }
             }
             if (is_indirect) visit_expr(ce->getCallee(), nid, false);
@@ -3324,6 +3360,7 @@ class CpgExtractorVisitor {
     uint32_t visit_decl(const Decl* D, uint32_t parent_ast) {
         if (!D || D->isImplicit()) return SYM_NONE;
         if (is_system_loc(D->getLocation())) return SYM_NONE;
+        if (!visited_decls.insert(D).second) return SYM_NONE;
 
         uint8_t flags = NF_NONE;
         if (D->getLocation().isMacroID()) flags |= NF_IS_MACRO_EXPANDED;
@@ -3397,16 +3434,47 @@ class CpgExtractorVisitor {
                     );
                     S.edges_ast.emplace_back(nid, fnid);
                     decl_nodes[fd] = fnid;
-                } else if (isa<CXXMethodDecl>(sub)) {
+                } else if (isa<CXXMethodDecl>(sub) || isa<FunctionTemplateDecl>(sub) ||
+                           isa<ClassTemplateDecl>(sub) || isa<RecordDecl>(sub)) {
                     visit_decl(sub, nid);
                 }
             }
             return nid;
         }
 
+        if (const auto* ctd = dyn_cast<ClassTemplateDecl>(D)) {
+            if (const CXXRecordDecl* templ = ctd->getTemplatedDecl()) {
+                visit_decl(templ, parent_ast);
+            }
+            for (const ClassTemplateSpecializationDecl* spec : ctd->specializations()) {
+                if (spec && !spec->isImplicit()) {
+                    visit_decl(spec, parent_ast);
+                }
+            }
+            return SYM_NONE;
+        }
+
+        if (const auto* ftd = dyn_cast<FunctionTemplateDecl>(D)) {
+            if (const FunctionDecl* templ = ftd->getTemplatedDecl()) {
+                visit_decl(templ, parent_ast);
+            }
+            for (const FunctionDecl* spec : ftd->specializations()) {
+                if (spec && !spec->isImplicit()) {
+                    visit_decl(spec, parent_ast);
+                }
+            }
+            return SYM_NONE;
+        }
+
         if (const auto* fd = dyn_cast<FunctionDecl>(D)) {
-            if (!SM.isInMainFile(SM.getExpansionLoc(fd->getLocation()))) {
-                return SYM_NONE;
+            bool in_main_file = SM.isInMainFile(SM.getExpansionLoc(fd->getLocation()));
+            if (!in_main_file) {
+                if (!fd->doesThisDeclarationHaveABody()) {
+                    return SYM_NONE;
+                }
+                if (SM.getFilename(SM.getExpansionLoc(fd->getLocation())).empty()) {
+                    return SYM_NONE;
+                }
             }
             bool is_method = isa<CXXMethodDecl>(fd);
             bool is_static_fn = (fd->getStorageClass() == SC_Static);
@@ -3422,7 +3490,10 @@ class CpgExtractorVisitor {
             uint32_t nid = S.add_node(is_method ? NK_MethodDecl : NK_FunctionDecl, flags, sym, ty, sp);
             S.edges_ast.emplace_back(parent_ast, nid);
             decl_nodes[fd] = nid;
-            emit_usr(nid, fd, scoped_fn, is_static_fn);
+            if (fd->isThisDeclarationADefinition()) {
+                decl_nodes[fd->getCanonicalDecl()] = nid;
+            }
+            emit_usr(nid, fd->getCanonicalDecl(), scoped_fn, is_static_fn);
 
             if ((flags & NF_IS_DEFINITION) || func_nodes.find(qname) == func_nodes.end()) {
                 func_nodes[qname] = nid;
@@ -3448,6 +3519,20 @@ class CpgExtractorVisitor {
                     b.node_id = nid;
                     b.is_func_ptr = 1;
                     S.init_bindings.push_back(b);
+                    llvm::SmallString<128> base_usr_buf, md_usr_buf;
+                    if (!clang::index::generateUSRForDecl(base_m->getCanonicalDecl(), base_usr_buf) &&
+                        !clang::index::generateUSRForDecl(md->getCanonicalDecl(), md_usr_buf)) {
+                        InitBinding ub{};
+                        ub.row_idx = -2;
+                        ub.col_idx = -1;
+                        ub.val_int = NO_INT_VAL;
+                        ub.table_sym = S.intern(std::string(base_usr_buf.str()));
+                        ub.field_sym = S.intern(base_m->getNameAsString());
+                        ub.val_sym = S.intern(std::string(md_usr_buf.str()));
+                        ub.node_id = nid;
+                        ub.is_func_ptr = 1;
+                        S.init_bindings.push_back(ub);
+                    }
                     for (const CXXMethodDecl* parent_m : base_m->overridden_methods()) {
                         const CXXMethodDecl* canon_pm = parent_m->getCanonicalDecl();
                         if (ov_seen.insert(canon_pm).second) ov_q.push(parent_m);
@@ -3740,7 +3825,7 @@ public:
             NF_IS_DEFINITION,
             S.intern(S.tu_name),
             SYM_NONE,
-            Span{S.tu_file_id, 0, 0}
+            Span{0, 0, 0}
         );
         for (const Decl* D : TU->decls()) {
             visit_decl(D, tu_node);
@@ -3848,8 +3933,22 @@ static bool write_tushard_file(const std::string& out_path, const ShardData& S) 
             !write_vec(out, S.symbol_usrs) ||
             !write_vec(out, S.ssa_blocks) ||
             !write_vec(out, S.ssa_edges) ||
-            !write_vec(out, S.ssa_insts) ||
-            !out.good()) {
+            !write_vec(out, S.ssa_insts)) {
+            std::remove(tmp_path.c_str());
+            return false;
+        }
+        if (!write_u32(out, static_cast<uint32_t>(S.file_table.size()))) {
+            std::remove(tmp_path.c_str());
+            return false;
+        }
+        for (const auto& fp : S.file_table) {
+            if (!write_u32(out, static_cast<uint32_t>(fp.size()))) {
+                std::remove(tmp_path.c_str());
+                return false;
+            }
+            out.write(fp.data(), static_cast<std::streamsize>(fp.size()));
+        }
+        if (!out.good()) {
             std::remove(tmp_path.c_str());
             return false;
         }
@@ -3964,6 +4063,7 @@ static int run_single_tu(
     ShardData shard;
     shard.tu_name = source_file;
     shard.tu_file_id = tu_id;
+    shard.intern_file(source_file);
 
     auto action = std::make_unique<CpgFrontendAction>(shard);
     bool ok = tooling::runToolOnCodeWithArgs(std::move(action), code, clang_args, source_file);

@@ -391,6 +391,21 @@ pub fn link_whole_program(
     // -------------------------------------------------------------------------
     // Pass 2: Collect Function Pointer Tables, Ops Structs, vtable Overrides & Dynamic Callbacks
     // -------------------------------------------------------------------------
+    // Exact canonical USR maps for direct calls (`call_node -> callee_usr`) and virtual overrides (`base_usr -> {override_gid}`).
+    let mut call_node_usr: FxHashMap<(usize, u32), String> = FxHashMap::default();
+    for (t, s) in shards.iter().enumerate() {
+        for um in &s.symbol_usrs {
+            let lid = um.node_id as usize;
+            if lid < s.node_kind.len() && s.node_kind[lid] == NodeKind::CallExpr.as_u8() {
+                let ustr = s.symbol_str(um.usr_sym);
+                if !ustr.is_empty() {
+                    call_node_usr.insert((t, um.node_id), ustr.to_string());
+                }
+            }
+        }
+    }
+    let mut usr_overrides: FxHashMap<String, FxHashSet<u32>> = FxHashMap::default();
+
     // High-precision qualified keys (`StructType::field`, `table.field`, `fn::var`, exact `table_name`, exact `lhs`)
     let mut ptr_key_to_fns: FxHashMap<String, FxHashSet<u32>> = FxHashMap::default();
     // Low-precision bare field fallback (`read`, `write`, `init`, `handler`) — only used when no qualified key matches
@@ -417,6 +432,20 @@ pub fn link_whole_program(
     for (t, s) in shards.iter().enumerate() {
         let base = node_bases[t];
         for &b in &s.init_bindings {
+            if b.row_idx == -2 && b.is_func_ptr == 1 {
+                let base_usr = s.symbol_str(b.table_sym);
+                let ov_usr = s.symbol_str(b.val_sym);
+                if !base_usr.is_empty() && !ov_usr.is_empty() {
+                    let target_gid = sym_pool
+                        .get(ov_usr)
+                        .and_then(|ouid| usr_fn_defs.get(&ouid).copied())
+                        .unwrap_or(base + b.node_id);
+                    usr_overrides.entry(base_usr.to_string()).or_default().insert(target_gid);
+                    points_to_edges.push((base + b.node_id, target_gid));
+                    summary.fn_ptr_table_entries += 1;
+                }
+                continue;
+            }
             let table_name = s.symbol_str(b.table_sym).to_string();
             let field_name = s.symbol_str(b.field_sym).to_string();
             let val_name = s.symbol_str(b.val_sym).to_string();
@@ -1061,7 +1090,19 @@ pub fn link_whole_program(
                                 })
                                 .collect()
                         });
-                    let resolved_target = if let Some(&intra_t) = intra_call_target
+                    let call_usr_opt = call_node_usr.get(&(t, cs.call_node));
+                    let resolved_target = if let Some(custr) = call_usr_opt {
+                        if let Some(tf) = sym_pool.get(custr).and_then(|cuid| usr_fn_defs.get(&cuid).copied()) {
+                            if intra_call_target.get(&cs.call_node) != Some(&tf) {
+                                part.calls.push((call_gid, tf));
+                            }
+                            Some(tf)
+                        } else if let Some(&intra_t) = intra_call_target.get(&cs.call_node) {
+                            Some(intra_t)
+                        } else {
+                            None
+                        }
+                    } else if let Some(&intra_t) = intra_call_target
                         .get(&cs.call_node)
                         .filter(|_| callee_name.contains("::"))
                     {
@@ -1120,8 +1161,38 @@ pub fn link_whole_program(
                     }
                 } else {
                     // Precision-first indirect call resolution:
-                    // Stage 1: Qualified keys (fn::var, StructType::field, table.field, exact callee, Andersen qualified pts)
+                    // Stage 0: Exact Clang virtual method USR dispatch (eliminates C++ overload collisions).
                     let mut targets: FxHashSet<u32> = FxHashSet::default();
+                    if let Some(custr) = call_node_usr.get(&(t, cs.call_node)) {
+                        if let Some(ov_set) = usr_overrides.get(custr) {
+                            targets.extend(ov_set.iter().copied());
+                        }
+                        if let Some(base_def) = sym_pool.get(custr).and_then(|cuid| usr_fn_defs.get(&cuid).copied()) {
+                            targets.insert(base_def);
+                        }
+                        for &target_fn in &targets {
+                            part.indirects.push((call_gid, target_fn));
+                            if cs.enclosing_fn != u32::MAX {
+                                part.fn_to_callee_fns.push((base + cs.enclosing_fn, target_fn));
+                            }
+                            if let Some(params) = fn_params.get(&target_fn) {
+                                if let Some(actual_args) = call_args_map.get(&cs.call_node) {
+                                    for &(idx, arg_gid) in actual_args {
+                                        if let Some(&param_gid) = params.get(idx as usize) {
+                                            part.dfs.push((arg_gid, param_gid));
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(rets) = fn_returns.get(&target_fn) {
+                                for &r in rets {
+                                    part.dfs.push((r, call_gid));
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    // Stage 1: Qualified keys (fn::var, StructType::field, table.field, exact callee, Andersen qualified pts)
                     let clean_callee = strip_fn_ptr_expr(callee_name);
                     let enc_fn_name = fn_id_to_name
                         .get(&(base + cs.enclosing_fn))

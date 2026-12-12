@@ -720,11 +720,40 @@ fn main() -> Result<()> {
         }
     };
 
-    // Normalize `node_span.file_id` to each shard's true TU slot (prevents cache/fallback file_id drift)
+    // Unify per-shard `file_table` (main TU + included project headers) into global `tu_file_names`
+    // and remap every `node_span.file_id` consistently without collapsing headers onto the TU slot.
+    let mut global_file_to_id: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
+    for (idx, name) in tu_file_names.iter().enumerate() {
+        global_file_to_id.entry(name.clone()).or_insert(idx as u32);
+    }
     for (slot, sh) in shards.iter_mut().enumerate() {
-        let fid = slot as u32;
-        for sp in &mut sh.node_span {
-            sp.file_id = fid;
+        let tu_fid = slot as u32;
+        if sh.file_table.is_empty() {
+            for sp in &mut sh.node_span {
+                sp.file_id = tu_fid;
+            }
+        } else {
+            let mut local_to_global: Vec<u32> = Vec::with_capacity(sh.file_table.len());
+            for (li, raw_path) in sh.file_table.iter().enumerate() {
+                if li == 0 {
+                    local_to_global.push(tu_fid);
+                } else {
+                    let norm = rel_tu_uri(Path::new(raw_path));
+                    let gid = if let Some(&existing) = global_file_to_id.get(&norm) {
+                        existing
+                    } else {
+                        let new_id = tu_file_names.len() as u32;
+                        tu_file_names.push(norm.clone());
+                        global_file_to_id.insert(norm, new_id);
+                        new_id
+                    };
+                    local_to_global.push(gid);
+                }
+            }
+            for sp in &mut sh.node_span {
+                let lid = sp.file_id as usize;
+                sp.file_id = local_to_global.get(lid).copied().unwrap_or(tu_fid);
+            }
         }
     }
 

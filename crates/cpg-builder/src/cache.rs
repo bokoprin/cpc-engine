@@ -16,7 +16,8 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 pub const SHARD_MAGIC_V4: [u8; 8] = *b"TUSHARD4";
-pub const SHARD_MAGIC: [u8; 8] = *b"TUSHARD5";
+pub const SHARD_MAGIC_V5: [u8; 8] = *b"TUSHARD5";
+pub const SHARD_MAGIC: [u8; 8] = *b"TUSHARD6";
 
 const MAX_TU_NAME_BYTES: usize = 1024 * 1024;
 const MAX_SHARD_LAYERS: usize = 1024;
@@ -134,8 +135,8 @@ impl TuCache {
 pub fn read_tushard_stream<R: Read>(mut r: R) -> Result<TuShard> {
     let mut magic = [0u8; 8];
     r.read_exact(&mut magic)?;
-    let is_v5 = magic == SHARD_MAGIC;
-    ensure!(is_v5 || magic == SHARD_MAGIC_V4, "invalid .tushard magic");
+    let is_v6 = magic == SHARD_MAGIC;
+    ensure!(is_v6, "invalid or outdated .tushard magic (expected TUSHARD6)");
 
     let tu_name_len = read_u32(&mut r)? as usize;
     ensure!(
@@ -184,15 +185,19 @@ pub fn read_tushard_stream<R: Read>(mut r: R) -> Result<TuShard> {
     let call_args: Vec<CallArgMeta> = read_pod_vec(&mut r)?;
     let path_conds: Vec<PathCondMeta> = read_pod_vec(&mut r)?;
     let symbol_usrs: Vec<SymbolUsrMeta> = read_pod_vec(&mut r)?;
-    let (ssa_blocks, ssa_edges, ssa_insts) = if is_v5 {
-        (
-            read_pod_vec(&mut r)?,
-            read_pod_vec(&mut r)?,
-            read_pod_vec(&mut r)?,
-        )
-    } else {
-        (Vec::new(), Vec::new(), Vec::new())
-    };
+    let ssa_blocks = read_pod_vec(&mut r)?;
+    let ssa_edges = read_pod_vec(&mut r)?;
+    let ssa_insts = read_pod_vec(&mut r)?;
+    let ft_len = read_u32(&mut r)? as usize;
+    ensure!(ft_len <= 1_000_000, "file_table length {} exceeds limit", ft_len);
+    let mut file_table = Vec::with_capacity(ft_len);
+    for _ in 0..ft_len {
+        let slen = read_u32(&mut r)? as usize;
+        ensure!(slen <= MAX_TU_NAME_BYTES, "file_table entry length {} exceeds limit", slen);
+        let mut sbuf = vec![0u8; slen];
+        r.read_exact(&mut sbuf)?;
+        file_table.push(String::from_utf8(sbuf)?);
+    }
 
     Ok(TuShard {
         tu_name,
@@ -220,6 +225,7 @@ pub fn read_tushard_stream<R: Read>(mut r: R) -> Result<TuShard> {
         ssa_blocks,
         ssa_edges,
         ssa_insts,
+        file_table,
     })
 }
 
@@ -259,6 +265,11 @@ pub fn write_tushard_stream<W: Write>(mut w: W, shard: &TuShard) -> Result<()> {
     write_pod_slice(&mut w, &shard.ssa_blocks)?;
     write_pod_slice(&mut w, &shard.ssa_edges)?;
     write_pod_slice(&mut w, &shard.ssa_insts)?;
+    write_u32(&mut w, u32::try_from(shard.file_table.len()).context("file_table exceeds u32::MAX")?)?;
+    for fpath in &shard.file_table {
+        write_u32(&mut w, u32::try_from(fpath.len()).context("file_table entry exceeds u32::MAX")?)?;
+        w.write_all(fpath.as_bytes())?;
+    }
     w.flush()?;
     Ok(())
 }
