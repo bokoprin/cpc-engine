@@ -437,6 +437,7 @@ fn main() -> Result<()> {
         cands
     };
     let cc_path_opt = cc_candidates.into_iter().find(|p| p.is_file());
+    let from_compile_commands = cc_path_opt.is_some();
     let mut commands: Vec<CompileCommand> = if let Some(cc_path) = cc_path_opt {
         let text = fs::read_to_string(&cc_path)?;
         let mut parsed = parse_compile_commands(&text)?;
@@ -650,11 +651,91 @@ fn main() -> Result<()> {
     };
     let mut tu_file_names = tu_file_names;
     let (mut shards, hits, misses, extract_dt) = if fuzzy_mode || !extractor.extractor_bin.exists() {
-        // Include C++ / definition headers (.hpp/.hh/.hxx and class-defining .h) as TUs in fuzzy mode
+        // Include C++ / definition headers (.hpp/.hh/.hxx and class-defining .h) as TUs in fuzzy mode.
+        // When compile_commands.json scopes the build, restrict to headers transitively #include'd by
+        // the compilation units so unused contrib/test headers (e.g. contrib/iostream3/zfstream.h) never leak in.
         let mut def_headers = Vec::new();
-        let mut h_visited = HashSet::new();
-        let _ = collect_def_headers_recursive(&project_dir, &project_dir, &excludes, &mut h_visited, &mut def_headers);
-        def_headers.sort();
+        if from_compile_commands {
+            let mut inc_dirs: Vec<PathBuf> = vec![project_dir.clone()];
+            for cmd in &commands {
+                if let Some(p) = cmd.file.parent() {
+                    inc_dirs.push(p.to_path_buf());
+                }
+                let mut ai = 0usize;
+                while ai < cmd.arguments.len() {
+                    let a = &cmd.arguments[ai];
+                    if let Some(rest) = a.strip_prefix("-I") {
+                        if !rest.is_empty() {
+                            let p = PathBuf::from(rest);
+                            inc_dirs.push(if p.is_absolute() { p } else { cmd.directory.join(p) });
+                        } else if ai + 1 < cmd.arguments.len() {
+                            ai += 1;
+                            let p = PathBuf::from(&cmd.arguments[ai]);
+                            inc_dirs.push(if p.is_absolute() { p } else { cmd.directory.join(p) });
+                        }
+                    } else if a == "-isystem" && ai + 1 < cmd.arguments.len() {
+                        ai += 1;
+                        let p = PathBuf::from(&cmd.arguments[ai]);
+                        inc_dirs.push(if p.is_absolute() { p } else { cmd.directory.join(p) });
+                    }
+                    ai += 1;
+                }
+            }
+            let canon_proj = fs::canonicalize(&project_dir).unwrap_or_else(|_| project_dir.clone());
+            let mut visited_files: HashSet<PathBuf> = HashSet::new();
+            let mut queue: std::collections::VecDeque<PathBuf> = commands.iter().map(|c| c.file.clone()).collect();
+            while let Some(cur) = queue.pop_front() {
+                let canon_cur = fs::canonicalize(&cur).unwrap_or_else(|_| cur.clone());
+                if !visited_files.insert(canon_cur.clone()) {
+                    continue;
+                }
+                let Ok(text) = fs::read_to_string(&canon_cur) else { continue; };
+                for line in text.lines() {
+                    let t = line.trim_start();
+                    if !t.starts_with("#include") && !t.starts_with("# include") {
+                        continue;
+                    }
+                    let rest = t.split_once("include").map(|(_, r)| r.trim()).unwrap_or("");
+                    let inc_name = if let Some(s) = rest.strip_prefix('"').and_then(|r| r.split('"').next()) {
+                        s
+                    } else if let Some(s) = rest.strip_prefix('<').and_then(|r| r.split('>').next()) {
+                        s
+                    } else {
+                        continue;
+                    };
+                    if inc_name.is_empty() { continue; }
+                    let mut resolved: Option<PathBuf> = None;
+                    if let Some(parent) = canon_cur.parent() {
+                        let cand = parent.join(inc_name);
+                        if cand.is_file() { resolved = Some(cand); }
+                    }
+                    if resolved.is_none() {
+                        for d in &inc_dirs {
+                            let cand = d.join(inc_name);
+                            if cand.is_file() { resolved = Some(cand); break; }
+                        }
+                    }
+                    if let Some(hp) = resolved {
+                        let canon_hp = fs::canonicalize(&hp).unwrap_or(hp);
+                        if canon_hp.starts_with(&canon_proj) && !visited_files.contains(&canon_hp) {
+                            let ext = canon_hp.extension().and_then(|e| e.to_str()).unwrap_or("");
+                            let is_cpp_hdr = matches!(ext, "hpp" | "hh" | "hxx")
+                                || (ext == "h" && fs::read_to_string(&canon_hp).map(|s| header_has_cpp_or_class_defs(&s)).unwrap_or(false));
+                            if is_cpp_hdr {
+                                def_headers.push(canon_hp.clone());
+                            }
+                            queue.push_back(canon_hp);
+                        }
+                    }
+                }
+            }
+            def_headers.sort();
+            def_headers.dedup();
+        } else {
+            let mut h_visited = HashSet::new();
+            let _ = collect_def_headers_recursive(&project_dir, &project_dir, &excludes, &mut h_visited, &mut def_headers);
+            def_headers.sort();
+        }
         let existing: HashSet<PathBuf> = commands.iter().map(|c| c.file.clone()).collect();
         for h in def_headers {
             if exclude_tests && is_test_like_path(&h.to_string_lossy()) {
