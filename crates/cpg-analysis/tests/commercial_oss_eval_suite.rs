@@ -787,3 +787,94 @@ int tn_after_real_noreturn(int x, int d) {
         divs
     );
 }
+
+#[test]
+fn phase7_multiplicative_nonzero_implication_precision_and_recall() {
+    let code = r#"
+#include <stddef.h>
+
+// TN (zlib gzfread/gzfwrite pattern): len = nitems * size; len != 0 mathematically implies size != 0.
+size_t tn_zlib_mul_nonzero_div(size_t size, size_t nitems, size_t total) {
+    size_t len = nitems * size;
+    if (size && len / size != nitems) {
+        return 0;
+    }
+    return len ? total / size : 0;
+}
+
+// TP 1: divisor is mutated after `len = nitems * size`, invalidating the nonzero implication.
+size_t tp_mul_nonzero_invalidated(size_t size, size_t nitems, size_t total) {
+    size_t len = nitems * size;
+    size = 0;
+    return len ? total / size : 0;
+}
+
+// TP 2: `len` is NOT checked for nonzero before dividing by `size`.
+size_t tp_mul_unguarded_div(size_t size, size_t nitems, size_t total) {
+    size_t len = nitems * size;
+    return (total + len) / size;
+}
+"#;
+    let findings = analyze_code("mul_nonzero_implication", "c", code);
+    let divs: Vec<_> = findings
+        .iter()
+        .filter(|f| f.rule_id == "CWE-369-DIV-ZERO")
+        .collect();
+    assert_eq!(
+        divs.len(),
+        2,
+        "Expected exactly 2 DivZero TPs (invalidated + unguarded) and 0 FPs on zlib pattern, got: {:?}",
+        divs
+    );
+}
+
+#[test]
+fn phase7_self_reassignment_field_addrof_null_deref_precision_and_recall() {
+    let code = r#"
+#include <stdlib.h>
+
+typedef struct {
+    int ns;
+    int mem;
+} Parser;
+
+static Parser* parserCreate(int* mem_arg) {
+    Parser* np = (Parser*)malloc(sizeof(Parser));
+    if (!np) return NULL;
+    np->ns = mem_arg ? *mem_arg : 0;
+    np->mem = 1;
+    return np;
+}
+
+// TN (libexpat xmlparse.c pattern): `&parser->mem` is evaluated BEFORE `parserCreate` returns and overwrites `parser`.
+int tn_expat_self_reassign_addrof(Parser* oldParser) {
+    if (oldParser == NULL) return 0;
+    Parser* parser = oldParser;
+    int old_ns = parser->ns;
+    if (parser->ns) {
+        parser = parserCreate(&parser->mem);
+    }
+    if (!parser) return 0;
+    return parser->ns + old_ns;
+}
+
+// TP: dereferencing `parser` AFTER `parser = parserCreate(...)` without a NULL check must still be caught!
+int tp_expat_unguarded_post_reassign(Parser* oldParser) {
+    if (oldParser == NULL) return 0;
+    Parser* parser = oldParser;
+    parser = parserCreate(&parser->mem);
+    return parser->ns;
+}
+"#;
+    let findings = analyze_code("self_reassign_addrof", "c", code);
+    let nulls: Vec<_> = findings
+        .iter()
+        .filter(|f| f.rule_id == "CWE-476-NULL-DEREF")
+        .collect();
+    assert_eq!(
+        nulls.len(),
+        1,
+        "Expected exactly 1 NullDeref (TP post-reassign only, TN pre-reassign &parser->mem safe), got: {:?}",
+        nulls
+    );
+}

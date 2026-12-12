@@ -377,6 +377,7 @@ fn analyze_tu_path_sensitive(
         let mut moved_from_nodes: FxHashSet<u32> = FxHashSet::default();
         let mut reported_mismatch: FxHashSet<(u32, &str)> = FxHashSet::default();
         let mut cfg_reassigns: FxHashMap<u32, Vec<&str>> = FxHashMap::default();
+        let mut cfg_nonnull_reassigns: FxHashMap<u32, Vec<&str>> = FxHashMap::default();
         let mut cfg_reassign_min_byte: FxHashMap<(u32, &str), u32> = FxHashMap::default();
         if let Some(allocs) = alloc_reassigns_by_fn.get(&fn_id) {
             for &(nid, v) in allocs {
@@ -451,6 +452,7 @@ fn analyze_tu_path_sensitive(
         let mut correlated_out_guards: FxHashMap<&str, (&str, bool)> = FxHashMap::default();
         let mut null_init_cfg_by_var: FxHashMap<&str, u32> = FxHashMap::default();
         let mut heap_alloc_cfgs_by_var: FxHashMap<&str, Vec<u32>> = FxHashMap::default();
+        let mut heap_alloc_calls_by_var: FxHashMap<&str, Vec<(u32, u32)>> = FxHashMap::default();
         let mut uninit_decl_cfg_by_var: FxHashMap<&str, u32> = FxHashMap::default();
         let mut reported_uninit_vars: FxHashSet<&str> = FxHashSet::default();
         let mut iter_binds: FxHashMap<&str, (&str, u32, u32)> = FxHashMap::default();
@@ -680,7 +682,9 @@ fn analyze_tu_path_sensitive(
                             if !summaries.nonnull_returns.contains(skey) && !is_infallible_alloc {
                                 if is_heap_ret {
                                     local_heap_vars.insert(tv);
-                                    heap_alloc_cfgs_by_var.entry(tv).or_default().push(lift_to_cfg(cs.call_node));
+                                    let acfg = lift_to_cfg(cs.call_node);
+                                    heap_alloc_cfgs_by_var.entry(tv).or_default().push(acfg);
+                                    heap_alloc_calls_by_var.entry(tv).or_default().push((acfg, cs.call_node));
                                 } else if is_null_ret && !is_param(tv) {
                                     local_nullable_assign_byte
                                         .entry(tv)
@@ -1336,10 +1340,13 @@ fn analyze_tu_path_sensitive(
                         }
                         if gm.const_val == 1 {
                             nonnull_reassigned_vars.insert(v);
+                            cfg_nonnull_reassigns.entry(lift_to_cfg(gm.node_id)).or_default().push(v);
                         } else if gm.const_val == 2 {
                             nonnull_reassigned_vars.remove(v);
                             local_heap_vars.insert(v);
                             heap_alloc_cfgs_by_var.entry(v).or_default().push(lift_to_cfg(gm.node_id));
+                        } else {
+                            nonnull_reassigned_vars.remove(v);
                         }
                     }
                 }
@@ -1608,16 +1615,34 @@ fn analyze_tu_path_sensitive(
                                 if let Some(alloc_cfgs) = heap_alloc_cfgs_by_var.get(v) {
                                     !alloc_cfgs.is_empty()
                                         && alloc_cfgs.iter().all(|&acfg| {
-                                            acfg != cfg_n
-                                                && !heap_null_path_feasible(
+                                            if acfg == cfg_n {
+                                                // Self-reassignment `p = alloc(..., p->field)`: arguments are sequenced strictly before the call returns and overwrites `p`.
+                                                let same_cfg_calls = heap_alloc_calls_by_var
+                                                    .get(v)
+                                                    .map(|cs_list| cs_list.iter().filter(|&&(c, _)| c == cfg_n).map(|&(_, cn)| cn).collect::<Vec<_>>())
+                                                    .unwrap_or_default();
+                                                !same_cfg_calls.is_empty() && same_cfg_calls.iter().all(|&cn| {
+                                                    let mut cur = gm.node_id;
+                                                    let mut is_inside_call = false;
+                                                    for _ in 0..16 {
+                                                        let par = ast_parent.get(cur as usize).copied().unwrap_or(u32::MAX);
+                                                        if par == u32::MAX { break; }
+                                                        if par == cn { is_inside_call = true; break; }
+                                                        cur = par;
+                                                    }
+                                                    is_inside_call
+                                                })
+                                            } else {
+                                                !heap_null_path_feasible(
                                                     acfg,
                                                     cfg_n,
                                                     v,
                                                     &cfg_adj,
                                                     fn_conds,
-                                                    &cfg_reassigns,
+                                                    &cfg_nonnull_reassigns,
                                                     s,
                                                 )
+                                            }
                                         })
                                 } else {
                                     false
@@ -3384,6 +3409,9 @@ fn heap_null_path_feasible(
         }
     };
 
+    if !cfg_adj.contains_key(&alloc_cfg) {
+        return true; // Unlinked CFG node -> conservative (cannot prove unreachable)
+    }
     let init_rels = vec![RelConstraint::VarEqConst(var.to_string(), 0)];
     let mut wl: VecDeque<(u32, Vec<RelConstraint>)> = VecDeque::new();
     let mut visited_count: FxHashMap<u32, u8> = FxHashMap::default();

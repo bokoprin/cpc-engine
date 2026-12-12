@@ -370,6 +370,10 @@ struct AbstractState {
     val_byte_mask: FxHashMap<u32, (String, i64)>,
     /// Per-block byte-slice nonzero facts from `(x & (0xff << shift)) != 0`.
     nonzero_byte_shifts: FxHashSet<(String, i64)>,
+    /// Sound zero-implication map: `var != 0 => all dep vars != 0` (e.g. `len = nitems * size` => `len != 0 => nitems != 0 && size != 0`).
+    nonzero_implies: FxHashMap<String, Vec<String>>,
+    /// Per-block SSA value -> nonzero-implied variable keys (propagated across Mul/BitAnd/LogAnd/Copy/Load).
+    val_nonzero_implies: FxHashMap<u32, Vec<String>>,
 }
 
 impl AbstractState {
@@ -412,6 +416,8 @@ impl AbstractState {
             var_msb_cond: FxHashMap::default(),
             val_byte_mask: FxHashMap::default(),
             nonzero_byte_shifts: FxHashSet::default(),
+            nonzero_implies: FxHashMap::default(),
+            val_nonzero_implies: FxHashMap::default(),
         }
     }
 
@@ -515,6 +521,11 @@ impl AbstractState {
         for imp_map in self.flag_implies.values_mut() {
             imp_map.remove(name);
         }
+        self.nonzero_implies.remove(name);
+        self.nonzero_implies.retain(|_, deps| {
+            deps.retain(|d| d != name);
+            !deps.is_empty()
+        });
         // If a zero-initialized flag is set to a non-zero constant, capture currently refined vars as correlated implications
         if prev.map_or(false, |p| p.is_proven_zero()) && val.is_proven_nonzero() && self.flag_implies.len() < 8 {
             let mut snap = FxHashMap::default();
@@ -547,6 +558,24 @@ impl AbstractState {
         self.vars.insert(name.to_string(), cur);
         if cur.is_proven_nonnull() {
             self.var_nullable_ret.remove(name);
+        }
+        if cur.is_proven_nonzero() {
+            if let Some(deps) = self.nonzero_implies.get(name).cloned() {
+                for dep in deps {
+                    if dep == name { continue; }
+                    let mut dv = self.vars.get(&dep).copied().unwrap_or(AbstractVal::TOP);
+                    if !dv.is_proven_nonzero() {
+                        dv.nonzero = true;
+                        if dv.iv.lo == 0 { dv.iv.lo = 1; }
+                        dv.reduce();
+                        if dv.is_bottom() {
+                            self.is_bottom = true;
+                            return;
+                        }
+                        self.vars.insert(dep, dv);
+                    }
+                }
+            }
         }
         if cur.is_proven_zero() || cur.is_proven_nonzero() {
             let is_zero = cur.is_proven_zero();
@@ -765,6 +794,19 @@ impl AbstractState {
         self.nonzero_byte_shifts.retain(|k| other.nonzero_byte_shifts.contains(k));
         if self.nonzero_byte_shifts.len() != old_nbs_len && !widen {
             changed = true;
+        }
+        let mut new_nzi = FxHashMap::default();
+        for (k, deps1) in &self.nonzero_implies {
+            if let Some(deps2) = other.nonzero_implies.get(k) {
+                let common: Vec<String> = deps1.iter().filter(|d| deps2.contains(d)).cloned().collect();
+                if !common.is_empty() {
+                    new_nzi.insert(k.clone(), common);
+                }
+            }
+        }
+        if new_nzi != self.nonzero_implies {
+            self.nonzero_implies = new_nzi;
+            if !widen { changed = true; }
         }
 
         // Vars: keys missing in one side default to TOP
@@ -1334,6 +1376,14 @@ fn refine_branch(
     if is_true {
         if let Some((bk, sc)) = state.val_byte_mask.get(&cond_val).cloned() {
             state.nonzero_byte_shifts.insert((bk, sc));
+        }
+        if let Some(deps) = state.val_nonzero_implies.get(&cond_val).cloned() {
+            for dep in deps {
+                state.refine_var(&dep, |av| {
+                    av.nonzero = true;
+                    if av.iv.lo == 0 { av.iv.lo = 1; }
+                });
+            }
         }
     }
     if let Some(v) = state.vals.get_mut(&cond_val) {
@@ -1990,6 +2040,9 @@ fn step_block(
                         if state.var_nullable_ret.contains(sym) {
                             state.val_nullable_ret.insert(inst.dst_val);
                         }
+                        if let Some(deps) = state.nonzero_implies.get(sym).cloned() {
+                            state.val_nonzero_implies.insert(inst.dst_val, deps);
+                        }
                     }
                 }
             }
@@ -2142,6 +2195,12 @@ fn step_block(
                     if let Some(cr) = rhs_call_ret {
                         if !cr.1.is_empty() {
                             state.var_call_rets.insert(sym.to_string(), cr);
+                        }
+                    }
+                    if let Some(deps) = state.val_nonzero_implies.get(&inst.src2_val).cloned() {
+                        let filtered: Vec<String> = deps.into_iter().filter(|d| d != sym).collect();
+                        if !filtered.is_empty() && state.nonzero_implies.len() < 32 {
+                            state.nonzero_implies.insert(sym.to_string(), filtered);
                         }
                     }
                     // Propagate HeapState & alias if RHS came from another variable/field; otherwise mark Live!
@@ -2821,6 +2880,9 @@ fn step_block(
                     if state.val_nullable_ret.contains(&inst.src1_val) {
                         state.val_nullable_ret.insert(inst.dst_val);
                     }
+                    if let Some(deps) = state.val_nonzero_implies.get(&inst.src1_val).cloned() {
+                        state.val_nonzero_implies.insert(inst.dst_val, deps);
+                    }
                 }
             }
             x if x == SsaOp::Neg as u8 => {
@@ -3144,8 +3206,29 @@ fn step_block(
                                 state.add_diff(&bk, &dk, neg_lo);
                             }
                         }
-                    } else if x == SsaOp::Mul as u8 {
-                        state.origins.insert(inst.dst_val, ValOrigin::Mul(inst.src1_val, inst.src2_val));
+                    } else if x == SsaOp::Mul as u8 || x == SsaOp::BitAnd as u8 {
+                        if x == SsaOp::Mul as u8 {
+                            state.origins.insert(inst.dst_val, ValOrigin::Mul(inst.src1_val, inst.src2_val));
+                        }
+                        // Sound theorem: `(a * b) != 0 => a != 0 && b != 0`, and `(a & b) != 0 => a != 0 && b != 0`.
+                        let mut deps: Vec<String> = Vec::new();
+                        for sv in [inst.src1_val, inst.src2_val] {
+                            if let Some(ValOrigin::Var(vn)) = state.origins.get(&sv) {
+                                if !deps.contains(vn) && deps.len() < 8 {
+                                    deps.push(vn.clone());
+                                }
+                            }
+                            if let Some(sub) = state.val_nonzero_implies.get(&sv) {
+                                for d in sub {
+                                    if !deps.contains(d) && deps.len() < 8 {
+                                        deps.push(d.clone());
+                                    }
+                                }
+                            }
+                        }
+                        if !deps.is_empty() {
+                            state.val_nonzero_implies.insert(inst.dst_val, deps);
+                        }
                     }
                 }
             }

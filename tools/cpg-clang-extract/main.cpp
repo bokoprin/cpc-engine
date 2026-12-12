@@ -1616,6 +1616,18 @@ class CpgExtractorVisitor {
                     UnaryOperatorKind uk = uo->getOpcode();
                     if (uk == UO_AddrOf) {
                         const Expr* sub = uo->getSubExpr()->IgnoreParens();
+                        if (const auto* me = dyn_cast<MemberExpr>(sub)) {
+                            uint32_t fsym = field_canon_sym(me);
+                            uint32_t bv = lower_expr(me->getBase(), depth + 1);
+                            uint32_t dst = next_val++;
+                            int64_t is_arrow = me->isArrow() ? 1 : 0;
+                            uint32_t me_nid = suppress_verdicts ? SYM_NONE : lookup_cpg(me);
+                            if (me_nid == SYM_NONE) me_nid = cpg_nid;
+                            emit(SSA_FieldAddr, dst, bv, SYM_NONE, fsym, SYM_NONE,
+                                 is_arrow, me_nid, fl | SSAF_IsPointer);
+                            val_cache[E] = dst;
+                            return dst;
+                        }
                         uint32_t sym = SYM_NONE;
                         if (const auto* dre = dyn_cast<DeclRefExpr>(sub)) {
                             if (dre->getDecl()) sym = S.intern(decl_unique_name(dre->getDecl()));
