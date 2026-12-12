@@ -1,6 +1,8 @@
 //! Realistic CVE-Style True-Bug Recall & Precision Benchmark Suite (18 Paired Cases: 9 TP + 9 TN).
 //! Uses the full ClangNativeExtractor + V2 SSA AI + PathCheck + SVFG + IFDS Taint pipeline.
 
+mod common;
+
 use cpg_analysis::{
     compute_function_summaries_with_db, run_ifds_taint, run_path_sensitive_checks_with_db,
     solve_andersen_points_to, AnalysisConfig, Svfg,
@@ -27,8 +29,7 @@ fn eval_bench_case(c: &BenchCase) -> (Vec<String>, Vec<String>) {
         file: file.clone(),
         arguments: vec!["clang".into(), file.to_string_lossy().into_owned()],
     };
-    let clang_bin = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tools/cpg-clang-extract/cpg-clang-extract");
+    let clang_bin = common::clang_bin();
     let shard = ClangNativeExtractor::new(&clang_bin)
         .extract(&cmd, 0)
         .expect("clang extract");

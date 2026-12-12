@@ -5,6 +5,8 @@
 //! 2. Narrowing integer cast truncation (`zstd` fse_compress `(U32)total`) with diagnostic reason check.
 //! 3. Real-world OSS pre-fix / post-fix pairs (CWE-369, CWE-476, CWE-416, CWE-415, CWE-120).
 
+mod common;
+
 use std::collections::BTreeMap;
 
 use cpg_analysis::{
@@ -27,8 +29,7 @@ fn eval_files(name: &str, files: &[(&str, &str)]) -> Vec<(String, String, String
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("mkdir");
 
-    let clang_bin = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tools/cpg-clang-extract/cpg-clang-extract");
+    let clang_bin = common::clang_bin();
     let extractor = ClangNativeExtractor::new(&clang_bin);
 
     let mut shards = Vec::new();
@@ -617,8 +618,7 @@ fn libuv_sentinel_indirect_call_pruning_100_precision() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("mkdir");
 
-    let clang_bin = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tools/cpg-clang-extract/cpg-clang-extract");
+    let clang_bin = common::clang_bin();
     let extractor = ClangNativeExtractor::new(&clang_bin);
 
     let fpath = dir.join("threadpool.c");

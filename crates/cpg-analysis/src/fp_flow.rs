@@ -4,7 +4,7 @@
 //! and sound weak updates / CFG joins across branches and aliased pointers.
 
 use crate::AndersenResult;
-use cpg_builder::{SsaOp, TuShard};
+use cpg_builder::TuShard;
 use cpg_core::{NodeFlags, NodeKind};
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -68,38 +68,57 @@ fn join_state(a: &ValState, b: &ValState) -> ValState {
     }
 }
 
-fn join_env(
-    dst: &mut FxHashMap<String, ValState>,
-    src: &FxHashMap<String, ValState>,
-) -> bool {
+type Environment = FxHashMap<String, ValState>;
+
+/// A reached predecessor with no information is not an unreached block.
+/// A missing key on either incoming path widens to Unknown, independent of order.
+fn join_env(dst: &mut Environment, src: &Environment) -> bool {
     let mut changed = false;
-    let keys: Vec<String> = dst
-        .keys()
-        .chain(src.keys())
-        .cloned()
-        .collect::<FxHashSet<_>>()
-        .into_iter()
-        .collect();
-    for k in keys {
-        let new_v = match (dst.get(&k), src.get(&k)) {
-            (Some(a), Some(b)) => join_state(a, b),
-            (Some(a), None) => {
-                // If only one predecessor tracked this key, conservatively keep Unknown
-                // unless it is already Unknown.
-                match a {
-                    ValState::Unknown => ValState::Unknown,
-                    ValState::Known(_) => ValState::Unknown,
-                }
+    for (key, value) in dst.iter_mut() {
+        if let ValState::Known(set) = value {
+            if let Some(ValState::Known(incoming)) = src.get(key) {
+                let old_size = set.len();
+                set.extend(incoming);
+                changed |= old_size != set.len();
+            } else {
+                *value = ValState::Unknown;
+                changed = true;
             }
-            (None, Some(_)) => ValState::Unknown,
-            (None, None) => continue,
-        };
-        if dst.get(&k) != Some(&new_v) {
-            dst.insert(k, new_v);
+        }
+    }
+    for key in src.keys() {
+        if !dst.contains_key(key) {
+            dst.insert(key.clone(), ValState::Unknown);
             changed = true;
         }
     }
     changed
+}
+
+/// A setter's local pointer must not become a write to a same-named global.
+fn local_variables(s: &TuShard) -> FxHashSet<(u32, &str)> {
+    let mut locals = FxHashSet::default();
+    let Ok(pos) = s.edges.binary_search_by_key(&cpg_core::EdgeLayer::Ast.as_u32(), |(l, _)| *l)
+    else { return locals };
+    let mut parent = vec![u32::MAX; s.node_kind.len()];
+    for &(u, v) in &s.edges[pos].1 {
+        if let Some(slot) = parent.get_mut(v as usize) {
+            *slot = u;
+        }
+    }
+    for (idx, &kind) in s.node_kind.iter().enumerate() {
+        if kind != NodeKind::VarDecl.as_u8() { continue; }
+        let mut ancestor = parent[idx];
+        for _ in 0..64 {
+            let Some(&k) = s.node_kind.get(ancestor as usize) else { break };
+            if k == NodeKind::FunctionDecl.as_u8() || k == NodeKind::MethodDecl.as_u8() {
+                locals.insert((ancestor, s.symbol_str(s.node_sym[idx].0)));
+                break;
+            }
+            ancestor = parent[ancestor as usize];
+        }
+    }
+    locals
 }
 
 fn update_env(
@@ -140,6 +159,7 @@ where
     // 1. Collect static/global function-pointer initializers (`global_init_fp`)
     //    and track which variables are local to a function vs global.
     let mut global_init_fp: FxHashMap<String, FxHashSet<u32>> = FxHashMap::default();
+    let mut static_init: FxHashMap<usize, FxHashMap<String, FxHashSet<u32>>> = FxHashMap::default();
     for (t, s) in shards.iter().enumerate() {
         for &b in &s.init_bindings {
             if b.row_idx != -1 || b.is_func_ptr != 1 {
@@ -157,7 +177,21 @@ where
                 } else {
                     format!("{}.{}", norm_fp_key(tname), fname.trim())
                 };
-                global_init_fp.entry(key).or_default().insert(fgid);
+                let idx = b.node_id as usize;
+                let vars = if s.node_kind.get(idx) == Some(&NodeKind::VarDecl.as_u8()) {
+                    let flags = s.node_flags[idx];
+                    if flags & NodeFlags::IS_GLOBAL == 0 {
+                        continue;
+                    }
+                    if flags & NodeFlags::IS_STATIC != 0 {
+                        static_init.entry(t).or_default()
+                    } else {
+                        &mut global_init_fp
+                    }
+                } else {
+                    &mut global_init_fp
+                };
+                vars.entry(key).or_default().insert(fgid);
             }
         }
     }
@@ -166,6 +200,7 @@ where
     let mut fn_fp_effects: FxHashMap<u32, Vec<FpEffect>> = FxHashMap::default();
     for (t, s) in shards.iter().enumerate() {
         let base = node_bases[t];
+        let locals = local_variables(s);
         // Identify which functions have conditional branches via ssa_edges
         let mut fn_has_branch: FxHashSet<u32> = FxHashSet::default();
         for e in &s.ssa_edges {
@@ -216,7 +251,7 @@ where
                             rhs: rhs_spec,
                             strong,
                         });
-                    } else if !base_norm.contains("::") {
+                    } else if !base_norm.contains("::") && !locals.contains(&(local_fn, base_norm.as_str())) {
                         effects.push(FpEffect {
                             target: TargetSpec::Global(format!("{}.{}", base_norm, fld_raw.trim())),
                             rhs: rhs_spec,
@@ -241,6 +276,10 @@ where
                             });
                             continue;
                         }
+                    }
+                    let root = lhs_norm.split('.').next().unwrap_or_default();
+                    if locals.contains(&(local_fn, root)) {
+                        continue;
                     }
                     // Ignore assignments to local parameters themselves
                     if !params.iter().any(|p| p == &lhs_norm) {
@@ -317,11 +356,9 @@ where
             }
 
             let mut succs: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
-            let mut preds: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
             for e in &s.ssa_edges {
                 if e.enclosing_fn == local_fn {
                     succs.entry(e.src_block).or_default().push(e.dst_block);
-                    preds.entry(e.dst_block).or_default().push(e.src_block);
                 }
             }
 
@@ -436,7 +473,7 @@ where
             // Initialize entry environment
             let mut init_env: FxHashMap<String, ValState> = FxHashMap::default();
             if is_entry_main {
-                for (k, v) in &global_init_fp {
+                for (k, v) in global_init_fp.iter().chain(static_init.get(&t).into_iter().flatten()) {
                     init_env.insert(k.clone(), ValState::Known(v.clone()));
                 }
             }
@@ -462,10 +499,13 @@ where
             let mut visit_count: FxHashMap<u32, usize> = FxHashMap::default();
             let mut call_site_states: FxHashMap<u32, ValState> = FxHashMap::default();
 
+            let mut converged = true;
             while let Some(bid) = worklist.pop() {
                 let cnt = visit_count.entry(bid).or_insert(0);
                 if *cnt >= 16 {
-                    continue;
+                    // Do not let a partial fixpoint exclude reachable callees.
+                    converged = false;
+                    break;
                 }
                 *cnt += 1;
 
@@ -655,15 +695,12 @@ where
                     out_state.insert(bid, env.clone());
                     if let Some(sb_list) = succs.get(&bid) {
                         for &sb in sb_list {
-                            let entry = in_state.entry(sb).or_default();
-                            if entry.is_empty() && preds.get(&sb).map_or(true, |p| p.len() <= 1) {
-                                *entry = env.clone();
-                                worklist.push(sb);
-                            } else if entry.is_empty() {
-                                // First time visiting a merge block: seed with first predecessor's state
-                                *entry = env.clone();
-                                worklist.push(sb);
-                            } else if join_env(entry, &env) {
+                            if let Some(entry) = in_state.get_mut(&sb) {
+                                if join_env(entry, &env) {
+                                    worklist.push(sb);
+                                }
+                            } else {
+                                in_state.insert(sb, env.clone());
                                 worklist.push(sb);
                             }
                         }
@@ -671,6 +708,7 @@ where
                 }
             }
 
+            if !converged { continue; }
             for (call_node, st) in call_site_states {
                 if let ValState::Known(set) = st {
                     result.insert((t, call_node), set);
@@ -679,7 +717,23 @@ where
         }
     }
 
-    // Suppress unused imports if any
-    let _ = (NodeFlags::NONE, SsaOp::Nop);
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_callback_on_one_path_is_unknown_in_both_orders() {
+        let mut known = Environment::default();
+        known.insert("fn".into(), ValState::Known([1].into_iter().collect()));
+        let mut left = known.clone();
+        let mut right = Environment::default();
+        assert!(join_env(&mut left, &Environment::default()));
+        assert!(join_env(&mut right, &known));
+        assert_eq!(left, right);
+        assert_eq!(left["fn"], ValState::Unknown);
+        assert!(!join_env(&mut right, &known));
+    }
 }

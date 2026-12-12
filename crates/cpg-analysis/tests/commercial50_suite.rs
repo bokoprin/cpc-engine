@@ -1,6 +1,8 @@
 //! 50-Case Paired TP/TN Commercial-Grade Regression Suite (v17) + Joern CPG 1.1 FlatGraph v4 / Neo4j Parity Test.
 //! Every Safe (TN) case is paired with a Buggy (TP) twin to prove 100.0% F1 with zero over-suppression.
 
+mod common;
+
 use cpg_analysis::{
     compute_function_summaries_with_db, run_concurrency_analysis,
     run_path_sensitive_checks_with_db, solve_andersen_points_to, LibraryModelDb,
@@ -40,8 +42,7 @@ fn eval_case(c: &Case) -> Vec<String> {
         ],
     };
     let cmds = vec![cmd];
-    let clang_bin = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tools/cpg-clang-extract/cpg-clang-extract");
+    let clang_bin = common::clang_bin();
     let shard = if clang_bin.exists() {
         ClangNativeExtractor::new(&clang_bin)
             .extract(&cmds[0], 0)

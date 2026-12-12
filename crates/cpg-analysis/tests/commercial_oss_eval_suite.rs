@@ -13,6 +13,8 @@
 //! 4. Modern C++ smart pointer / `std::optional` / `std::string::c_str` semantics
 //! 5. SARIF 2.1.0 `level` emission (`error` / `warning` / `note`)
 
+mod common;
+
 use cpg_analysis::{
     compute_function_summaries_with_db, run_path_sensitive_checks_with_db,
     solve_andersen_points_to, LibraryModelDb,
@@ -21,7 +23,6 @@ use cpg_builder::{CompileCommand, TuExtractor};
 use cpg_clang::ClangNativeExtractor;
 use cpg_io::{export_findings_sarif_with_root, Confidence, Finding};
 use std::fs;
-use std::path::Path;
 
 fn analyze_code(name: &str, ext: &str, code: &str) -> Vec<Finding> {
     let dir = std::env::temp_dir().join(format!("cpc_comm_eval_{}_{}", name, std::process::id()));
@@ -51,8 +52,7 @@ fn analyze_code(name: &str, ext: &str, code: &str) -> Vec<Finding> {
         directory: dir.clone(),
         arguments: args,
     };
-    let clang_bin = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tools/cpg-clang-extract/cpg-clang-extract");
+    let clang_bin = common::clang_bin();
     let shard = ClangNativeExtractor::new(&clang_bin)
         .extract(&cmd, 0)
         .expect("clang extract must succeed");

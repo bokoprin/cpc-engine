@@ -10,6 +10,8 @@
 //! 8. Return-interval interprocedural propagation (`get_stride()` -> `[4, 8]`)
 //! 9. Field-sensitive symbolic heap & short-circuit `||` vs `&&` combined proof
 
+mod common;
+
 use cpg_analysis::{
     compute_function_summaries_with_db, run_path_sensitive_checks_with_db,
     solve_andersen_points_to, LibraryModelDb,
@@ -35,8 +37,7 @@ fn eval_case(c: &Case) -> Vec<String> {
         file: file.clone(),
         arguments: vec!["clang".into(), file.to_string_lossy().into_owned()],
     };
-    let clang_bin = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tools/cpg-clang-extract/cpg-clang-extract");
+    let clang_bin = common::clang_bin();
     let shard = ClangNativeExtractor::new(&clang_bin)
         .extract(&cmd, 0)
         .expect("clang extract must succeed");
@@ -1008,8 +1009,7 @@ fn eval_full_pipeline_case(c: &Case) -> Vec<String> {
         file: file.clone(),
         arguments: vec!["clang".into(), file.to_string_lossy().into_owned()],
     };
-    let clang_bin = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tools/cpg-clang-extract/cpg-clang-extract");
+    let clang_bin = common::clang_bin();
     let shard = ClangNativeExtractor::new(&clang_bin)
         .extract(&cmd, 0)
         .expect("clang extract must succeed");
@@ -1613,8 +1613,7 @@ fn v2_mhp_multi_binary_isolation_paired_100_percent_f1() {
         let dir = std::env::temp_dir().join(format!("cpg_v2mb_{}_{}", std::process::id(), tag));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("mkdir");
-        let clang_bin = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../tools/cpg-clang-extract/cpg-clang-extract");
+        let clang_bin = common::clang_bin();
         let extractor = ClangNativeExtractor::new(&clang_bin);
         let mut shards = Vec::new();
         let mut tu_names = Vec::new();
@@ -1727,8 +1726,7 @@ fn eval_full_pipeline_ext(name: &str, code: &str, is_cpp: bool) -> Vec<String> {
         file: file.clone(),
         arguments: args,
     };
-    let clang_bin = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tools/cpg-clang-extract/cpg-clang-extract");
+    let clang_bin = common::clang_bin();
     let shard = ClangNativeExtractor::new(&clang_bin)
         .extract(&cmd, 0)
         .expect("clang extract must succeed");

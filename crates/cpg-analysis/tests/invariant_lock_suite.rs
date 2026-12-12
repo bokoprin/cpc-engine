@@ -2,6 +2,8 @@
 //! - 20 cases (10 TP + 10 TN): Whole-Program Struct/Class Field & Global Variable Invariant Inference
 //! - 20 cases (10 TP + 10 TN): Automatic Custom Lock Wrapper, Atomic CAS Spinlock, C++ RAII Lock Guard & Task ABI
 
+mod common;
+
 use cpg_analysis::{
     compute_function_summaries_with_db, run_concurrency_analysis,
     run_path_sensitive_checks_with_db, solve_andersen_points_to, LibraryModelDb,
@@ -35,8 +37,7 @@ fn eval_case(c: &Case) -> Vec<String> {
         ],
     };
     let cmds = vec![cmd];
-    let clang_bin = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tools/cpg-clang-extract/cpg-clang-extract");
+    let clang_bin = common::clang_bin();
     let shard = if clang_bin.exists() {
         ClangNativeExtractor::new(&clang_bin)
             .extract(&cmds[0], 0)
