@@ -83,6 +83,10 @@ impl TuCache {
     pub fn hash_tu(cmd: &CompileCommand) -> Result<[u8; 32]> {
         let mut hasher = Hasher::new();
         hasher.update(&SHARD_MAGIC);
+        // Round 2 changed USRs and extracted metadata without changing the layout.
+        hasher.update(b"clang-metadata-v2\0");
+        hasher.update(cmd.directory.to_string_lossy().as_bytes());
+        hasher.update(&[0]);
         hasher.update(cmd.file.to_string_lossy().as_bytes());
         hasher.update(&[0]);
         let mut inc_dirs: Vec<PathBuf> = Vec::new();
@@ -114,8 +118,7 @@ impl TuCache {
         }
         if cmd.file.exists() {
             hasher.update(&[1]);
-            let mut visited = FxHashSet::default();
-            hash_file_with_includes(&cmd.file, &inc_dirs, 0, &mut visited, &mut hasher)?;
+            hash_file_with_includes(&cmd.file, &inc_dirs, &mut hasher)?;
         } else {
             hasher.update(&[0]);
         }
@@ -510,29 +513,40 @@ fn resolve_rel(base: &Path, p: &Path) -> PathBuf {
     }
 }
 
-fn hash_file_with_includes(
-    file: &Path,
-    inc_dirs: &[PathBuf],
-    depth: usize,
-    visited: &mut FxHashSet<PathBuf>,
-    hasher: &mut Hasher,
-) -> Result<()> {
-    const MAX_INCLUDE_DEPTH: usize = 16;
-    let canon = fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
-    if !visited.insert(canon.clone()) {
-        return Ok(());
+// Use a work list so that a change below include depth 16 also invalidates
+// the TU. Canonical paths break cycles, even through symlinks.
+fn hash_file_with_includes(file: &Path, inc_dirs: &[PathBuf], hasher: &mut Hasher) -> Result<()> {
+    let mut pending = vec![file.to_path_buf()];
+    let mut visited = FxHashSet::default();
+    while let Some(path) = pending.pop() {
+        let canon = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        if !visited.insert(canon.clone()) {
+            continue;
+        }
+        hasher.update(canon.to_string_lossy().as_bytes());
+        hasher.update(&[0]);
+        let content = match fs::read(&path) {
+            Ok(data) => data,
+            Err(err) if path == file => return Err(err.into()),
+            Err(_) => {
+                hasher.update(b"<include-read-error>\\0");
+                continue;
+            }
+        };
+        hasher.update(&content);
+        hasher.update(&[0]);
+        collect_headers(&content, path.parent(), inc_dirs, &mut pending);
     }
-    let content = fs::read(file)?;
-    hasher.update(canon.to_string_lossy().as_bytes());
-    hasher.update(&[0]);
-    hasher.update(&content);
-    hasher.update(&[0]);
+    Ok(())
+}
 
-    if depth >= MAX_INCLUDE_DEPTH {
-        return Ok(());
-    }
-    let parent_dir = file.parent().map(|p| p.to_path_buf());
-    let text = String::from_utf8_lossy(&content);
+fn collect_headers(
+    content: &[u8],
+    parent: Option<&Path>,
+    inc_dirs: &[PathBuf],
+    pending: &mut Vec<PathBuf>,
+) {
+    let text = String::from_utf8_lossy(content);
     for line in text.lines() {
         let trimmed = line.trim_start();
         let Some(after_hash) = trimmed.strip_prefix('#') else {
@@ -559,34 +573,42 @@ fn hash_file_with_includes(
             continue;
         };
 
-        if is_quoted {
-            if let Some(ref pdir) = parent_dir {
-                let candidate = pdir.join(hdr_name);
-                if candidate.is_file() {
-                    if hash_file_with_includes(&candidate, inc_dirs, depth + 1, visited, hasher)
-                        .is_err()
-                    {
-                        hasher.update(b"<include-read-error>");
-                        hasher.update(candidate.to_string_lossy().as_bytes());
-                        hasher.update(&[0]);
-                    }
-                    continue;
-                }
-            }
-        }
-        for dir in inc_dirs {
-            let candidate = dir.join(hdr_name);
-            if candidate.is_file() {
-                if hash_file_with_includes(&candidate, inc_dirs, depth + 1, visited, hasher)
-                    .is_err()
-                {
-                    hasher.update(b"<include-read-error>");
-                    hasher.update(candidate.to_string_lossy().as_bytes());
-                    hasher.update(&[0]);
-                }
-                break;
-            }
+        let local = parent.filter(|_| is_quoted);
+        if let Some(path) = local.into_iter().chain(inc_dirs.iter().map(PathBuf::as_path))
+            .map(|dir| dir.join(hdr_name))
+            .find(|path| path.is_file())
+        {
+            pending.push(path);
         }
     }
-    Ok(())
+}
+
+#[cfg(test)]
+mod dependency_tests {
+    use super::*;
+
+    #[test]
+    fn nested_header_change_beyond_sixteen_levels_and_include_cycle() {
+        let dir = std::env::temp_dir().join(format!("cpc-header-depth-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let cmd = CompileCommand {
+            directory: dir.clone(),
+            file: dir.join("0.h"),
+            arguments: vec!["clang".into()],
+        };
+        for i in 0..24 {
+            fs::write(dir.join(format!("{i}.h")), format!("#include \"{}.h\"\n", i+1)).unwrap();
+        }
+        let leaf = dir.join("24.h");
+        fs::write(&leaf, "#include \"0.h\"\n#define LIMIT 1").unwrap();
+        let first = TuCache::hash_tu(&cmd).unwrap();
+        fs::write(&leaf, "#include \"0.h\"\n#define LIMIT 2").unwrap();
+        let second = TuCache::hash_tu(&cmd).unwrap();
+        assert_ne!(first, second);
+        assert_eq!(TuCache::hash_tu(&cmd).unwrap(), second);
+        for i in 0..=24 {
+            fs::remove_file(dir.join(format!("{i}.h"))).unwrap();
+        }
+        fs::remove_dir(&dir).unwrap();
+    }
 }
