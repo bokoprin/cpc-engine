@@ -1423,8 +1423,20 @@ class CpgExtractorVisitor {
                     if (ck == CK_IntegralCast || ck == CK_BitCast || ck == CK_PointerToIntegral ||
                         ck == CK_IntegralToPointer) {
                         uint32_t dst = next_val++;
+                        int64_t copy_meta = NO_INT_VAL;
+                        if (ck == CK_IntegralCast) {
+                            QualType srcTy = ce->getSubExpr()->getType();
+                            QualType dstTy = ce->getType();
+                            if (srcTy->isIntegerType() && dstTy->isIntegerType() && !dstTy->isBooleanType()) {
+                                uint64_t sbits = Ctx.getIntWidth(srcTy);
+                                uint64_t dbits = Ctx.getIntWidth(dstTy);
+                                if (dbits > 0 && sbits > 0 && dbits < sbits && sbits <= 256 && dbits <= 256) {
+                                    copy_meta = static_cast<int64_t>((sbits << 16) | dbits);
+                                }
+                            }
+                        }
                         emit(SSA_Copy, dst, sv, SYM_NONE, SYM_NONE, SYM_NONE,
-                             NO_INT_VAL, cpg_nid, fl);
+                             copy_meta, cpg_nid, fl);
                         val_cache[E] = dst;
                         return dst;
                     }

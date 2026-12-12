@@ -286,8 +286,12 @@ struct AbstractState {
     diffs: FxHashMap<(String, String), i64>,
     /// Pending call arguments collected before `SsaOp::Call`: `call_dst -> [(arg_idx, out_var_name)]`
     pending_call_out_args: FxHashMap<u32, Vec<(u16, String)>>,
+    /// Argument indices whose `CallArg` carried an explicit out-arg symbol (e.g. `&x`).
+    pending_call_explicit_out_args: FxHashMap<u32, FxHashSet<u16>>,
     /// Pending call argument SSA values: `call_dst -> [(arg_idx, arg_val)]`
     pending_call_arg_vals: FxHashMap<u32, Vec<(u16, u32)>>,
+    /// Per-block narrowing cast provenance where non-zero / range proof failed: `val_id -> reason`.
+    val_narrow_cast_reason: FxHashMap<u32, String>,
     /// Maps a local return-code variable (e.g. `int rc = init(&p);`) to `(callee, out_args)`.
     var_call_rets: FxHashMap<String, (String, Vec<(u16, String, Option<AbstractVal>, bool)>)>,
     /// Lightweight Trace Partitioning: `flag_var != 0 => { var -> refined AbstractVal }`.
@@ -350,7 +354,9 @@ impl AbstractState {
             origins: FxHashMap::default(),
             diffs: FxHashMap::default(),
             pending_call_out_args: FxHashMap::default(),
+            pending_call_explicit_out_args: FxHashMap::default(),
             pending_call_arg_vals: FxHashMap::default(),
+            val_narrow_cast_reason: FxHashMap::default(),
             var_call_rets: FxHashMap::default(),
             flag_implies: FxHashMap::default(),
             zero_inited_vars: FxHashSet::default(),
@@ -949,6 +955,7 @@ pub struct V2RelationalSummaries {
 pub struct V2FunctionVerdicts {
     pub has_ssa_ir: bool,
     pub div_verdicts: FxHashMap<u32, V2Verdict>,
+    pub div_narrow_reasons: FxHashMap<u32, String>,
     pub null_verdicts: FxHashMap<u32, V2Verdict>,
     pub uaf_verdicts: FxHashMap<u32, V2Verdict>,
     pub df_verdicts: FxHashMap<u32, V2Verdict>,
@@ -1228,9 +1235,13 @@ fn apply_call_ret_summaries(
         }
     }
     if let Some(pfields) = param_fields {
-        for (idx, var_name, _, _) in out_args {
+        let mod_fields = rel_summaries.fn_mod_fields.get(callee).and_then(|o| o.as_ref());
+        for (idx, var_name, _, is_addrof) in out_args {
             for ((pidx, fsuffix), &fv) in pfields {
                 if pidx == idx {
+                    if !*is_addrof && mod_fields.is_some_and(|m| m.contains(fsuffix)) {
+                        continue;
+                    }
                     let fkey = format!("{var_name}::{fsuffix}");
                     state.refine_field(&fkey, |av| {
                         if fv.iv.lo > av.iv.lo { av.iv.lo = fv.iv.lo; }
@@ -1660,6 +1671,7 @@ fn step_block(
     mut call_arg_collector: Option<&mut FxHashMap<(String, u16), AbstractVal>>,
     mut call_arg_field_collector: Option<&mut FxHashMap<(String, u16, String), AbstractVal>>,
     mut field_write_collector: Option<&mut FxHashMap<String, AbstractVal>>,
+    mut div_narrow_reasons: Option<&mut FxHashMap<u32, String>>,
 ) -> Option<(u8, u32)> {
     let mut term_cond: Option<(u8, u32)> = None;
     let mut return_states = return_states;
@@ -2465,7 +2477,60 @@ fn step_block(
             x if x == SsaOp::Copy as u8 => {
                 if inst.dst_val != SYM_NONE {
                     let mut v = state.get_val(inst.src1_val);
-                    if is_unsigned && v.iv.lo < 0 {
+                    let mut narrow_reason: Option<String> = None;
+                    let is_narrow_cast = (inst.flags & SsaFlags::HAS_CONST_VAL) == 0
+                        && inst.const_val != NO_INT_VAL
+                        && inst.const_val > 0;
+                    if is_narrow_cast {
+                        let src_bits = (inst.const_val >> 16) as u32;
+                        let dst_bits = (inst.const_val & 0xFFFF) as u32;
+                        if dst_bits > 0 && dst_bits < src_bits && dst_bits < 64 {
+                            if is_unsigned {
+                                let max_dst: i64 = if dst_bits >= 62 {
+                                    MAX_B
+                                } else {
+                                    ((1u64 << dst_bits) - 1) as i64
+                                };
+                                if v.iv.lo >= 0 && v.iv.hi <= max_dst {
+                                    v.reduce();
+                                } else {
+                                    v.nonzero = false;
+                                    v.ptr = PtrNullness::Top;
+                                    v.iv.lo = 0;
+                                    v.iv.hi = max_dst.min(MAX_B);
+                                    v.reduce();
+                                    narrow_reason = Some(format!(
+                                        "narrowing cast {}->{} bit unsigned may truncate upper bits to zero; upper bound <= {} not proven",
+                                        src_bits, dst_bits, max_dst
+                                    ));
+                                }
+                            } else {
+                                let min_dst: i64 = if dst_bits >= 62 {
+                                    MIN_B
+                                } else {
+                                    -(1i64 << (dst_bits - 1))
+                                };
+                                let max_dst: i64 = if dst_bits >= 62 {
+                                    MAX_B
+                                } else {
+                                    (1i64 << (dst_bits - 1)) - 1
+                                };
+                                if v.iv.lo >= min_dst && v.iv.hi <= max_dst {
+                                    v.reduce();
+                                } else {
+                                    v.nonzero = false;
+                                    v.ptr = PtrNullness::Top;
+                                    v.iv.lo = min_dst.max(MIN_B);
+                                    v.iv.hi = max_dst.min(MAX_B);
+                                    v.reduce();
+                                    narrow_reason = Some(format!(
+                                        "narrowing cast {}->{} bit signed may truncate upper bits to zero; range [{}..{}] not proven",
+                                        src_bits, dst_bits, min_dst, max_dst
+                                    ));
+                                }
+                            }
+                        }
+                    } else if is_unsigned && v.iv.lo < 0 {
                         if v.iv.hi < 0 {
                             let nz = v.nonzero || v.iv.hi < 0;
                             v = AbstractVal::unsigned_top();
@@ -2476,6 +2541,11 @@ fn step_block(
                             v.iv.hi = MAX_B;
                             v.reduce();
                         }
+                    }
+                    if let Some(nr) = narrow_reason {
+                        state.val_narrow_cast_reason.insert(inst.dst_val, nr);
+                    } else if let Some(nr) = state.val_narrow_cast_reason.get(&inst.src1_val).cloned() {
+                        state.val_narrow_cast_reason.insert(inst.dst_val, nr);
                     }
                     state.vals.insert(inst.dst_val, v);
                     if let Some(orig) = state.origins.get(&inst.src1_val).cloned() {
@@ -2633,6 +2703,13 @@ fn step_block(
                         }
                     }
                     merge_verdict(div_verdicts, inst.cpg_node, verdict);
+                    if verdict != V2Verdict::MustSafe {
+                        if let Some(ref mut dnr) = div_narrow_reasons {
+                            if let Some(reason) = state.val_narrow_cast_reason.get(&inst.src2_val) {
+                                dnr.entry(inst.cpg_node).or_insert_with(|| reason.clone());
+                            }
+                        }
+                    }
                     // Post-division assumption: if execution continues past `x / d`, `d != 0` holds along surviving paths
                     // (prevents cascading downstream DivZero FPs from the same divisor or derived quotient).
                     if verdict != V2Verdict::MustSafe {
@@ -2977,12 +3054,27 @@ fn step_block(
                             .entry(call_dst)
                             .or_default()
                             .push((arg_idx, sym.to_string()));
+                        state
+                            .pending_call_explicit_out_args
+                            .entry(call_dst)
+                            .or_default()
+                            .insert(arg_idx);
+                    } else if let Some(ValOrigin::Var(vn)) = state.origins.get(&inst.src2_val).cloned() {
+                        state
+                            .pending_call_out_args
+                            .entry(call_dst)
+                            .or_default()
+                            .push((arg_idx, vn));
                     }
                 }
             }
             x if x == SsaOp::Call as u8 => {
                 let out_args = state
                     .pending_call_out_args
+                    .remove(&inst.dst_val)
+                    .unwrap_or_default();
+                let explicit_out_args = state
+                    .pending_call_explicit_out_args
                     .remove(&inst.dst_val)
                     .unwrap_or_default();
                 let arg_vals = state.pending_call_arg_vals.remove(&inst.dst_val).unwrap_or_default();
@@ -3149,10 +3241,13 @@ fn step_block(
                     }
                 }
                 // Soundness: any local variable passed by address `&x` may be mutated/reallocated by the callee!
-                for (_, var_name) in &out_args {
-                    state.kill_diffs_for(var_name);
-                    state.vars.remove(var_name);
-                    state.set_heap_live(var_name, false);
+                // Value-passed structs/scalars (`!explicit && !is_addrof`) cannot mutate caller storage.
+                for (idx, var_name, _, is_ao) in &out_args_with_prev {
+                    if *is_ao || explicit_out_args.contains(idx) {
+                        state.kill_diffs_for(var_name);
+                        state.vars.remove(var_name);
+                        state.set_heap_live(var_name, false);
+                    }
                 }
                 let is_pure_cpp_observer = inst.type_sym != SYM_NONE
                     && matches!(
@@ -3842,7 +3937,9 @@ fn analyze_function_ssa_core(
         st.val_byte_mask.clear();
         st.origins.clear();
         st.pending_call_out_args.clear();
+        st.pending_call_explicit_out_args.clear();
         st.pending_call_arg_vals.clear();
+        st.val_narrow_cast_reason.clear();
         st.expr_keys.clear();
 
         let start = blk.inst_start as usize;
@@ -3874,6 +3971,7 @@ fn analyze_function_ssa_core(
             &mut dummy_bounded_args,
             param_overrides,
             cfa_ctx.as_deref_mut(),
+            None,
             None,
             None,
             None,
@@ -3949,7 +4047,9 @@ fn analyze_function_ssa_core(
         st.val_byte_mask.clear();
             st.origins.clear();
             st.pending_call_out_args.clear();
+            st.pending_call_explicit_out_args.clear();
             st.pending_call_arg_vals.clear();
+            st.val_narrow_cast_reason.clear();
         st.expr_keys.clear();
             let start = blk.inst_start as usize;
             let end = (start + blk.inst_count as usize).min(shard.ssa_insts.len());
@@ -3979,6 +4079,7 @@ fn analyze_function_ssa_core(
             &mut dummy_bounded_args,
                 param_overrides,
                 cfa_ctx.as_deref_mut(),
+                None,
                 None,
                 None,
                 None,
@@ -4047,7 +4148,9 @@ fn analyze_function_ssa_core(
         st.val_byte_mask.clear();
         st.origins.clear();
         st.pending_call_out_args.clear();
+        st.pending_call_explicit_out_args.clear();
         st.pending_call_arg_vals.clear();
+        st.val_narrow_cast_reason.clear();
         st.expr_keys.clear();
         let start = blk.inst_start as usize;
         let end = (start + blk.inst_count as usize).min(shard.ssa_insts.len());
@@ -4073,6 +4176,7 @@ fn analyze_function_ssa_core(
             call_arg_collector.as_deref_mut(),
             call_arg_field_collector.as_deref_mut(),
             field_write_collector.as_deref_mut(),
+            Some(&mut verdicts.div_narrow_reasons),
         );
         let has_return = insts.iter().any(|i| i.op == SsaOp::Return as u8);
         if (is_exit_blk || has_return) && !st.is_bottom {

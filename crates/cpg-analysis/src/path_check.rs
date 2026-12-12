@@ -1671,6 +1671,14 @@ fn analyze_tu_path_sensitive(
                                     if par != u32::MAX { fv.div_verdicts.get(&par).copied() } else { None }
                                 })
                             });
+                        let v2_div_narrow_reason = v2_by_fn
+                            .get(&fn_id)
+                            .and_then(|fv| {
+                                fv.div_narrow_reasons.get(&gm.node_id).cloned().or_else(|| {
+                                    let par = ast_parent.get(gm.node_id as usize).copied().unwrap_or(u32::MAX);
+                                    if par != u32::MAX { fv.div_narrow_reasons.get(&par).cloned() } else { None }
+                                })
+                            });
                         if v2_div_verdict == Some(crate::v2_ai::V2Verdict::MustSafe) {
                             report.guarded_false_positives_suppressed += 1;
                             report.abstract_interp_suppressed += 1;
@@ -1846,14 +1854,22 @@ fn analyze_tu_path_sensitive(
                             } else {
                                 Confidence::Low
                             };
+                            let div_msg = if let Some(ref nr) = v2_div_narrow_reason {
+                                format!(
+                                    "Unguarded division/modulo by `{}` without dominating zero/bounds check ({})",
+                                    v, nr
+                                )
+                            } else {
+                                format!(
+                                    "Unguarded division/modulo by `{}` without dominating zero/bounds check",
+                                    v
+                                )
+                            };
                             report.div_zero_findings += 1;
                             report.findings.push(
                                 Finding::new(
                                     "CWE-369-DIV-ZERO",
-                                    format!(
-                                        "Unguarded division/modulo by `{}` without dominating zero/bounds check",
-                                        v
-                                    ),
+                                    div_msg,
                                     file_uri.clone(),
                                     sp.start_byte,
                                     sp.len,

@@ -131,6 +131,23 @@ pub fn refute_div_zero_with_z3(ctx: &SmtQueryContext<'_>) -> bool {
                 }
             }
             x if x == SsaOp::Copy as u8 => {
+                let is_narrow = (inst.flags & cpg_builder::SsaFlags::HAS_CONST_VAL) == 0
+                    && inst.const_val != cpg_builder::NO_INT_VAL
+                    && inst.const_val > 0;
+                if is_narrow {
+                    let src_bits = (inst.const_val >> 16) as u32;
+                    let dst_bits = (inst.const_val & 0xFFFF) as u32;
+                    if dst_bits > 0 && dst_bits < src_bits && dst_bits < 64 {
+                        let a = build_expr(inst.src1_val, def_map, load_alias, shard, var_ids, fresh_counter, depth + 1)?;
+                        let is_unsigned = (inst.flags & cpg_builder::SsaFlags::IS_UNSIGNED) != 0;
+                        if is_unsigned && dst_bits <= 60 {
+                            let modulus = 1i64 << dst_bits;
+                            return Some(format!("(mod {} {})", a, smt_int(modulus)));
+                        }
+                        *fresh_counter += 1;
+                        return Some(format!("u_{}", *fresh_counter));
+                    }
+                }
                 build_expr(inst.src1_val, def_map, load_alias, shard, var_ids, fresh_counter, depth + 1)
             }
             x if x == SsaOp::Neg as u8 => {
