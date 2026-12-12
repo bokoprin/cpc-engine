@@ -594,3 +594,196 @@ void entry(FILE* f) {
         nulls
     );
 }
+
+#[test]
+fn phase6_lsb_parity_narrowing_cast_divzero_precision_and_recall() {
+    let code = r#"
+#include <stddef.h>
+#include <stdint.h>
+
+// TN (lz4frame.c LZ4F_MT_NBSLOTS pattern): (unsigned)(x * 2 + 1) is always odd (LSB == 1),
+// so narrowing 64->32 bits can never truncate it to 0.
+unsigned tn_odd_narrowing_div(size_t max_threads, unsigned x) {
+    unsigned slots = max_threads ? (unsigned)(max_threads * 2 + 1) : 1u;
+    return x % slots;
+}
+
+// TP: (unsigned)(x * 2) is even and can truncate to 0 under 64->32 narrowing cast (e.g. x = 1ULL << 31).
+unsigned tp_even_narrowing_div(size_t n, unsigned x) {
+    if (n == 0) return 0;
+    unsigned slots = (unsigned)(n * 2);
+    return x % slots;
+}
+"#;
+    let findings = analyze_code("lsb_parity_narrow", "c", code);
+    let divs: Vec<_> = findings
+        .iter()
+        .filter(|f| f.rule_id == "CWE-369-DIV-ZERO")
+        .collect();
+    assert_eq!(
+        divs.len(),
+        1,
+        "Expected exactly 1 DivZero (TP even narrowing cast only, TN odd narrowing safe), got: {:?}",
+        divs
+    );
+}
+
+#[test]
+fn phase6_teardown_zero_clear_field_invariant_precision_and_recall() {
+    let code = r#"
+#include <stdlib.h>
+
+typedef struct {
+    int* jobs;
+    unsigned nbJobSlots;
+} PoolA;
+
+static void pool_a_free(PoolA* mt) {
+    free(mt->jobs);
+    mt->jobs = NULL;
+    mt->nbJobSlots = 0;
+}
+
+void pool_a_init(PoolA* mt, size_t n) {
+    unsigned slots = n ? (unsigned)(n * 2 + 1) : 1u;
+    mt->jobs = (int*)calloc(slots, sizeof(int));
+    if (!mt->jobs) return;
+    mt->nbJobSlots = slots;
+}
+
+// TN: teardown zero-clear in pool_a_free must not poison live-object invariant nbJobSlots >= 1
+unsigned tn_pool_a_mod(PoolA* mt, unsigned idx) {
+    return idx % mt->nbJobSlots;
+}
+
+typedef struct {
+    unsigned slots;
+} PoolB;
+
+void pool_b_reset(PoolB* p) {
+    p->slots = 0; // non-teardown zero write (no free) MUST still be treated as zeroable!
+}
+
+void pool_b_init(PoolB* p) {
+    p->slots = 4;
+}
+
+// TP: PoolB.slots can legitimately be 0 in live state via pool_b_reset
+unsigned tp_pool_b_mod(PoolB* p, unsigned idx) {
+    return idx % p->slots;
+}
+"#;
+    let findings = analyze_code("teardown_field_inv", "c", code);
+    let divs: Vec<_> = findings
+        .iter()
+        .filter(|f| f.rule_id == "CWE-369-DIV-ZERO")
+        .collect();
+    assert_eq!(
+        divs.len(),
+        1,
+        "Expected exactly 1 DivZero (TP PoolB only, TN PoolA teardown-excluded), got: {:?}",
+        divs
+    );
+}
+
+#[test]
+fn phase6_boolean_flag_branch_reachability_and_interproc_field_div_precision() {
+    let code = r#"
+#include <stddef.h>
+
+typedef struct {
+    unsigned autoFlush;
+    size_t maxBlockSize;
+} Ctx;
+
+static size_t get_block_size(unsigned id) {
+    static const size_t tbl[4] = { 65536, 262144, 1048576, 4194304 };
+    if (id >= 4) return 65536;
+    return tbl[id];
+}
+
+void ctx_begin(Ctx* c, unsigned id) {
+    c->maxBlockSize = get_block_size(id);
+}
+
+void ctx_force_flush(Ctx* c) {
+    c->autoFlush = 1;
+}
+
+static size_t helper_job_size(size_t bs) {
+    return (1048576 / bs) * bs;
+}
+
+// TN: autoFlush=1 in ctx_force_flush must NOT prune the false branch, and maxBlockSize >= 65536 proves both divs safe
+size_t tn_autoflush_false_branch_safe(Ctx* c, size_t rem) {
+    size_t bs = c->maxBlockSize;
+    size_t j = helper_job_size(bs);
+    return (c->autoFlush ? rem : rem - (rem % bs)) + j;
+}
+
+// TP: because autoFlush=1 must NOT prune the false branch, a real div-by-zero inside !autoFlush MUST be caught!
+int tp_bug_in_false_branch_must_be_reachable(Ctx* c, int x) {
+    if (!c->autoFlush) {
+        int z = 0;
+        return x / z;
+    }
+    return x;
+}
+"#;
+    let findings = analyze_code("bool_flag_reach", "c", code);
+    let divs: Vec<_> = findings
+        .iter()
+        .filter(|f| f.rule_id == "CWE-369-DIV-ZERO")
+        .collect();
+    assert_eq!(
+        divs.len(),
+        1,
+        "Expected exactly 1 DivZero (TP in !autoFlush branch only, TN maxBlockSize safe), got: {:?}",
+        divs
+    );
+}
+
+#[test]
+fn phase6_defined_abort_helper_not_spurious_noreturn_precision_and_recall() {
+    let code = r#"
+#include <stdlib.h>
+
+typedef struct { int active; int val; } Job;
+
+// Defined helper named `*_abort` that returns normally (like LZ4F_mt_abort)
+static void job_abort(Job* j) {
+    if (j) j->active = 0;
+}
+
+// Genuine noreturn wrapper calling standard abort()
+static void fatal_die(void) {
+    abort();
+}
+
+// TP: job_abort returns normally, so code after calling it MUST remain reachable and catch div-by-zero!
+int tp_after_defined_abort_helper(Job* j, int x) {
+    job_abort(j);
+    int z = 0;
+    return x / z;
+}
+
+// TN: fatal_die truly never returns, so `if (d == 0) fatal_die();` guarantees `d != 0` at `x / d`!
+int tn_after_real_noreturn(int x, int d) {
+    if (d == 0) {
+        fatal_die();
+    }
+    return x / d;
+}
+"#;
+    let findings = analyze_code("defined_abort_nr", "c", code);
+    let divs: Vec<_> = findings
+        .iter()
+        .filter(|f| f.rule_id == "CWE-369-DIV-ZERO")
+        .collect();
+    assert_eq!(
+        divs.len(),
+        1,
+        "Expected exactly 1 DivZero (TP after returning job_abort only, TN after real fatal_die), got: {:?}",
+        divs
+    );
+}

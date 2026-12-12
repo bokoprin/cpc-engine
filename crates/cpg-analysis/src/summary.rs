@@ -589,6 +589,7 @@ pub fn compute_function_summaries_with_db(
     }
 
     // Seed direct summaries
+    let defined_fn_names: FxHashSet<&str> = all_fns.iter().map(|f| f.name.as_str()).collect();
     for f in &all_fns {
         for (p_idx, pname) in f.params.iter().enumerate() {
             if f.freed_vars.contains(pname) {
@@ -663,17 +664,22 @@ pub fn compute_function_summaries_with_db(
         {
             sum.nonnull_returns.insert(f.name.clone());
         }
-        // Interprocedural noreturn detection: zero `return` statements + calls abort/exit/longjmp/error-thrower
+        // Interprocedural noreturn detection: zero `return` statements + calls abort/exit/longjmp/error-thrower.
+        // Never suffix-guess a defined project function as noreturn (its actual body is analyzed by fixpoint propagation);
+        // also avoid `*_abort` suffix guessing since library operations like `LZ4F_mt_abort` / `tx_abort` return normally.
         let calls_hard_noreturn = f.calls.iter().any(|(c, args, _)| {
             let low = c.to_ascii_lowercase();
             if matches!(c.as_str(), "ereport" | "elog" | "ereport_domain") {
                 return args.first().is_some_and(|a| matches!(a.trim(), "ERROR" | "FATAL" | "PANIC"));
             }
-            matches!(
+            let is_std_nr = matches!(
                 c.as_str(),
                 "abort" | "exit" | "_exit" | "_Exit" | "quick_exit" | "longjmp" | "siglongjmp"
                     | "err" | "errx" | "verr" | "verrx" | "uv_fatal_error"
-            ) || low.ends_with("_fatal") || low.ends_with("_abort") || low.ends_with("_panic") || low.ends_with("_die")
+            );
+            let is_ext_suffix_nr = !defined_fn_names.contains(c.as_str())
+                && (low.ends_with("_fatal") || low.ends_with("_panic") || low.ends_with("_die"));
+            is_std_nr || is_ext_suffix_nr
         });
         let has_uncond_hard_noreturn = f.calls.iter().any(|(c, args, is_uncond)| {
             if !*is_uncond { return false; }
@@ -681,12 +687,15 @@ pub fn compute_function_summaries_with_db(
             if matches!(c.as_str(), "ereport" | "elog" | "ereport_domain") {
                 return args.first().is_some_and(|a| matches!(a.trim(), "ERROR" | "FATAL" | "PANIC"));
             }
-            matches!(
+            let is_std_nr = matches!(
                 c.as_str(),
                 "abort" | "exit" | "_exit" | "_Exit" | "quick_exit" | "thrd_exit"
                     | "longjmp" | "_longjmp" | "siglongjmp"
                     | "err" | "errx" | "verr" | "verrx" | "uv_fatal_error"
-            ) || low.ends_with("_fatal") || low.ends_with("_abort") || low.ends_with("_panic") || low.ends_with("_die")
+            );
+            let is_ext_suffix_nr = !defined_fn_names.contains(c.as_str())
+                && (low.ends_with("_fatal") || low.ends_with("_panic") || low.ends_with("_die"));
+            is_std_nr || is_ext_suffix_nr
         });
         if (f.return_count == 0 && calls_hard_noreturn) || has_uncond_hard_noreturn {
             sum.noreturn_fns.insert(f.name.clone());

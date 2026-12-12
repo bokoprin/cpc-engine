@@ -78,6 +78,8 @@ pub struct AbstractVal {
     pub iv: Interval,
     pub nonzero: bool,
     pub ptr: PtrNullness,
+    pub lsb_one: bool,
+    pub lsb_zero: bool,
 }
 
 impl AbstractVal {
@@ -85,12 +87,16 @@ impl AbstractVal {
         iv: Interval { lo: MIN_B, hi: MAX_B },
         nonzero: false,
         ptr: PtrNullness::Top,
+        lsb_one: false,
+        lsb_zero: false,
     };
 
     pub const BOTTOM: Self = Self {
         iv: Interval { lo: 1, hi: 0 },
         nonzero: false,
         ptr: PtrNullness::Bottom,
+        lsb_one: false,
+        lsb_zero: false,
     };
 
     pub fn from_const(c: i64) -> Self {
@@ -99,16 +105,22 @@ impl AbstractVal {
             iv: Interval { lo: clamped, hi: clamped },
             nonzero: c != 0,
             ptr: if c == 0 { PtrNullness::Null } else { PtrNullness::NonNull },
+            lsb_one: (c & 1) != 0,
+            lsb_zero: (c & 1) == 0,
         };
         v.reduce();
         v
     }
 
     pub fn from_interval(lo: i64, hi: i64) -> Self {
+        let lo_c = lo.clamp(MIN_B, MAX_B);
+        let hi_c = hi.clamp(MIN_B, MAX_B);
         let mut v = Self {
-            iv: Interval { lo: lo.clamp(MIN_B, MAX_B), hi: hi.clamp(MIN_B, MAX_B) },
+            iv: Interval { lo: lo_c, hi: hi_c },
             nonzero: false,
             ptr: PtrNullness::Top,
+            lsb_one: lo_c == hi_c && (lo_c & 1) != 0,
+            lsb_zero: lo_c == hi_c && (lo_c & 1) == 0,
         };
         v.reduce();
         v
@@ -119,6 +131,8 @@ impl AbstractVal {
             iv: Interval { lo: MIN_B, hi: MAX_B },
             nonzero: true,
             ptr: PtrNullness::NonNull,
+            lsb_one: false,
+            lsb_zero: false,
         }
     }
 
@@ -127,6 +141,8 @@ impl AbstractVal {
             iv: Interval { lo: 0, hi: 0 },
             nonzero: false,
             ptr: PtrNullness::Null,
+            lsb_one: false,
+            lsb_zero: true,
         }
     }
 
@@ -135,6 +151,8 @@ impl AbstractVal {
             iv: Interval { lo: MIN_B, hi: MAX_B },
             nonzero: false,
             ptr: PtrNullness::MaybeNull,
+            lsb_one: false,
+            lsb_zero: false,
         }
     }
 
@@ -143,6 +161,8 @@ impl AbstractVal {
             iv: Interval { lo: 0, hi: MAX_B },
             nonzero: false,
             ptr: PtrNullness::Top,
+            lsb_one: false,
+            lsb_zero: false,
         }
     }
 
@@ -153,16 +173,20 @@ impl AbstractVal {
 
     /// Reduced-product mutual tightening between `iv`, `nonzero`, and `ptr`.
     pub fn reduce(&mut self) {
-        if self.iv.lo > self.iv.hi || self.ptr == PtrNullness::Bottom {
+        if self.iv.lo > self.iv.hi || self.ptr == PtrNullness::Bottom || (self.lsb_one && self.lsb_zero) {
             *self = Self::BOTTOM;
             return;
         }
+        if self.lsb_one {
+            self.nonzero = true;
+        }
         if self.ptr == PtrNullness::Null {
-            if self.nonzero || self.iv.lo > 0 || self.iv.hi < 0 {
+            if self.nonzero || self.lsb_one || self.iv.lo > 0 || self.iv.hi < 0 {
                 *self = Self::BOTTOM;
                 return;
             }
             self.iv = Interval { lo: 0, hi: 0 };
+            self.lsb_zero = true;
             return;
         }
         if self.ptr == PtrNullness::NonNull {
@@ -235,6 +259,8 @@ impl AbstractVal {
             },
             nonzero: self.nonzero && other.nonzero,
             ptr: self.ptr.join(other.ptr),
+            lsb_one: self.lsb_one && other.lsb_one,
+            lsb_zero: self.lsb_zero && other.lsb_zero,
         };
         r.reduce();
         r
@@ -254,6 +280,8 @@ impl AbstractVal {
             },
             nonzero: self.nonzero && next.nonzero,
             ptr: self.ptr.join(next.ptr),
+            lsb_one: self.lsb_one && next.lsb_one,
+            lsb_zero: self.lsb_zero && next.lsb_zero,
         };
         r.reduce();
         r
@@ -956,6 +984,8 @@ pub struct V2RelationalSummaries {
     pub const_arrays: FxHashMap<(String, String), Vec<i64>>,
     /// Constant arrays satisfying `0 <= T[i] < 31 && (i >> T[i]) >= 1` for all `i >= 1`.
     pub log2_tables: FxHashSet<(String, String)>,
+    /// Struct fields used directly as boolean branch/select conditions (never assumed always-true `[1, 1]` from legacy summaries).
+    pub branched_fields: FxHashSet<String>,
 }
 
 /// Result of V2 abstract interpretation on a single function.
@@ -995,12 +1025,18 @@ fn eval_binop(op: u8, a: AbstractVal, b: AbstractVal, is_unsigned: bool) -> Abst
         x if x == SsaOp::Add as u8 => {
             let lo = a.iv.lo.saturating_add(b.iv.lo).clamp(MIN_B, MAX_B);
             let hi = a.iv.hi.saturating_add(b.iv.hi).clamp(MIN_B, MAX_B);
-            AbstractVal::from_interval(lo, hi)
+            let mut r = AbstractVal::from_interval(lo, hi);
+            r.lsb_one = r.lsb_one || (a.lsb_one && b.lsb_zero) || (a.lsb_zero && b.lsb_one);
+            r.lsb_zero = r.lsb_zero || (a.lsb_one && b.lsb_one) || (a.lsb_zero && b.lsb_zero);
+            r
         }
         x if x == SsaOp::Sub as u8 => {
             let lo = a.iv.lo.saturating_sub(b.iv.hi).clamp(MIN_B, MAX_B);
             let hi = a.iv.hi.saturating_sub(b.iv.lo).clamp(MIN_B, MAX_B);
-            AbstractVal::from_interval(lo, hi)
+            let mut r = AbstractVal::from_interval(lo, hi);
+            r.lsb_one = r.lsb_one || (a.lsb_one && b.lsb_zero) || (a.lsb_zero && b.lsb_one);
+            r.lsb_zero = r.lsb_zero || (a.lsb_one && b.lsb_one) || (a.lsb_zero && b.lsb_zero);
+            r
         }
         x if x == SsaOp::Mul as u8 => {
             let p1 = a.iv.lo.saturating_mul(b.iv.lo);
@@ -1013,6 +1049,8 @@ fn eval_binop(op: u8, a: AbstractVal, b: AbstractVal, is_unsigned: bool) -> Abst
             if a.is_proven_nonzero() && b.is_proven_nonzero() {
                 r.nonzero = true;
             }
+            r.lsb_one = r.lsb_one || (a.lsb_one && b.lsb_one);
+            r.lsb_zero = r.lsb_zero || a.lsb_zero || b.lsb_zero;
             r
         }
         x if x == SsaOp::Div as u8 => {
@@ -1054,10 +1092,12 @@ fn eval_binop(op: u8, a: AbstractVal, b: AbstractVal, is_unsigned: bool) -> Abst
             if a.is_proven_nonzero() || b.is_proven_nonzero() {
                 r.nonzero = true;
             }
+            r.lsb_one = r.lsb_one || a.lsb_one || b.lsb_one;
+            r.lsb_zero = r.lsb_zero || (a.lsb_zero && b.lsb_zero);
             r
         }
         x if x == SsaOp::BitAnd as u8 => {
-            if b.iv.lo >= 0 && b.iv.hi >= 0 {
+            let mut r = if b.iv.lo >= 0 && b.iv.hi >= 0 {
                 AbstractVal::from_interval(0, b.iv.hi)
             } else if a.iv.lo >= 0 && a.iv.hi >= 0 {
                 AbstractVal::from_interval(0, a.iv.hi)
@@ -1065,10 +1105,13 @@ fn eval_binop(op: u8, a: AbstractVal, b: AbstractVal, is_unsigned: bool) -> Abst
                 AbstractVal::unsigned_top()
             } else {
                 AbstractVal::TOP
-            }
+            };
+            r.lsb_one = r.lsb_one || (a.lsb_one && b.lsb_one);
+            r.lsb_zero = r.lsb_zero || a.lsb_zero || b.lsb_zero;
+            r
         }
         x if x == SsaOp::Shl as u8 => {
-            if a.iv.lo == a.iv.hi && b.iv.lo == b.iv.hi && (0..62).contains(&b.iv.lo) {
+            let mut r = if a.iv.lo == a.iv.hi && b.iv.lo == b.iv.hi && (0..62).contains(&b.iv.lo) {
                 AbstractVal::from_const(a.iv.lo.wrapping_shl(b.iv.lo as u32))
             } else if a.iv.lo >= 1 && b.iv.lo >= 0 && (b.iv.hi <= 62 || is_unsigned) {
                 let lo = a.iv.lo.saturating_mul(1i64 << (b.iv.lo.clamp(0, 30) as u32)).clamp(1, MAX_B);
@@ -1079,7 +1122,11 @@ fn eval_binop(op: u8, a: AbstractVal, b: AbstractVal, is_unsigned: bool) -> Abst
                 AbstractVal::unsigned_top()
             } else {
                 AbstractVal::TOP
+            };
+            if b.iv.lo >= 1 {
+                r.lsb_zero = true;
             }
+            r
         }
         x if x == SsaOp::Shr as u8 => {
             if a.iv.lo >= 0 && b.iv.lo >= 0 && b.iv.hi <= 62 {
@@ -2305,7 +2352,12 @@ fn step_block(
                                 }
                             }
                             if let Some(sums) = summaries {
-                                if !sym.is_empty() && sums.nonzero_invariants.contains(sym) {
+                                let is_branched_f = rel_summaries.branched_fields.contains(sym)
+                                    || sym.rsplit_once("::").is_some_and(|(_, suf)| rel_summaries.branched_fields.contains(suf));
+                                if !sym.is_empty()
+                                    && !is_branched_f
+                                    && sums.nonzero_invariants.contains(sym)
+                                {
                                     base.nonzero = true;
                                     base.reduce();
                                 }
@@ -2659,6 +2711,13 @@ fn step_block(
                                 };
                                 if v.iv.lo >= 0 && v.iv.hi <= max_dst {
                                     v.reduce();
+                                } else if v.lsb_one {
+                                    // Odd values (LSB == 1, e.g. `2*x + 1` or `x | 1`) remain odd and strictly non-zero under any narrowing cast (dst_bits >= 1).
+                                    v.nonzero = true;
+                                    v.ptr = PtrNullness::NonNull;
+                                    v.iv.lo = 1;
+                                    v.iv.hi = max_dst.min(MAX_B);
+                                    v.reduce();
                                 } else {
                                     v.nonzero = false;
                                     v.ptr = PtrNullness::Top;
@@ -2686,6 +2745,12 @@ fn step_block(
                                     (1i64 << (dst_bits - 1)) - 1
                                 };
                                 if v.iv.lo >= min_dst && v.iv.hi <= max_dst {
+                                    v.reduce();
+                                } else if v.lsb_one {
+                                    v.nonzero = true;
+                                    v.ptr = PtrNullness::NonNull;
+                                    v.iv.lo = min_dst.max(MIN_B);
+                                    v.iv.hi = max_dst.min(MAX_B);
                                     v.reduce();
                                 } else {
                                     v.nonzero = false;
@@ -4535,10 +4600,11 @@ pub fn compute_v2_relational_summaries(
 ) -> V2RelationalSummaries {
     let mut rel = V2RelationalSummaries::default();
 
-    // --- Step 1: Collect defined functions, direct FieldStore mods, and direct call edges ---
+    // --- Step 1: Collect defined functions, direct FieldStore mods, direct call edges, and branched boolean fields ---
     let mut defined_fns: FxHashSet<String> = FxHashSet::default();
     let mut direct_mods: FxHashMap<String, Option<FxHashSet<String>>> = FxHashMap::default();
     let mut direct_callees: FxHashMap<String, FxHashSet<String>> = FxHashMap::default();
+    let mut branched_fields: FxHashSet<String> = FxHashSet::default();
 
     for shard in shards {
         if !shard.init_bindings.is_empty() {
@@ -4603,6 +4669,42 @@ pub fn compute_v2_relational_summaries(
         }
         if shard.ssa_blocks.is_empty() {
             continue;
+        }
+        // Track struct fields used directly as boolean branch/select conditions (so exact `[1, 1]` flag writes
+        // on zero-initialized or caller-provided structs never unsafely prune the `false` branch).
+        {
+            let mut val_to_field: FxHashMap<u32, String> = FxHashMap::default();
+            for inst in &shard.ssa_insts {
+                if inst.op == SsaOp::FieldLoad as u8 && inst.dst_val != SYM_NONE && inst.sym_id != SYM_NONE {
+                    let fs = shard.symbol_str(inst.sym_id);
+                    if !fs.is_empty() {
+                        val_to_field.insert(inst.dst_val, fs.to_string());
+                    }
+                } else if (inst.op == SsaOp::Copy as u8 || inst.op == SsaOp::LogNot as u8)
+                    && inst.dst_val != SYM_NONE
+                    && inst.src1_val != SYM_NONE
+                {
+                    if let Some(fs) = val_to_field.get(&inst.src1_val).cloned() {
+                        val_to_field.insert(inst.dst_val, fs);
+                    }
+                } else if inst.op == SsaOp::Select as u8 && inst.sym_id != SYM_NONE {
+                    if let Some(fs) = val_to_field.get(&inst.sym_id) {
+                        branched_fields.insert(fs.clone());
+                        if let Some((_, suf)) = fs.rsplit_once("::") {
+                            branched_fields.insert(suf.to_string());
+                        }
+                    }
+                } else if (inst.op == SsaOp::Branch as u8 || inst.op == SsaOp::Switch as u8)
+                    && inst.src1_val != SYM_NONE
+                {
+                    if let Some(fs) = val_to_field.get(&inst.src1_val) {
+                        branched_fields.insert(fs.clone());
+                        if let Some((_, suf)) = fs.rsplit_once("::") {
+                            branched_fields.insert(suf.to_string());
+                        }
+                    }
+                }
+            }
         }
         let mut fn_blocks: FxHashMap<u32, Vec<&SsaBlockMeta>> = FxHashMap::default();
         for b in &shard.ssa_blocks {
@@ -4791,6 +4893,8 @@ pub fn compute_v2_relational_summaries(
         }
     }
 
+    rel.branched_fields = branched_fields.clone();
+
     // --- Step 2: 8-pass Bottom-Up + 2-hop Top-Down Relational Summary Propagation ---
     let mut global_field_writes: FxHashMap<String, AbstractVal> = FxHashMap::default();
     let mut global_call_args: FxHashMap<(String, u16), AbstractVal> = FxHashMap::default();
@@ -4878,6 +4982,7 @@ pub fn compute_v2_relational_summaries(
                     }
                 }
 
+                let mut fn_field_writes: FxHashMap<String, AbstractVal> = FxHashMap::default();
                 let (fv_sum, ret_states) = analyze_function_ssa_with_collector(
                     shard,
                     fn_id,
@@ -4888,8 +4993,40 @@ pub fn compute_v2_relational_summaries(
                     Some(&mut cfa),
                     if collect_topdown { Some(&mut tu_call_args) } else { None },
                     if collect_topdown { Some(&mut tu_call_arg_fields) } else { None },
-                    if collect_topdown { Some(&mut global_field_writes) } else { None },
+                    if collect_topdown { Some(&mut fn_field_writes) } else { None },
                 );
+                if collect_topdown && !fn_field_writes.is_empty() {
+                    let lower_fn = raw_fn_name.to_ascii_lowercase();
+                    let is_teardown_name = raw_fn_name.starts_with('~')
+                        || lower_fn.contains("free")
+                        || lower_fn.contains("destroy")
+                        || lower_fn.contains("cleanup")
+                        || lower_fn.contains("deinit")
+                        || lower_fn.contains("dispose")
+                        || lower_fn.contains("teardown");
+                    let has_free_call = is_teardown_name && blocks.iter().any(|b| {
+                        let st = b.inst_start as usize;
+                        let en = (st + b.inst_count as usize).min(shard.ssa_insts.len());
+                        shard.ssa_insts[st..en].iter().any(|i| {
+                            if i.op == SsaOp::Call as u8 && i.sym_id != SYM_NONE {
+                                let cn = shard.symbol_str(i.sym_id).to_ascii_lowercase();
+                                cn == "free" || cn.contains("free") || cn.contains("delete") || cn.contains("dealloc")
+                            } else {
+                                false
+                            }
+                        })
+                    });
+                    for (fkey, fval) in fn_field_writes {
+                        if has_free_call && fval.is_proven_zero() {
+                            // Teardown zero-clear right after freeing a sibling buffer should not poison live-object invariants.
+                            continue;
+                        }
+                        global_field_writes
+                            .entry(fkey)
+                            .and_modify(|cur| *cur = cur.join(fval))
+                            .or_insert(fval);
+                    }
+                }
                 rel.analyzed_fns.insert(fn_name.to_string());
                 if fv_sum.all_exits_unreachable {
                     if rel.v2_noreturn_fns.insert(fn_name.to_string()) {
@@ -5156,14 +5293,24 @@ pub fn compute_v2_relational_summaries(
                 }
             }
         }
+        if pass >= 2 {
+            rel.field_invariants.clear();
+            for (fkey, &fval) in &global_field_writes {
+                let is_bool_flag_one = fval.iv.lo == 1
+                    && fval.iv.hi == 1
+                    && (branched_fields.contains(fkey)
+                        || fkey.rsplit_once("::").is_some_and(|(_, suf)| branched_fields.contains(suf)));
+                if !is_bool_flag_one
+                    && !fval.is_bottom()
+                    && fval != AbstractVal::TOP
+                    && (fval.is_proven_nonzero() || fval.is_proven_nonnull())
+                {
+                    rel.field_invariants.insert(fkey.clone(), fval);
+                }
+            }
+        }
         if pass == 1 && !pass_changed {
             // Still run pass 2 & 3 to collect 2-hop top-down static/whole-prog param vals
-        }
-    }
-
-    for (fkey, fval) in global_field_writes {
-        if !fval.is_bottom() && fval != AbstractVal::TOP && (fval.is_proven_nonzero() || fval.is_proven_nonnull()) {
-            rel.field_invariants.insert(fkey, fval);
         }
     }
 

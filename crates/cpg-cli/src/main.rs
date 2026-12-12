@@ -503,9 +503,29 @@ fn main() -> Result<()> {
                 }
             };
             push_inc(project_dir.clone());
-            if let Some(par) = project_dir.parent() {
-                push_inc(par.join("include"));
-                push_inc(par.to_path_buf());
+            {
+                let mut cur_anc = project_dir.parent();
+                let mut steps = 0usize;
+                while let Some(anc) = cur_anc {
+                    if steps >= 4 {
+                        break;
+                    }
+                    push_inc(anc.join("include"));
+                    push_inc(anc.join("inc"));
+                    if steps == 0 {
+                        push_inc(anc.to_path_buf());
+                    }
+                    let is_repo_root = anc.join(".git").exists()
+                        || anc.join("meson.build").exists()
+                        || anc.join("configure.ac").exists()
+                        || anc.join("Cargo.toml").exists();
+                    if is_repo_root {
+                        push_inc(anc.to_path_buf());
+                        break;
+                    }
+                    cur_anc = anc.parent();
+                    steps += 1;
+                }
             }
             for sub in ["include", "src", "lib", "inc", "port", "db", "util", "core", "deps"] {
                 push_inc(project_dir.join(sub));
