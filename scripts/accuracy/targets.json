@@ -1,0 +1,186 @@
+[
+  {
+    "name": "cJSON",
+    "repo": "DaveGamble/cJSON",
+    "sha": "acc76239bee01d8e9c858ae2cab296704e52d916",
+    "lang": "C",
+    "suite": "fixed",
+    "sha256": "88be7eb146a320e255212cf1ec77e393846979ce1d2579917c5ae87c2d4ce3dd"
+  },
+  {
+    "name": "zlib",
+    "repo": "madler/zlib",
+    "sha": "51b7f2abdade71cd9bb0e7a373ef2610ec6f9daf",
+    "lang": "C",
+    "suite": "fixed",
+    "sha256": "d9e270d46252734aa49770fbc544125391617956266f220bd63216c834f3a522"
+  },
+  {
+    "name": "tinyxml2",
+    "repo": "leethomason/tinyxml2",
+    "sha": "321ea883b7190d4e85cae5512a12e5eaa8f8731f",
+    "lang": "C++",
+    "suite": "fixed",
+    "sha256": "d5ae097578717b42b4f05f2c6b2d09f473a1c30d1552ca4e2dcb4eab5b34de84"
+  },
+  {
+    "name": "parson",
+    "repo": "kgabis/parson",
+    "sha": "ec53fb6528b45811df9db0db22cab96a94a96a11",
+    "lang": "C",
+    "suite": "oss",
+    "sha256": "9ca55b19539a019dd86234543a965be4533be600a8d2539d0046322888df4a41"
+  },
+  {
+    "name": "picohttpparser",
+    "repo": "h2o/picohttpparser",
+    "sha": "dd573d8fa9264c646a400e96ce9f07dea6f156e4",
+    "lang": "C",
+    "suite": "oss",
+    "sha256": "242e0de712cbaf326a507028101916ab8310b34fd4eef112339c71fcbb02a753"
+  },
+  {
+    "name": "http-parser",
+    "repo": "nodejs/http-parser",
+    "sha": "ec8b5ee63f0e51191ea43bb0c6eac7bfbff3141d",
+    "lang": "C",
+    "suite": "oss",
+    "sha256": "765a21444322ea2476ca1e3cfeb74d280eeb37f4713cf52d2bf398dabf6e4128"
+  },
+  {
+    "name": "xxHash",
+    "repo": "Cyan4973/xxHash",
+    "sha": "2ec67caeb18ec15ae60c0853174331089acddfc0",
+    "lang": "C",
+    "suite": "oss",
+    "sha256": "3af288291460ab006ed582312d3fd8e140fadc08a538c97bc1917c49a46bb935"
+  },
+  {
+    "name": "BLAKE3",
+    "repo": "BLAKE3-team/BLAKE3",
+    "sha": "3d2992d47ca48a023da9f20dd458d1dadc3ab895",
+    "lang": "C",
+    "suite": "oss",
+    "sha256": "969b47fbfc84810c94626107b503327f2cb7a8c287cc8155947f47185a18a1f6"
+  },
+  {
+    "name": "tiny-AES-c",
+    "repo": "kokke/tiny-AES-c",
+    "sha": "23856752fbd139da0b8ca6e471a13d5bcc99a08d",
+    "lang": "C",
+    "suite": "oss",
+    "sha256": "b91c219c4ff2dd4f24750130c27045e264b52d763d3b5b2cd24230334176f820"
+  },
+  {
+    "name": "btree.c",
+    "repo": "tidwall/btree.c",
+    "sha": "48634e841e32c7c1e91d5319002bab4f5f8842f0",
+    "lang": "C",
+    "suite": "oss",
+    "sha256": "dca6686486d43b8d6afd1dbac1e504cd4de1aaf7539586967310f140150d24b6"
+  },
+  {
+    "name": "mjson",
+    "repo": "cesanta/mjson",
+    "sha": "696969cd0d35399cc66075f5ec7a96e23ba4a89b",
+    "lang": "C",
+    "suite": "oss",
+    "sha256": "186b32cba872503bc169a1a5799bd76c18c393d87ffb2ae8fe4444af3d49b2dd"
+  },
+  {
+    "name": "miniz",
+    "repo": "richgel999/miniz",
+    "sha": "347653fb1b4dec254f71cebe3b6ca40fdaeab458",
+    "lang": "C",
+    "suite": "oss",
+    "sha256": "45fe36d36244c62db1f4aa66d360f5d2e6dae49873d357883a3f680b46eb1e22"
+  },
+  {
+    "name": "libtommath",
+    "repo": "libtom/libtommath",
+    "sha": "22583d92fb77554456576fe4284f5262bfc9a8ef",
+    "lang": "C",
+    "suite": "oss",
+    "sha256": "33bbb99c962cb032a7ba9870c2b24e4c88249d8aba54a36d9f4384086e628675"
+  },
+  {
+    "name": "snappy",
+    "repo": "google/snappy",
+    "sha": "946606459314e55d029c85f9a8c46f8809467f0f",
+    "lang": "C++",
+    "suite": "oss",
+    "sha256": "78767c8f8d9ac0eb26a7ab04ed33ed9b33b9de7f80434bc66d4792fb55c83cb8"
+  },
+  {
+    "name": "fmt",
+    "repo": "fmtlib/fmt",
+    "sha": "146888b730afcff6b6f8411e8e0e0d65917b7a81",
+    "lang": "C++",
+    "suite": "oss",
+    "sha256": "40347d8be0ca8e0b21b91af8d4d91bed7d425e2b696ec7db2feb999aab25f9a0"
+  },
+  {
+    "name": "nlohmann_json",
+    "repo": "nlohmann/json",
+    "sha": "f34c246038fae9e95b944246c01d9e7c0444cfe3",
+    "lang": "C++",
+    "suite": "oss",
+    "sha256": "2d468307246f38cdc080c9703ffe33571f0a183df8a25ad2d0646d44da4abfad"
+  },
+  {
+    "name": "rapidjson",
+    "repo": "Tencent/rapidjson",
+    "sha": "297637bc0a0f00dc504dbc1a47ebdaa577f8ae19",
+    "lang": "C++",
+    "suite": "oss",
+    "sha256": "104f57d1512da80740a3eca7d7b2acee7f749d79dbf15328ad1869c5c962011b"
+  },
+  {
+    "name": "doctest",
+    "repo": "doctest/doctest",
+    "sha": "d44d4f6e66232d716af82f00a063759e9d0e50d6",
+    "lang": "C++",
+    "suite": "oss",
+    "sha256": "5c3682e391ce01c16d9b1e2b3d890366a7a10e35d32fa94d8443b21cdbde94c7"
+  },
+  {
+    "name": "CLI11",
+    "repo": "CLIUtils/CLI11",
+    "sha": "e0081476ab5ce61a4efc2d8e7f3196a9cb3f137f",
+    "lang": "C++",
+    "suite": "oss",
+    "sha256": "123c11c147b8e24856ffd6538329e32aab3304908417821407f2d80b195143b5"
+  },
+  {
+    "name": "cpp-httplib",
+    "repo": "yhirose/cpp-httplib",
+    "sha": "f3bee2fae26e8528d760b3fc005d753d68275001",
+    "lang": "C++",
+    "suite": "oss",
+    "sha256": "1e0f2b243d1ce3cb5e79a00247b07c58633105dd5b9b3fcfab3784ebcb1927be"
+  },
+  {
+    "name": "argparse",
+    "repo": "p-ranav/argparse",
+    "sha": "7d093f8e1201db2dded2eee94de77665698ee9dc",
+    "lang": "C++",
+    "suite": "oss",
+    "sha256": "7df3c3e771e2d7f531efd9e618881bde9561746aaf2f9ec42310129d0d086840"
+  },
+  {
+    "name": "simpleini",
+    "repo": "brofield/simpleini",
+    "sha": "2b09bcb4fe08e8677b023f31bed1259ee076ee05",
+    "lang": "C++",
+    "suite": "oss",
+    "sha256": "8926d63d783ec883dd62b08278ba8058e2f712808aad9438dc4c8d15d5774e50"
+  },
+  {
+    "name": "box2d",
+    "repo": "erincatto/box2d",
+    "sha": "9ebbbcd960ad424e03e5de6e66a40764c16f51bc",
+    "lang": "C++",
+    "suite": "oss",
+    "sha256": "03d4e5466e89bea30b0dcf1efa40a7c19ef527c1d8b55192bba6f7112b9b9ffe"
+  }
+]
