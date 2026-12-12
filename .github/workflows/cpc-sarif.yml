@@ -21,18 +21,55 @@ jobs:
       - name: Install Clang, LLVM, and Z3 SMT solver
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang llvm-dev libclang-dev cmake ninja-build z3
+          sudo apt-get install -y clang llvm-dev libclang-dev libz3-dev z3
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Build cpg-clang-extract and cpg-cli (release)
+      - name: Build cpg-clang-extract and verify extractor binary
         run: |
-          make -C tools/cpg-clang-extract || cmake -S tools/cpg-clang-extract -B tools/cpg-clang-extract/build -G Ninja && cmake --build tools/cpg-clang-extract/build
-          cargo build --release -p cpg-cli
+          bash ./tools/cpg-clang-extract/build.sh
+          test -x tools/cpg-clang-extract/cpg-clang-extract
+          ls -lh tools/cpg-clang-extract/cpg-clang-extract
+          z3 --version || echo "WARNING: z3 CLI not found"
 
-      - name: Run V2 Workspace Regression Suite
-        run: ./scripts/run_v2_regression.sh
+      - name: Build cpg-cli (release, locked)
+        run: |
+          cargo build --release --locked -p cpg-cli
+
+      - name: Run V2 Workspace Regression Suite (locked)
+        env:
+          CPG_CLANG_EXTRACT: ${{ github.workspace }}/tools/cpg-clang-extract/cpg-clang-extract
+        run: |
+          cargo test --workspace --locked --no-fail-fast
+
+      - name: Smoke-test CLI and verify SARIF 2.1.0 generation
+        env:
+          CPG_CLANG_EXTRACT: ${{ github.workspace }}/tools/cpg-clang-extract/cpg-clang-extract
+        run: |
+          mkdir -p /tmp/cpc-smoke-src cpc-smoke-out
+          cat << 'EOF' > /tmp/cpc-smoke-src/smoke.c
+          int div_bug(int x) { return 100 / 0; }
+          int div_safe(int x, int d) { if (d == 0) return 0; return x / d; }
+          EOF
+          ./target/release/cpg-cli /tmp/cpc-smoke-src --out cpc-smoke-out --profile all
+          test -s cpc-smoke-out/findings.sarif
+          python3 - << 'PY'
+          import json
+          with open("cpc-smoke-out/findings.sarif") as f:
+              sarif = json.load(f)
+          assert sarif.get("version") == "2.1.0", f"bad version: {sarif.get('version')}"
+          results = sarif["runs"][0]["results"]
+          rules = [r.get("ruleId") for r in results]
+          assert "CWE-369-DIV-ZERO" in rules, f"expected CWE-369-DIV-ZERO in {rules}"
+          print(f"SARIF verified: version=2.1.0, results={len(results)}, rules={rules}")
+          PY
+
+      - name: Upload Smoke SARIF artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cpc-smoke-sarif
+          path: cpc-smoke-out/findings.sarif
 
       - name: Analyze Target C/C++ Codebase (SARIF 2.1.0)
         if: ${{ vars.CPC_TARGET_DIR != '' }}
@@ -44,8 +81,16 @@ jobs:
             --profile bug-only \
             --exclude-tests
 
+      - name: Upload Target SARIF artifact
+        if: ${{ vars.CPC_TARGET_DIR != '' && always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: cpc-target-sarif
+          path: cpc-out/findings.sarif
+
       - name: Upload SARIF to GitHub Code Scanning
         if: ${{ vars.CPC_TARGET_DIR != '' && always() }}
+        continue-on-error: true
         uses: github/codeql-action/upload-sarif@v3
         with:
           sarif_file: cpc-out/findings.sarif

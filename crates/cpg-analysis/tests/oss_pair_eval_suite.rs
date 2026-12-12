@@ -394,6 +394,157 @@ int write_pkt(int idx) {
             expect_bug: false,
             expected_msg_substr: None,
         },
+        // --- 8. Realistic zstd cover.c + fastcover.c (struct-copy + callback + multi-TU) ---
+        OssPair {
+            id: "zstd_cover_real_pattern_safe",
+            rule: "CWE-369-DIV-ZERO",
+            files: &[
+                (
+                    "cover.c",
+                    r#"
+typedef struct { unsigned d; unsigned k; } ZDICT_cover_params_t;
+typedef struct { ZDICT_cover_params_t parameters; unsigned maxDictSize; } COVER_tryParameters_data_t;
+void POOL_add(void* pool, void (*fn)(void*), void* opaque);
+
+int COVER_checkParameters(ZDICT_cover_params_t parameters, unsigned maxDictSize) {
+    if (parameters.d == 0 || parameters.k == 0) return 0;
+    if (parameters.d > parameters.k) return 0;
+    if (maxDictSize < parameters.k) return 0;
+    return 1;
+}
+unsigned COVER_computeEpochs(unsigned maxDictSize, unsigned nbDmers, unsigned k, unsigned passes) {
+    return maxDictSize / k;
+}
+static void COVER_tryParameters(void* opaque) {
+    COVER_tryParameters_data_t* const data = (COVER_tryParameters_data_t*)opaque;
+    const ZDICT_cover_params_t parameters = data->parameters;
+    (void)COVER_computeEpochs(data->maxDictSize, 1024, parameters.k, 4);
+}
+unsigned ZDICT_trainFromBuffer_cover(ZDICT_cover_params_t parameters, unsigned maxDictSize, void* pool) {
+    COVER_tryParameters_data_t data;
+    if (!COVER_checkParameters(parameters, maxDictSize)) return 0;
+    data.parameters = parameters;
+    data.maxDictSize = maxDictSize;
+    POOL_add(pool, &COVER_tryParameters, &data);
+    return 1;
+}
+"#,
+                ),
+                (
+                    "fastcover.c",
+                    r#"
+typedef struct { unsigned d; unsigned k; } ZDICT_fastCover_params_t;
+unsigned COVER_computeEpochs(unsigned maxDictSize, unsigned nbDmers, unsigned k, unsigned passes);
+int FASTCOVER_checkParameters(ZDICT_fastCover_params_t parameters, unsigned maxDictSize) {
+    if (parameters.d == 0 || parameters.k == 0) return 0;
+    if (maxDictSize < parameters.k) return 0;
+    return 1;
+}
+unsigned ZDICT_trainFromBuffer_fastCover(ZDICT_fastCover_params_t parameters, unsigned maxDictSize) {
+    if (!FASTCOVER_checkParameters(parameters, maxDictSize)) return 0;
+    return COVER_computeEpochs(maxDictSize, 512, parameters.k, 4);
+}
+"#,
+                ),
+            ],
+            expect_bug: false,
+            expected_msg_substr: None,
+        },
+        // --- 9. Realistic zstd fse_compress.c caller-bounded narrowing cast ---
+        OssPair {
+            id: "zstd_fse_caller_bounded_safe",
+            rule: "CWE-369-DIV-ZERO",
+            files: &[
+                (
+                    "fse_compress.c",
+                    r#"
+typedef unsigned int U32;
+unsigned FSE_normalizeCount(unsigned long long total, unsigned count) {
+    if (total == 0) return 0;
+    return count / (U32)total;
+}
+"#,
+                ),
+                (
+                    "zstd_compress.c",
+                    r#"
+unsigned FSE_normalizeCount(unsigned long long total, unsigned count);
+unsigned ZSTD_compressBlock(unsigned long long srcSize, unsigned count) {
+    if (srcSize > 131072ULL) return 0;
+    return FSE_normalizeCount(srcSize, count);
+}
+"#,
+                ),
+            ],
+            expect_bug: false,
+            expected_msg_substr: None,
+        },
+        OssPair {
+            id: "zstd_fse_caller_unbounded_warn",
+            rule: "CWE-369-DIV-ZERO",
+            files: &[
+                (
+                    "fse_compress.c",
+                    r#"
+typedef unsigned int U32;
+unsigned FSE_normalizeCount(unsigned long long total, unsigned count) {
+    if (total == 0) return 0;
+    return count / (U32)total;
+}
+"#,
+                ),
+                (
+                    "zstd_compress.c",
+                    r#"
+unsigned FSE_normalizeCount(unsigned long long total, unsigned count);
+unsigned ZSTD_compressBlock_unbounded(unsigned long long srcSize, unsigned count) {
+    return FSE_normalizeCount(srcSize, count);
+}
+"#,
+                ),
+            ],
+            expect_bug: true,
+            expected_msg_substr: Some("caller/local upper bound <= 4294967295 not proven"),
+        },
+        // --- 10. Independent OSS patterns: redis/nginx/curl-style UAF & NullDeref ---
+        OssPair {
+            id: "oss_indep_uaf_pre_dangling",
+            rule: "CWE-416-UAF",
+            files: &[(
+                "req.c",
+                r#"
+#include <stdlib.h>
+struct req { int status; };
+int finish_req(struct req* r, int abort_flag) {
+    if (abort_flag) free(r);
+    return r->status;
+}
+"#,
+            )],
+            expect_bug: true,
+            expected_msg_substr: None,
+        },
+        OssPair {
+            id: "oss_indep_uaf_post_early_return",
+            rule: "CWE-416-UAF",
+            files: &[(
+                "req.c",
+                r#"
+#include <stdlib.h>
+struct req { int status; };
+int finish_req(struct req* r, int abort_flag) {
+    if (!r) return -1;
+    if (abort_flag) {
+        free(r);
+        return -1;
+    }
+    return r->status;
+}
+"#,
+            )],
+            expect_bug: false,
+            expected_msg_substr: None,
+        },
     ];
 
     // [rule] -> (tp, fp, fn, tn)
@@ -454,5 +605,99 @@ int write_pkt(int idx) {
         failures.is_empty(),
         "OSS paired evaluation failures:\n{}",
         failures.join("\n")
+    );
+}
+
+#[test]
+fn libuv_sentinel_indirect_call_pruning_100_precision() {
+    use cpg_analysis::{link_whole_program, solve_andersen_points_to, AnalysisConfig};
+    use cpg_core::EdgeLayer;
+
+    let dir = std::env::temp_dir().join(format!("cpg_libuv_sentinel_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("mkdir");
+
+    let clang_bin = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tools/cpg-clang-extract/cpg-clang-extract");
+    let extractor = ClangNativeExtractor::new(&clang_bin);
+
+    let fpath = dir.join("threadpool.c");
+    std::fs::write(
+        &fpath,
+        r#"
+void abort(void);
+struct uv__work {
+    void (*work)(struct uv__work* w);
+    void (*done)(struct uv__work* w, int status);
+};
+static void uv__cancelled(struct uv__work* w) {
+    abort();
+}
+static void uv__fs_work(struct uv__work* w) {
+    (void)w;
+}
+static void uv__fs_done(struct uv__work* w, int status) {
+    (void)w; (void)status;
+}
+void uv__work_submit(struct uv__work* w) {
+    w->work = uv__fs_work;
+    w->done = uv__fs_done;
+}
+void uv__work_cancel(struct uv__work* w) {
+    w->work = uv__cancelled;
+}
+void worker(struct uv__work* w) {
+    w->work(w);
+}
+void uv__work_done(struct uv__work* w) {
+    int err = (w->work == uv__cancelled) ? -125 : 0;
+    w->done(w, err);
+}
+"#,
+    )
+    .expect("write");
+
+    let cmd = CompileCommand {
+        directory: dir.clone(),
+        file: fpath.clone(),
+        arguments: vec!["clang".into(), fpath.to_string_lossy().into_owned()],
+    };
+    let shard = extractor.extract(&cmd, 0).expect("clang extract");
+    let shards = vec![shard];
+    let cfg = AnalysisConfig::default();
+    let andersen = solve_andersen_points_to(&shards);
+    let linked = link_whole_program(&shards, &cfg, &andersen);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let s = &shards[0];
+    let mut work_targets = Vec::new();
+    let mut done_targets = Vec::new();
+    for ge in &linked.extra_edges {
+        if ge.layer_id == EdgeLayer::IndirectCall as u32 {
+            for &(src_id, dst_id) in &ge.edges {
+                let sname = s.symbol_str(s.node_sym[src_id as usize].0);
+                let dname = s.symbol_str(s.node_sym[dst_id as usize].0);
+                if sname == "work" || sname.ends_with("::work") {
+                    work_targets.push(dname.to_string());
+                } else if sname == "done" || sname.ends_with("::done") {
+                    done_targets.push(dname.to_string());
+                }
+            }
+        }
+    }
+    assert!(
+        work_targets.contains(&"uv__fs_work".to_string()),
+        "worker -> uv__fs_work must be preserved, got {:?}",
+        work_targets
+    );
+    assert!(
+        !work_targets.contains(&"uv__cancelled".to_string()),
+        "worker -> uv__cancelled sentinel edge must be pruned, got {:?}",
+        work_targets
+    );
+    assert!(
+        done_targets.contains(&"uv__fs_done".to_string()),
+        "uv__work_done -> uv__fs_done must be preserved, got {:?}",
+        done_targets
     );
 }

@@ -1895,6 +1895,22 @@ fn step_block(
                     let rhs_ek_for_diff = state.expr_keys.get(&inst.src2_val).cloned()
                         .or_else(|| state.origins.get(&inst.src2_val).and_then(origin_key));
                     state.set_var(sym, v);
+                    let rhs_field_prefix: Option<String> = match &rhs_orig_for_flag {
+                        Some(ValOrigin::Var(rv)) if rv != sym => Some(format!("{rv}::")),
+                        Some(ValOrigin::Field { base_var: Some(bv), field_key: fk }) => Some(format!("{bv}::{fk}::")),
+                        Some(ValOrigin::Field { base_var: None, field_key: fk }) => Some(format!("{fk}::")),
+                        _ => None,
+                    };
+                    if let Some(pref) = rhs_field_prefix {
+                        let copied: Vec<(String, AbstractVal)> = state
+                            .fields
+                            .iter()
+                            .filter_map(|(k, &fv)| k.strip_prefix(&pref).map(|sub| (format!("{sym}::{sub}"), fv)))
+                            .collect();
+                        for (nk, fv) in copied {
+                            state.fields.insert(nk, fv);
+                        }
+                    }
                     if let Some(ref ek) = rhs_ek_for_diff {
                         if ek != sym {
                             let mut to_add: Vec<(String, String, i64)> = Vec::new();
@@ -2140,6 +2156,8 @@ fn step_block(
                 let base_var = if inst.src1_val != SYM_NONE {
                     match state.origins.get(&inst.src1_val) {
                         Some(ValOrigin::Var(bv)) => Some(bv.clone()),
+                        Some(ValOrigin::Field { base_var: Some(bv), field_key: fk }) => Some(format!("{bv}::{fk}")),
+                        Some(ValOrigin::Field { base_var: None, field_key: fk }) => Some(fk.clone()),
                         _ => None,
                     }
                 } else {
@@ -2241,6 +2259,8 @@ fn step_block(
                 let base_var = if inst.src1_val != SYM_NONE {
                     match state.origins.get(&inst.src1_val) {
                         Some(ValOrigin::Var(bv)) => Some(bv.clone()),
+                        Some(ValOrigin::Field { base_var: Some(bv), field_key: fk }) => Some(format!("{bv}::{fk}")),
+                        Some(ValOrigin::Field { base_var: None, field_key: fk }) => Some(fk.clone()),
                         _ => None,
                     }
                 } else {
@@ -2273,6 +2293,22 @@ fn step_block(
                     if let Some(ValOrigin::MinOf(ubs)) = state.origins.get(&inst.src2_val).cloned() {
                         for ub in ubs {
                             state.add_diff(&fkey, &ub, 0);
+                        }
+                    }
+                    let rhs_field_prefix: Option<String> = match state.origins.get(&inst.src2_val) {
+                        Some(ValOrigin::Var(rv)) => Some(format!("{rv}::")),
+                        Some(ValOrigin::Field { base_var: Some(bv), field_key: fk }) => Some(format!("{bv}::{fk}::")),
+                        Some(ValOrigin::Field { base_var: None, field_key: fk }) => Some(format!("{fk}::")),
+                        _ => None,
+                    };
+                    if let Some(pref) = rhs_field_prefix {
+                        let copied: Vec<(String, AbstractVal)> = state
+                            .fields
+                            .iter()
+                            .filter_map(|(k, &fv)| k.strip_prefix(&pref).map(|sub| (format!("{fkey}::{sub}"), fv)))
+                            .collect();
+                        for (nk, fv) in copied {
+                            state.fields.insert(nk, fv);
                         }
                     }
                     state.fields.insert(fkey, rhs);
@@ -2499,9 +2535,13 @@ fn step_block(
                                     v.iv.lo = 0;
                                     v.iv.hi = max_dst.min(MAX_B);
                                     v.reduce();
+                                    let vlabel = state.origins.get(&inst.src1_val)
+                                        .and_then(origin_key)
+                                        .or_else(|| state.expr_keys.get(&inst.src1_val).cloned())
+                                        .unwrap_or_else(|| "expr".to_string());
                                     narrow_reason = Some(format!(
-                                        "narrowing cast {}->{} bit unsigned may truncate upper bits to zero; upper bound <= {} not proven",
-                                        src_bits, dst_bits, max_dst
+                                        "narrowing cast {}->{} bit unsigned on '{}' (proven [{}..{}]) may truncate upper bits to zero; caller/local upper bound <= {} not proven",
+                                        src_bits, dst_bits, vlabel, v.iv.lo, v.iv.hi, max_dst
                                     ));
                                 }
                             } else {
@@ -2523,9 +2563,13 @@ fn step_block(
                                     v.iv.lo = min_dst.max(MIN_B);
                                     v.iv.hi = max_dst.min(MAX_B);
                                     v.reduce();
+                                    let vlabel = state.origins.get(&inst.src1_val)
+                                        .and_then(origin_key)
+                                        .or_else(|| state.expr_keys.get(&inst.src1_val).cloned())
+                                        .unwrap_or_else(|| "expr".to_string());
                                     narrow_reason = Some(format!(
-                                        "narrowing cast {}->{} bit signed may truncate upper bits to zero; range [{}..{}] not proven",
-                                        src_bits, dst_bits, min_dst, max_dst
+                                        "narrowing cast {}->{} bit signed on '{}' (proven [{}..{}]) may truncate upper bits to zero; caller/local range [{}..{}] not proven",
+                                        src_bits, dst_bits, vlabel, v.iv.lo, v.iv.hi, min_dst, max_dst
                                     ));
                                 }
                             }
@@ -2762,6 +2806,20 @@ fn step_block(
                 let a = state.get_val(inst.src1_val);
                 let b = state.get_val(inst.src2_val);
                 let mut res = eval_binop(op, a, b, is_unsigned);
+                if x == SsaOp::Mul as u8 && !is_unsigned {
+                    let same_origin = inst.src1_val == inst.src2_val
+                        || matches!(
+                            (
+                                state.origins.get(&inst.src1_val).and_then(origin_key),
+                                state.origins.get(&inst.src2_val).and_then(origin_key),
+                            ),
+                            (Some(ka), Some(kb)) if ka == kb
+                        );
+                    if same_origin && res.iv.lo < 0 {
+                        res.iv.lo = 0;
+                        res.reduce();
+                    }
+                }
                 if x == SsaOp::Add as u8 || (x == SsaOp::BitOr as u8 && a.iv.lo >= 0 && b.iv.lo >= 0) {
                     if let (Some(ka), Some(kb)) = (
                         state.origins.get(&inst.src1_val).and_then(origin_key),
@@ -3099,6 +3157,24 @@ fn step_block(
                                         .entry((sym.to_string(), *aidx, fsuf.to_string()))
                                         .and_modify(|cur| *cur = cur.join(fv))
                                         .or_insert(fv);
+                                }
+                            }
+                        }
+                        // Callback-argument field forwarding (e.g. `POOL_add(pool, worker_cb, &data)`, `pthread_create(..., cb, &ctx)`)
+                        for (aidx, aval_id) in &arg_vals {
+                            if let Some(ValOrigin::Var(cb_fn)) = state.origins.get(aval_id) {
+                                if rel_summaries.analyzed_fns.contains(cb_fn) || rel_summaries.analyzed_fns.contains(&format!("{}::{cb_fn}", shard.tu_name)) {
+                                    if let Some((_, data_var)) = out_args.iter().find(|(ni, _)| *ni == aidx + 1) {
+                                        let prefix = format!("{data_var}::");
+                                        for (fk, &fv) in &state.fields {
+                                            if let Some(fsuf) = fk.strip_prefix(&prefix) {
+                                                fcollector
+                                                    .entry((cb_fn.clone(), 0, fsuf.to_string()))
+                                                    .and_modify(|cur| *cur = cur.join(fv))
+                                                    .or_insert(fv);
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -4831,7 +4907,14 @@ pub fn compute_v2_relational_summaries(
         }
         if pass >= 2 {
             for ((cname, aidx), aval) in &global_call_args {
-                if !aval.is_bottom() && *aval != AbstractVal::TOP && (aval.is_proven_nonzero() || aval.is_proven_nonnull()) {
+                if !aval.is_bottom()
+                    && *aval != AbstractVal::TOP
+                    && *aval != AbstractVal::unsigned_top()
+                    && (aval.iv.lo > MIN_B
+                        || aval.iv.hi < MAX_B
+                        || aval.is_proven_nonzero()
+                        || aval.is_proven_nonnull())
+                {
                     rel.whole_prog_param_vals.insert((cname.clone(), *aidx), *aval);
                 }
             }

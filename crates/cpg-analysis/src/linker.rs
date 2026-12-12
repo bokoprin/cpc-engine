@@ -866,6 +866,142 @@ pub fn link_whole_program(
         }
     }
 
+    // -------------------------------------------------------------------------
+    // Pass 2.6: Sentinel / Trap-Only Function-Pointer Tag Detection
+    // Functions whose body is purely a noreturn trap/abort stub (0 returns, only noreturn/abort calls,
+    // no normal calls or stores) AND whose address is compared via `==` / `!=` as a sentinel tag
+    // (e.g., `w->work == uv__cancelled`) are sentinel markers rather than callable callbacks.
+    // Exclude them from indirect call targets when non-sentinel valid targets exist.
+    let mut sentinel_fns: FxHashSet<u32> = FxHashSet::default();
+    {
+        use cpg_builder::{SsaFlags, SsaOp};
+        let is_trap_callee = |name: &str| -> bool {
+            let short = name.rsplit("::").next().unwrap_or(name);
+            matches!(
+                short,
+                "abort"
+                    | "__builtin_trap"
+                    | "exit"
+                    | "_exit"
+                    | "_Exit"
+                    | "quick_exit"
+                    | "thrd_exit"
+                    | "uv_fatal_error"
+                    | "__assert_fail"
+                    | "__assert_rtn"
+                    | "_wassert"
+            ) || short.ends_with("_abort")
+                || short.ends_with("_fatal")
+                || short.ends_with("_panic")
+                || short.ends_with("_die")
+        };
+
+        let mut trap_only_fns: FxHashSet<u32> = FxHashSet::default();
+        let mut sentinel_compared_fns: FxHashSet<u32> = FxHashSet::default();
+
+        for (t, s) in shards.iter().enumerate() {
+            let base = node_bases[t];
+            // (has_return, has_trap_call, has_normal_work)
+            let mut fn_flags: FxHashMap<u32, (bool, bool, bool)> = FxHashMap::default();
+            for &nid in fn_returns.keys() {
+                if nid >= base && nid < base + (s.node_kind.len() as u32) {
+                    if let Some(rets) = fn_returns.get(&nid) {
+                        if !rets.is_empty() {
+                            fn_flags.entry(nid).or_default().0 = true;
+                        }
+                    }
+                }
+            }
+            for &cs in &s.call_sites {
+                if cs.enclosing_fn == u32::MAX {
+                    continue;
+                }
+                let fgid = base + cs.enclosing_fn;
+                let entry = fn_flags.entry(fgid).or_default();
+                if cs.is_indirect != 0 {
+                    entry.2 = true;
+                } else {
+                    let cname = s.symbol_str(cs.callee_sym);
+                    if is_trap_callee(cname) {
+                        entry.1 = true;
+                    } else {
+                        entry.2 = true;
+                    }
+                }
+            }
+
+            let mut val_to_fn_addr: FxHashMap<(u32, u32), u32> = FxHashMap::default();
+            for inst in &s.ssa_insts {
+                let op = inst.op;
+                if inst.enclosing_fn != u32::MAX {
+                    let fgid = base + inst.enclosing_fn;
+                    let entry = fn_flags.entry(fgid).or_default();
+                    if op == SsaOp::Return as u8 {
+                        entry.0 = true;
+                    } else if op == SsaOp::FieldStore as u8 {
+                        entry.2 = true;
+                    } else if op == SsaOp::Call as u8 {
+                        let cname = if inst.sym_id != u32::MAX {
+                            s.symbol_str(inst.sym_id)
+                        } else {
+                            ""
+                        };
+                        if (inst.flags & SsaFlags::IS_NORETURN) != 0 || is_trap_callee(cname) {
+                            entry.1 = true;
+                        } else {
+                            entry.2 = true;
+                        }
+                    }
+                }
+
+                if op == SsaOp::AddrOf as u8 && inst.dst_val != u32::MAX && inst.sym_id != u32::MAX {
+                    let sym = strip_fn_ptr_expr(s.symbol_str(inst.sym_id));
+                    if let Some(tf) = resolve_fn(t, sym, None) {
+                        val_to_fn_addr.insert((inst.enclosing_fn, inst.dst_val), tf);
+                    }
+                } else if op == SsaOp::Copy as u8 && inst.dst_val != u32::MAX {
+                    if let Some(&tf) = val_to_fn_addr.get(&(inst.enclosing_fn, inst.src1_val)) {
+                        val_to_fn_addr.insert((inst.enclosing_fn, inst.dst_val), tf);
+                    }
+                } else if op == SsaOp::CmpEq as u8 || op == SsaOp::CmpNe as u8 {
+                    if let Some(&tf) = val_to_fn_addr.get(&(inst.enclosing_fn, inst.src1_val)) {
+                        sentinel_compared_fns.insert(tf);
+                    }
+                    if let Some(&tf) = val_to_fn_addr.get(&(inst.enclosing_fn, inst.src2_val)) {
+                        sentinel_compared_fns.insert(tf);
+                    }
+                }
+            }
+
+            for (fgid, (has_ret, has_trap, has_normal)) in fn_flags {
+                if !has_ret && has_trap && !has_normal {
+                    trap_only_fns.insert(fgid);
+                }
+            }
+
+            for pc in &s.path_conds {
+                if pc.op == 4 || pc.op == 5 {
+                    for sym_id in [pc.lhs_sym, pc.rhs_sym] {
+                        if sym_id != u32::MAX {
+                            let sym = strip_fn_ptr_expr(s.symbol_str(sym_id));
+                            if !sym.is_empty() {
+                                if let Some(tf) = resolve_fn(t, sym, None) {
+                                    sentinel_compared_fns.insert(tf);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        for fgid in trap_only_fns {
+            if sentinel_compared_fns.contains(&fgid) {
+                sentinel_fns.insert(fgid);
+            }
+        }
+    }
+
     // Pass 3: Parallel Cross-TU Direct Call Linking + Precision Indirect Call Resolution + Interproc DF
     // -------------------------------------------------------------------------
     struct Pass3Part {
@@ -1198,6 +1334,18 @@ pub fn link_whole_program(
                                     }
                                 }
                             }
+                        }
+                    }
+
+                    // Stage 5: Exclude trap-only sentinel functions compared by pointer equality
+                    if targets.len() > 1 && !sentinel_fns.is_empty() {
+                        let non_sentinel: FxHashSet<u32> = targets
+                            .iter()
+                            .copied()
+                            .filter(|gid| !sentinel_fns.contains(gid))
+                            .collect();
+                        if !non_sentinel.is_empty() {
+                            targets = non_sentinel;
                         }
                     }
 
