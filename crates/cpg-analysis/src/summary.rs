@@ -544,6 +544,50 @@ pub fn compute_function_summaries_with_db(
         }
     }
 
+    // Seed function-pointer struct fields bound to standard allocators / deallocators
+    // (e.g., hiredis `hiredisAllocFns = { .mallocFn = malloc, .freeFn = free }`)
+    for s in shards {
+        for ib in &s.init_bindings {
+            let target = s.symbol_str(ib.val_sym);
+            let table = s.symbol_str(ib.table_sym);
+            let field = s.symbol_str(ib.field_sym);
+            if field.is_empty() {
+                continue;
+            }
+            let is_alloc = matches!(
+                target,
+                "malloc" | "calloc" | "realloc" | "strdup" | "strndup" | "aligned_alloc" | "valloc" | "memalign"
+            );
+            let is_free = matches!(target, "free" | "cfree");
+            if is_alloc {
+                for key in [
+                    field.to_string(),
+                    if !table.is_empty() { format!("{table}.{field}") } else { String::new() },
+                    if !table.is_empty() { format!("{table}::{field}") } else { String::new() },
+                    if table.contains("::") { table.to_string() } else { String::new() },
+                ] {
+                    if !key.is_empty() {
+                        sum.returns_heap.insert(key.clone());
+                        sum.returns_alloc_kind.insert(key, 0u8);
+                    }
+                }
+            }
+            if is_free {
+                for key in [
+                    field.to_string(),
+                    if !table.is_empty() { format!("{table}.{field}") } else { String::new() },
+                    if !table.is_empty() { format!("{table}::{field}") } else { String::new() },
+                    if table.contains("::") { table.to_string() } else { String::new() },
+                ] {
+                    if !key.is_empty() {
+                        sum.frees_param.entry(key.clone()).or_default().insert(0);
+                        sum.frees_param_kind.insert((key, 0), 0u8);
+                    }
+                }
+            }
+        }
+    }
+
     // Seed direct summaries
     for f in &all_fns {
         for (p_idx, pname) in f.params.iter().enumerate() {
@@ -818,6 +862,8 @@ pub fn compute_function_summaries_with_db(
             let allow_free_prop = f.calls.len() <= 20 || is_free_like_fn_name(&f.name);
             for (raw_callee, args, is_uncond) in &f.calls {
                 let norm_callee = strip_template_args(raw_callee);
+                let field_tail = raw_callee.rsplit(['.', '>', ':']).next().unwrap_or(raw_callee);
+                let callee_owned: String;
                 let callee = if sum.frees_param.contains_key(raw_callee)
                     || sum.deref_params.contains_key(raw_callee)
                     || sum.div_params.contains_key(raw_callee)
@@ -826,6 +872,12 @@ pub fn compute_function_summaries_with_db(
                     || sum.acquired_locks.contains_key(raw_callee)
                 {
                     raw_callee
+                } else if sum.frees_param.contains_key(field_tail)
+                    || sum.returns_heap.contains(field_tail)
+                    || sum.returns_alloc_kind.contains_key(field_tail)
+                {
+                    callee_owned = field_tail.to_string();
+                    &callee_owned
                 } else {
                     &norm_callee
                 };
@@ -960,7 +1012,9 @@ pub fn compute_function_summaries_with_db(
                 if sum.returns_heap.contains(callee)
                     && !sum.nonnull_returns.contains(callee)
                     && !sum.nonnull_returns.contains(&f.name)
-                    && (f.returned_vars.contains(raw_callee) || f.returned_vars.contains(callee))
+                    && (f.returned_vars.contains(raw_callee)
+                        || f.returned_vars.contains(callee)
+                        || f.returned_callees.iter().any(|rc| rc == raw_callee || rc == callee))
                 {
                     if sum.returns_heap.insert(f.name.clone()) {
                         changed = true;

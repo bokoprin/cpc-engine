@@ -895,10 +895,34 @@ fn analyze_tu_path_sensitive(
                         && !fmt_arg.starts_with('"')
                         && fmt_arg.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
                     {
+                        let is_local_arr = array_sizes.contains_key(fmt_arg);
+                        let is_sanitized_local = is_local_arr
+                            && calls_by_fn.get(&fn_id).is_some_and(|cidxs| {
+                                cidxs.iter().any(|&ci| {
+                                    let cs2 = &s.call_sites[ci];
+                                    if s.node_span[cs2.call_node as usize].start_byte >= s.node_span[cs.call_node as usize].start_byte {
+                                        return false;
+                                    }
+                                    let cn2 = s.symbol_str(cs2.callee_sym).to_ascii_lowercase();
+                                    let looks_validator = cn2.contains("check")
+                                        || cn2.contains("valid")
+                                        || cn2.contains("sanitiz")
+                                        || cn2.contains("format");
+                                    if !looks_validator {
+                                        return false;
+                                    }
+                                    s.symbol_str(cs2.arg0_sym).trim() == fmt_arg
+                                        || s.symbol_str(cs2.arg1_sym).trim() == fmt_arg
+                                        || s.symbol_str(cs2.arg2_sym).trim() == fmt_arg
+                                        || call_args_by_call.get(&cs2.call_node).is_some_and(|al| {
+                                            al.iter().any(|a| a.1.trim() == fmt_arg)
+                                        })
+                                })
+                            });
                         let is_tainted_buf = fn_mut_char_params_by_fn
                             .get(&fn_id)
                             .is_some_and(|ps| ps.contains(fmt_arg))
-                            || array_sizes.contains_key(fmt_arg);
+                            || (is_local_arr && !is_sanitized_local);
                         if is_tainted_buf {
                             let sp = s.node_span[cs.call_node as usize];
                             report.oob_findings += 1;
@@ -1464,11 +1488,24 @@ fn analyze_tu_path_sensitive(
                         }
                         // V2 Reduced-Product Abstract Interpretation MustBug NULL dereference check
                         let v2_null_verdict = v2_by_fn.get(&fn_id).and_then(|fv| {
-                            fv.null_verdicts.get(&gm.node_id).copied().or_else(|| {
-                                let par = ast_parent.get(gm.node_id as usize).copied().unwrap_or(u32::MAX);
-                                if par != u32::MAX { fv.null_verdicts.get(&par).copied() } else { None }
-                            })
+                            let mut cur = gm.node_id;
+                            for _ in 0..4 {
+                                if let Some(&vd) = fv.null_verdicts.get(&cur) {
+                                    return Some(vd);
+                                }
+                                let par = ast_parent.get(cur as usize).copied().unwrap_or(u32::MAX);
+                                if par == u32::MAX || par == fn_id {
+                                    break;
+                                }
+                                cur = par;
+                            }
+                            None
                         });
+                        if v2_null_verdict == Some(crate::v2_ai::V2Verdict::MustSafe) {
+                            report.guarded_false_positives_suppressed += 1;
+                            report.abstract_interp_suppressed += 1;
+                            continue;
+                        }
                         if v2_null_verdict == Some(crate::v2_ai::V2Verdict::MustBug)
                             && reported_null_deref_vars.insert(v)
                         {

@@ -220,8 +220,15 @@ pub fn export_findings_sarif_with_root(
                 if chunk_idx > 0 || local_idx > 0 {
                     buf.push(b',');
                 }
+                let sarif_level = match f.confidence {
+                    Confidence::Must => "error",
+                    Confidence::May => "warning",
+                    Confidence::Low => "note",
+                };
                 buf.extend_from_slice(b"{\"ruleId\":\"");
                 write_json_escaped(&mut buf, &f.rule_id);
+                buf.extend_from_slice(b"\",\"level\":\"");
+                buf.extend_from_slice(sarif_level.as_bytes());
                 buf.extend_from_slice(b"\",\"message\":{\"text\":\"");
                 write_json_escaped(&mut buf, &f.message);
                 buf.extend_from_slice(

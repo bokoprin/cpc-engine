@@ -625,10 +625,14 @@ pub fn link_whole_program(
                 if lhs.is_empty() || rhs.is_empty() {
                     continue;
                 }
-                let enc_name = fn_id_to_name
-                    .get(&(base + pc.enclosing_fn))
-                    .map(|n| n.as_str())
-                    .unwrap_or("");
+                let enc_name = if pc.enclosing_fn != u32::MAX {
+                    base.checked_add(pc.enclosing_fn)
+                        .and_then(|gid| fn_id_to_name.get(&gid))
+                        .map(|n| n.as_str())
+                        .unwrap_or("")
+                } else {
+                    ""
+                };
                 let mut rhs_fns: Vec<u32> = Vec::new();
                 if let Some(tf) = resolve_fn(t, rhs, None) {
                     rhs_fns.push(tf);

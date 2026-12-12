@@ -1805,6 +1805,31 @@ class CpgExtractorVisitor {
                 return SYM_NONE;
             };
 
+            // Recognize defensive unreachable `default: assert(0);` / `*_assert(0)` even when NDEBUG expands assert to ((void)0)
+            if (const Stmt* lbl = b->getLabel()) {
+                if (isa<DefaultStmt>(lbl)) {
+                    SourceLocation sloc = SM.getExpansionLoc(lbl->getBeginLoc());
+                    if (sloc.isValid() && !SM.isInSystemHeader(sloc)) {
+                        bool inv = false;
+                        const char* ptr = SM.getCharacterData(sloc, &inv);
+                        if (!inv && ptr) {
+                            std::string snippet(ptr, strnlen(ptr, 128));
+                            if (snippet.find("assert(0)") != std::string::npos ||
+                                snippet.find("assert(false)") != std::string::npos ||
+                                snippet.find("ASSERT(0)") != std::string::npos ||
+                                snippet.find("UNREACHABLE") != std::string::npos ||
+                                snippet.find("unreachable") != std::string::npos) {
+                                uint32_t zv = next_val++;
+                                emit(SSA_ConstInt, zv, SYM_NONE, SYM_NONE, SYM_NONE, SYM_NONE,
+                                     0, SYM_NONE, SSAF_HasConstVal);
+                                emit(SSA_Assume, SYM_NONE, zv, SYM_NONE, SYM_NONE, SYM_NONE,
+                                     0, SYM_NONE, SSAF_None);
+                            }
+                        }
+                    }
+                }
+            }
+
             // Lower all CFGElements in block order
             if (b != entry && b != exit_blk) {
                 for (const CFGElement& elem : *b) {

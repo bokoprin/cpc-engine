@@ -228,6 +228,51 @@ pub fn solve_andersen_points_to(shards: &[TuShard]) -> AndersenResult {
     let mut field_stores_raw: Vec<(u32, u32, u32)> = Vec::new(); // (lhs_base, rhs_val, field_id)
     let mut total_constraints = 0usize;
     let mut heap_alloc_sites = 0usize;
+    let mut alloc_fn_fields: FxHashSet<String> = FxHashSet::default();
+    let mut alloc_wrappers: FxHashSet<String> = FxHashSet::default();
+    for s in shards {
+        for ib in &s.init_bindings {
+            let target = s.symbol_str(ib.val_sym);
+            let field = s.symbol_str(ib.field_sym);
+            if !field.is_empty()
+                && matches!(target, "malloc" | "calloc" | "realloc" | "strdup" | "strndup" | "aligned_alloc")
+            {
+                alloc_fn_fields.insert(field.to_string());
+            }
+        }
+    }
+    for s in shards {
+        let mut fn_names: FxHashMap<u32, &str> = FxHashMap::default();
+        for (nid, &k) in s.node_kind.iter().enumerate() {
+            if k == cpg_core::NodeKind::FunctionDecl.as_u8() || k == cpg_core::NodeKind::MethodDecl.as_u8() {
+                let nm = s.symbol_str(s.node_sym[nid].0);
+                if !nm.is_empty() {
+                    fn_names.insert(nid as u32, nm);
+                }
+            }
+        }
+        for cs in &s.call_sites {
+            let Some(&caller) = fn_names.get(&cs.enclosing_fn) else { continue };
+            let callee = s.symbol_str(cs.callee_sym);
+            let tail = callee.rsplit(['.', '>', ':']).next().unwrap_or(callee);
+            if alloc_fn_fields.contains(tail)
+                || matches!(callee, "malloc" | "calloc" | "realloc" | "strdup" | "strndup")
+            {
+                let cl = caller.to_ascii_lowercase();
+                if cl.contains("alloc") || cl.contains("strdup") || cl.contains("new") || cl.contains("create") {
+                    alloc_wrappers.insert(caller.to_string());
+                }
+            }
+        }
+    }
+    for s in shards {
+        for cs in &s.call_sites {
+            let callee = s.symbol_str(cs.callee_sym);
+            if alloc_wrappers.contains(callee) {
+                heap_alloc_sites += 1;
+            }
+        }
+    }
 
     for s in shards {
         // Map (enclosing_fn, raw_sym) -> scoped_sym from SymbolUsrMeta
