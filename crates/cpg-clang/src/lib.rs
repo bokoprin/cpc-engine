@@ -170,7 +170,13 @@ impl ClangNativeExtractor {
         cache_dir: &std::path::Path,
     ) -> Result<(Vec<TuShard>, usize, usize, Duration)> {
         let t0 = Instant::now();
-        let disk_cache = TuDiskCache::open(cache_dir)?;
+        // Never reuse a partial AST from a best-effort run in an accuracy run.
+        let strict = std::env::var("CPG_STRICT_CLANG").as_deref() == Ok("1");
+        let disk_cache = if strict {
+            TuDiskCache::open(&cache_dir.join("strict-clang"))?
+        } else {
+            TuDiskCache::open(cache_dir)?
+        };
 
         // 1. Parallel BLAKE3 hashing + cache lookup
         let probes: Vec<(usize, [u8; 32], Option<TuShard>)> = commands
@@ -295,7 +301,13 @@ impl ClangNativeExtractor {
         cache_dir: &std::path::Path,
     ) -> Result<(Vec<Option<TuShard>>, usize, usize, Duration)> {
         let t0 = Instant::now();
-        let disk_cache = TuDiskCache::open(cache_dir)?;
+        // Never reuse a partial AST from a best-effort run in an accuracy run.
+        let strict = std::env::var("CPG_STRICT_CLANG").as_deref() == Ok("1");
+        let disk_cache = if strict {
+            TuDiskCache::open(&cache_dir.join("strict-clang"))?
+        } else {
+            TuDiskCache::open(cache_dir)?
+        };
 
         let probes: Vec<(usize, [u8; 32], Option<TuShard>)> = commands
             .par_iter()
@@ -458,7 +470,11 @@ impl ClangNativeExtractor {
             // When compile_commands.json is absent and Clang fails on missing build-generated headers
             // (e.g. config.h, version.h, generated *_config.hpp), synthesize safe empty `#pragma once` stubs
             // in a temporary `-isystem` directory and retry failed TUs before falling back to Fuzzy!
-            if !failed_misses.is_empty() && !all_missing.is_empty() {
+            if strict {
+                for (index, _) in &failed_misses {
+                    eprintln!("[Clang] incomplete TU: {}", commands[*index].file.display());
+                }
+            } else if !failed_misses.is_empty() && !all_missing.is_empty() {
                 let stub_seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
                 let stub_dir = std::env::temp_dir().join(format!("cpg_stubs_{}_{}", pid, stub_seq));
                 let _ = std::fs::create_dir_all(&stub_dir);

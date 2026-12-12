@@ -4084,7 +4084,10 @@ static int run_single_tu(
     bool ok = tooling::runToolOnCodeWithArgs(std::move(action), code, clang_args, source_file);
     if (!ok) {
         std::cerr << "Warning: Clang reported parse/compile errors for: " << source_file << "\n";
-        if (shard.node_kind.empty()) {
+        // Accuracy runs must never cache a partial AST as a successful TU.
+        // Preserve best-effort extraction for interactive use.
+        const char *strict = std::getenv("CPG_STRICT_CLANG");
+        if (shard.node_kind.empty() || (strict && std::string(strict) == "1")) {
             return 4;
         }
     }
