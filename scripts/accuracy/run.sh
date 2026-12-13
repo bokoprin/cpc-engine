@@ -12,6 +12,7 @@ python3 -m unittest discover -s scripts/accuracy -p 'test_*.py'
 cargo build --locked --release -p cpg-cli
 bash tools/cpg-clang-extract/build.sh "$bin/cpg-clang-extract"
 bash scripts/accuracy/build-oracle.sh "$bin/oracle"
+python3 scripts/accuracy/check_lambdas.py "$CARGO_TARGET_DIR/release/cpg-cli" "$bin/cpg-clang-extract" "$bin/oracle"
 exec python3 scripts/accuracy/run.py \
     --cli "$CARGO_TARGET_DIR/release/cpg-cli" \
     --extractor "$bin/cpg-clang-extract" --oracle "$bin/oracle" "$@"

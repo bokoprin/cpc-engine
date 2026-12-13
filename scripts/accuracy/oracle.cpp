@@ -45,9 +45,23 @@ struct Visitor : RecursiveASTVisitor<Visitor> {
       invalid = true;
       return true;
     }
+    // Two same-signature lambda expressions in a template may share a USR.
+    // Apply the same identity to calls and definitions.
+    if (auto *method = dyn_cast<CXXMethodDecl>(f); method && method->getParent()->isLambda()) {
+      auto t = sm.getExpansionLoc(f->getCanonicalDecl()->getLocation());
+      if (t.isValid())
+        usr += "#" + path(t) + "@" + std::to_string(sm.getFileOffset(t));
+    }
     std::cout << kind << "\t" << file << "\t" << sm.getFileOffset(loc) << "\t"
               << (f->isExternallyVisible() ? "" : tu) << "\t" << usr.str().str()
               << "\n";
+    return true;
+  }
+  // Lambda call operators are implicit methods with an explicit source body.
+  bool VisitLambdaExpr(LambdaExpr *e) {
+    auto *op = e->getCallOperator();
+    if (op && op->doesThisDeclarationHaveABody())
+      return emit(op->getBeginLoc(), "def", op);
     return true;
   }
   bool VisitFunctionDecl(FunctionDecl *f) {

@@ -59,3 +59,11 @@ zero-filled comparison is only for continuity with the original report.
 Macro averages weight each project equally. Refer to summary.json, per-project
 graph/differences.json, graph/cli.log and diagnostics/observations.json.
 The ZIP contains selected measurement outputs, not the implementation patch.
+
+Header definitions include lambda call operators with explicit bodies, including
+default member initializers. Lambda identities include their canonical source
+position to distinguish multiple same-signature expressions inside templates.
+The wrappers check independent line labels with check_lambdas.py. Each scored
+graph has header-differences.json alongside the direct-call differences.
+Re-score earlier graphs with the same oracle before attributing a gain to the
+engine. A new extractor invalidates cached translation units (metadata v7).

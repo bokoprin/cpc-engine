@@ -3711,6 +3711,11 @@ class CpgExtractorVisitor {
                     );
                     S.edges_ast.emplace_back(nid, fnid);
                     decl_nodes[fd] = fnid;
+                    // Default member initializers live on FieldDecl, not necessarily in
+                    // any constructor body. Record the lexical initializer once here.
+                    if (const Expr* init = fd->getInClassInitializer()) {
+                        visit_expr(init, fnid, false);
+                    }
                 } else if (const auto* fr = dyn_cast<FriendDecl>(sub)) {
                     // Hidden friends are namespace functions nested lexically
                     // in the record. Type friends do not supply a callable.

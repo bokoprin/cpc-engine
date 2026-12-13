@@ -127,6 +127,12 @@ def score(root, out, ref):
         if k == "CALL" and b[13] == "false" and pos(a)[0] in sources
     ]
     found = set(raw)
+    expected_headers = {p for p in defs if p[0] not in sources}
+    found_headers = {p for p in methods if p[0] not in sources}
+    write(out / "header-differences.json", dict(
+        missing=sorted(expected_headers - found_headers),
+        extra=sorted(found_headers - expected_headers),
+    ))
     write(
         out / "differences.json",
         dict(missing=sorted(expected - found), extra=sorted(found - expected)),
@@ -134,9 +140,7 @@ def score(root, out, ref):
     return dict(
         direct=metric(expected, found),
         duplicates=len(raw) - len(found),
-        headers=metric(
-            {p for p in defs if p[0] not in sources}, {p for p in methods if p[0] not in sources}
-        ),
+        headers=metric(expected_headers, found_headers),
     )
 
 

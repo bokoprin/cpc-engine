@@ -17,6 +17,7 @@ mkdir -p "$dir"
     bash tools/cpg-clang-extract/build.sh "$dir/extract"
     bash scripts/accuracy/build-oracle.sh "$dir/oracle"
     bash scripts/benchmark/build-oracle.sh "$dir/reference"
+    python3 scripts/accuracy/check_lambdas.py "$CARGO_TARGET_DIR/release/cpg-cli" "$dir/extract" "$dir/oracle"
 )
 exec python3 "$base/scripts/benchmark/main.py" \
   --cli "$CARGO_TARGET_DIR/release/cpg-cli" --extractor "$dir/extract" \
