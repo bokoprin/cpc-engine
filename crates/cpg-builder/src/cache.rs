@@ -83,8 +83,8 @@ impl TuCache {
     pub fn hash_tu(cmd: &CompileCommand) -> Result<[u8; 32]> {
         let mut hasher = Hasher::new();
         hasher.update(&SHARD_MAGIC);
-        // Invalidate old virtual dispatch and statement metadata without changing the shard layout.
-        hasher.update(b"clang-metadata-v5\0");
+        // Invalidate old shards missing included initializers without changing the shard layout.
+        hasher.update(b"clang-metadata-v6\0");
         hasher.update(cmd.directory.to_string_lossy().as_bytes());
         hasher.update(&[0]);
         hasher.update(cmd.file.to_string_lossy().as_bytes());

@@ -3909,8 +3909,13 @@ class CpgExtractorVisitor {
         }
 
         if (const auto* vd = dyn_cast<VarDecl>(D)) {
+            // A project header or an included implementation file can define
+            // objects with dynamic initialization. Keep their calls, but skip
+            // extern-only declarations and unresolved template definitions.
             if (current_fn == SYM_NONE && !SM.isInMainFile(SM.getExpansionLoc(vd->getLocation()))) {
-                return SYM_NONE;
+                if (!vd->isFileVarDecl() || !vd->hasInit() || vd->isInvalidDecl() ||
+                    vd->getType()->isDependentType() || vd->getInit()->isInstantiationDependent())
+                    return SYM_NONE;
             }
             if (vd->hasGlobalStorage()) flags |= NF_IS_GLOBAL;
             bool is_static_var = (vd->getStorageClass() == SC_Static);

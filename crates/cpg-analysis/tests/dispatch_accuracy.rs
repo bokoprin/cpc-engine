@@ -231,3 +231,30 @@ fn nested_function_boundaries_do_not_depend_on_order_or_depth() {
         }
     }
 }
+
+#[test]
+fn included_definitions_keep_initializer_calls_without_a_fake_caller() {
+    let name = format!("cpc-init-{}.inc", std::process::id());
+    let path = std::env::temp_dir().join(&name);
+    std::fs::write(
+        &path,
+        r#"
+        extern int setting;
+        inline int setting = read_setting();
+        namespace { int local = read_setting(); }
+        "#,
+    )
+    .unwrap();
+    let s = extract(
+        "globals",
+        &format!("int read_setting() {{return 42;}}\n#include \"{name}\"\n"),
+    );
+    std::fs::remove_file(path).unwrap();
+    let sites: Vec<_> = s
+        .call_sites
+        .iter()
+        .filter(|cs| s.symbol_str(cs.callee_sym) == "read_setting")
+        .collect();
+    assert_eq!(sites.len(), 2);
+    assert!(sites.iter().all(|cs| cs.enclosing_fn == u32::MAX));
+}
