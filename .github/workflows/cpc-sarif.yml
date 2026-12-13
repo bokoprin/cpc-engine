@@ -43,6 +43,14 @@ jobs:
         run: |
           cargo test --workspace --locked --no-fail-fast
 
+      - name: Verify commercial benchmark scoring and structural probes
+        run: |
+          python3 -B -m unittest discover -s scripts/benchmark
+          python3 -B scripts/benchmark/main.py --suite smoke --repeat 1 \
+            --cli target/release/cpg-cli \
+            --extractor tools/cpg-clang-extract/cpg-clang-extract \
+            --out "$RUNNER_TEMP/cpc-quality"
+
       - name: Smoke-test CLI and verify SARIF 2.1.0 generation
         env:
           CPG_CLANG_EXTRACT: ${{ github.workspace }}/tools/cpg-clang-extract/cpg-clang-extract
