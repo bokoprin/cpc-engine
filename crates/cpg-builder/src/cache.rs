@@ -83,8 +83,8 @@ impl TuCache {
     pub fn hash_tu(cmd: &CompileCommand) -> Result<[u8; 32]> {
         let mut hasher = Hasher::new();
         hasher.update(&SHARD_MAGIC);
-        // Invalidate old shards missing direct integer returns without changing the shard layout.
-        hasher.update(b"clang-metadata-v8\0");
+        // Invalidate old shards missing concrete allocation receivers without changing the shard layout.
+        hasher.update(b"clang-metadata-v9\0");
         hasher.update(cmd.directory.to_string_lossy().as_bytes());
         hasher.update(&[0]);
         hasher.update(cmd.file.to_string_lossy().as_bytes());

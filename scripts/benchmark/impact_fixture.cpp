@@ -49,3 +49,15 @@ struct Right { int convert() const { return 5; } };
 int leftOnly(Left a) { return a.convert(); }
 int rightOnly(Right b) { return b.convert(); }
 int main() { return positiveSelfCheck() && negativeSelfCheck() && leftOnly({}) == 4 && rightOnly({}) == 5 ? 0 : 1; }
+
+struct Shape { virtual int sides() const = 0; virtual ~Shape() = default; };
+struct Square : Shape { int sides() const override { return 4; } };
+struct Triangle : Shape { int sides() const override { return 3; } };
+int heapShape() {
+    Shape *shape = new Square;
+    int n = shape->sides();
+    delete shape;
+    return n;
+}
+int temporaryShape() { return Triangle().sides(); }
+int borrowedShape(Shape &value) { return value.sides(); }

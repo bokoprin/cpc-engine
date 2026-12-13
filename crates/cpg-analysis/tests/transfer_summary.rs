@@ -11,6 +11,9 @@ fn cross_unit_value_and_output_positions() {
          unsigned char narrow(void) { return 256; }
          int varying(int flag) { if (flag) return 7; return 0; }
          void fill(int *dst, int *src) { *dst = *src; }
+         void copies(int *src, int *dst) { int *q = dst; int *r = q; *r = *src; }
+         void shadow(int *p) { int local; { int *p = &local; *p = 1; } }
+         void local(int *p) { int **q = &p; *q = 0; }
          int combine(int a, int b) { return a + b; }",
         "int fixed(void); int varying(int); void fill(int *, int *); int combine(int,int);
          int relay(void) { return fixed(); }
@@ -45,6 +48,9 @@ fn cross_unit_value_and_output_positions() {
         assert!(!s.returns_nonzero.contains(name), "{name}");
     }
     assert_eq!(s.nonzero_params["combine"], [0].into_iter().collect());
+    assert!(!s.written_params.contains_key("shadow"));
+    assert!(!s.written_params.contains_key("local"));
+    assert_eq!(s.written_params["copies"], [1].into_iter().collect());
     assert_eq!(s.written_params["fill"], [0].into_iter().collect());
     assert_eq!(s.written_params["reverse"], [1].into_iter().collect());
 }

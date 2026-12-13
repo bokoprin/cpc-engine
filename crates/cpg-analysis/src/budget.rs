@@ -76,7 +76,8 @@ const GRAPH_BASE: usize = 256;
 const MAX_GRAPH_NODES: usize = 16_384;
 static GRAPH_EXTENSIONS: AtomicU64 = AtomicU64::new(0);
 static GRAPH_PEAK: AtomicU64 = AtomicU64::new(0);
-static REPEAT_SKIPS: AtomicU64 = AtomicU64::new(0);
+static COVERED: AtomicU64 = AtomicU64::new(0);
+static EQUIVALENT: AtomicU64 = AtomicU64::new(0);
 static NODE_LIMITS: AtomicU64 = AtomicU64::new(0);
 
 fn graph_limit(accuracy: Accuracy, nodes: usize) -> usize {
@@ -110,10 +111,12 @@ impl GraphBudget {
         check(Pass::Path5, self.steps, GRAPH_BASE, self.limit)
     }
 
-    pub(crate) fn note_node_limit(&self, repeat: bool) {
-        if repeat {
-            REPEAT_SKIPS.fetch_add(1, Relaxed);
-        }
+    pub(crate) fn note_merge(&self, equal: bool) {
+        let counter = if equal { &EQUIVALENT } else { &COVERED };
+        counter.fetch_add(1, Relaxed);
+    }
+
+    pub(crate) fn note_node_limit(&self) {
         NODE_LIMITS.fetch_add(1, Relaxed);
     }
 }
@@ -165,7 +168,9 @@ pub fn snapshot() -> Value {
             "extended_queries": GRAPH_EXTENSIONS.load(Relaxed),
             "peak_pops": GRAPH_PEAK.load(Relaxed),
             "visit_cap_skips": NODE_LIMITS.load(Relaxed),
-            "matching_arrivals": REPEAT_SKIPS.load(Relaxed)
+            "matching_arrivals": 0, // equivalent states no longer consume admission slots
+            "equivalent_merges": EQUIVALENT.load(Relaxed),
+            "covered_merges": COVERED.load(Relaxed)
         }
     })
 }

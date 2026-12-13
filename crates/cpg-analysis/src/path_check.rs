@@ -3340,23 +3340,19 @@ fn disjunctive_null_path_feasible(
         }
     }
 
-    // Intern ordered prefixes only for observation. Do not change scheduling,
-    // the four admission slots, or the constraints passed to the solver.
-    let mut prefixes = FxHashMap::default();
-    let mut intern = |mut prefix: usize, tail: &[RelConstraint]| {
-        for item in tail {
-            let id = prefixes.len() + 1;
-            prefix = *prefixes.entry((prefix, item.clone())).or_insert(id);
-        }
-        prefix
+    use crate::frontier::{Admission, Frontier};
+    let mut atoms = FxHashMap::default();
+    let mut intern = |rels: &[RelConstraint]| -> Vec<usize> {
+        rels.iter().map(|rel| {
+            let id = atoms.len();
+            *atoms.entry(rel.clone()).or_insert(id)
+        }).collect()
     };
-    let initial = intern(0, &init_rels);
-    let mut wl = VecDeque::from([(null_cfg, true, init_rels, initial)]);
-    let mut admissions: FxHashMap<(u32, bool), Vec<usize>> = FxHashMap::default();
-    admissions.insert((null_cfg, true), vec![initial]);
-
+    let mut admissions: FxHashMap<(u32, bool), Frontier> = FxHashMap::default();
+    admissions.entry((null_cfg, true)).or_default().admit(intern(&init_rels), 4);
+    let mut wl = VecDeque::from([(null_cfg, true, init_rels)]);
     let mut budget = crate::budget::GraphBudget::new(relevant.len());
-    while let Some((u, is_null, rels, prefix)) = wl.pop_front() {
+    while let Some((u, is_null, rels)) = wl.pop_front() {
         if budget.exhausted() {
             // Budget exhausted -> fail safe (do not report noisy FP)
             return false;
@@ -3458,13 +3454,12 @@ fn disjunctive_null_path_feasible(
             if !next_null {
                 continue;
             }
-            let id = intern(prefix, &next_rels[rels.len()..]);
-            let admitted = admissions.entry((w, next_null)).or_default();
-            if admitted.len() < 4 {
-                admitted.push(id);
-                wl.push_back((w, next_null, next_rels, id));
-            } else {
-                budget.note_node_limit(admitted.contains(&id));
+            let states = admissions.entry((w, next_null)).or_default();
+            match states.admit(intern(&next_rels), 4) {
+                Admission::New => wl.push_back((w, next_null, next_rels)),
+                Admission::Limit => budget.note_node_limit(),
+                Admission::Equivalent => budget.note_merge(true),
+                Admission::Covered => budget.note_merge(false),
             }
         }
     }

@@ -1,3 +1,4 @@
+mod frontier;
 pub mod budget;
 pub mod abstract_interp;
 pub mod audit;

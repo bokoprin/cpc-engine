@@ -248,6 +248,17 @@ pub fn compute_function_summaries_with_db(
             }
         }
 
+        // Flow-insensitive may-write only. Follow pointer copies within the
+        // same function. Address-of and loads change indirection levels.
+        let mut copies: FxHashMap<(u32, &str), Vec<&str>> = FxHashMap::default();
+        for pc in &s.ptr_constraints {
+            if pc.kind == 1 {
+                let (dst, src) = (s.symbol_str(pc.lhs_sym), s.symbol_str(pc.rhs_sym));
+                if !dst.is_empty() && !src.is_empty() {
+                    copies.entry((pc.enclosing_fn, dst)).or_default().push(src);
+                }
+            }
+        }
         // Scalar stores (*dst = value) need not generate points-to constraints.
         // Match the LHS only, never a dereference on the right hand side.
         for (&op, children) in &fn_ast_children {
@@ -268,8 +279,18 @@ pub fn compute_function_summaries_with_db(
             for _ in 0..n {
                 if let Some(&idx) = fn_idx_map.get(&owner) {
                     let f = &all_fns[idx];
-                    if let Some(pos) = f.params.iter().position(|name| name == sym(base)) {
-                        sum.written_params.entry(f.name.clone()).or_default().insert(pos);
+                    let mut pending = vec![sym(base)];
+                    let mut seen = FxHashSet::default();
+                    while let Some(name) = pending.pop() {
+                        if !seen.insert(name) {
+                            continue;
+                        }
+                        if let Some(pos) = f.params.iter().position(|param| param == name) {
+                            sum.written_params.entry(f.name.clone()).or_default().insert(pos);
+                        }
+                        if let Some(sources) = copies.get(&(owner, name)) {
+                            pending.extend(sources.iter().copied());
+                        }
                     }
                     break;
                 }

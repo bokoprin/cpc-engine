@@ -106,6 +106,8 @@ def fixture(opts):
         "VirtualBeta::value": {"overrideProbe": 1, "positiveSelfCheck": 2},
         "Left::convert": {"leftOnly": 1, "main": 2},
         "Right::convert": {"rightOnly": 1, "main": 2},
+        "Square::sides": {"heapShape": 1, "borrowedShape": 1},
+        "Triangle::sides": {"temporaryShape": 1, "borrowedShape": 1},
         "silentLeaf": {}, "absent": {},
     }
     for depth in (1,2):
@@ -113,10 +115,11 @@ def fixture(opts):
         for q in results:
             key = q["symbol"]
             actual = {c["caller"]["symbol"]: c["distance"] for c in q["candidates"]}
-            indirect = key in {"callbackTarget", "VirtualAlpha::value", "VirtualBeta::value"}
+            indirect = key in {"callbackTarget", "VirtualAlpha::value", "VirtualBeta::value", "Square::sides", "Triangle::sides"}
             for item in q["candidates"]:
                 first = item["path"][0]
-                if (first["kind"] == "indirect") != indirect or first["target_count"] != 1:
+                count = 2 if first["to"]["symbol"] == "borrowedShape" else 1
+                if (first["kind"] == "indirect") != indirect or first["target_count"] != count:
                     raise ValueError(("dispatch mismatch",key,first))
             target = {k:v for k,v in expected[key].items() if v <= depth}
             if actual != target or (q["status"] == "not_found") != (key == "absent"):

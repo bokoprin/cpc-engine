@@ -2854,6 +2854,22 @@ class CpgExtractorVisitor {
         for (unsigned depth = 0; base && depth < 32; ++depth) {
             if (base->isTypeDependent() || base->isValueDependent()) break;
             base = base->IgnoreParenImpCasts();
+            // A scalar new-expression constructs the allocated class itself.
+            // Do not generalize from the static type of a borrowed pointer.
+            if (const auto* alloc = dyn_cast<CXXNewExpr>(base)) {
+                if (alloc->isArray() || alloc->getNumPlacementArgs()) break;
+                return alloc->getAllocatedType()->getAsCXXRecordDecl();
+            }
+            if (const auto* tmp = dyn_cast<MaterializeTemporaryExpr>(base)) {
+                base = tmp->getSubExpr();
+                continue;
+            }
+            if (const auto* tmp = dyn_cast<CXXBindTemporaryExpr>(base)) {
+                base = tmp->getSubExpr();
+                continue;
+            }
+            if (const auto* ctor = dyn_cast<CXXConstructExpr>(base))
+                return ctor->getType()->getAsCXXRecordDecl();
             if (const auto* op = dyn_cast<UnaryOperator>(base)) {
                 if (op->getOpcode() != UO_AddrOf && op->getOpcode() != UO_Deref) break;
                 base = op->getSubExpr();

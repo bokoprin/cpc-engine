@@ -88,3 +88,30 @@ python3 -B scripts/benchmark/caller_eval.py --cli target/release/cpg-cli \
 path_5_work.matching_arrivals は訪問上限で省略した到着のうち、同じ
 探索で同じノードの受理済み状態と制約列が一致した件数。探索結果の
 同一性を証明するものではなく、visit_cap_skips から差し引かない。
+
+### 工程3追加　探索状態と追加の変更影響試験
+
+同一探索の同じ地点・同じ状態で、条件を論理積として比較する。
+条件の順番や重複だけが違う場合は equivalent_merges、受理済みの条件に
+さらに制約を加えた場合は covered_merges に記録する。弱い制約が後から
+来た場合も受理できる。包含しない条件の上限は4のままで、超過は従来通り
+visit_cap_skips に記録し、受入判定から除外しない。従来の matching_arrivals
+は上限で省略した中の同一状態数で、同一状態は上限検査前に統合するため0。
+探索順と処理件数が変わるので、各カウンタの和は旧省略数と一致しない。
+これらは探索の統計であり、検出精度の直接の指標には使えない。
+
+C++ 合成試験では new 式と一時オブジェクト、呼び出し先が複数あり得る
+参照引数も調べる。抽出器を再構築してから使う。キャッシュは v9。
+written_params は同一関数内でポインタのコピー元も追う。代入順によっては
+過大な候補が残る。必ず書くことや書いた値の保証には使わない。
+
+次の10問は開発試験用で、先の20問とは別集計。log.c と bignum.cc の
+各1翻訳単位を対象に、それぞれのファイル内の直接の呼び出し元を採点する。
+固定リビジョンのソースとヘッダーを git show で取得し、対象プログラムは実行しない。
+
+```sh
+git clone https://github.com/rxi/log.c external/logc
+git clone https://github.com/google/double-conversion external/double
+python3 -B scripts/benchmark/caller_extra.py --cli target/release/cpg-cli \
+  --extractor tools/cpg-clang-extract/cpg-clang-extract --sources external --out /tmp/caller-extra
+```
