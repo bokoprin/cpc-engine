@@ -1,5 +1,7 @@
 # CPC-Engine 商用品質評価基盤
 
+工程4の開発予行は [大規模入力と再現性の測定](SCALE.md) を参照。
+
 [商用解析品質の定義と到達計画](../../docs/COMMERCIAL_QUALITY_PLAN.md) の工程0・1は [A〜G 判定と変更影響20問](IMPACT.md) を参照。以下の従来の release 判定と併用する。
 
 ## 評価手順
