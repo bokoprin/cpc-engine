@@ -36,13 +36,19 @@ class ScaleTests(unittest.TestCase):
             root = Path(tmp)
             (root/"neo4j").mkdir()
             write(root/"findings.sarif", {"runs":[{"results":[]}]})
-            def sample(a,b,offset,repeat):
+            def sample(a,b,offset,repeat,ty="int",src=None):
                 with (root/"neo4j/nodes_data.csv").open("w",newline="") as f:
                     out = csv.writer(f)
                     for i, kind, pos in [(a,"CALL",7),(b,"METHOD",offset)]:
-                        out.writerow([i,kind,"","foo","","int","a.c",1,1,pos,24,0,0,"false"])
+                        out.writerow([i,kind,"","foo","",ty,"a.c",1,1,pos,24,0,0,"false"])
                 (root/"neo4j/edges_data.csv").write_text(f"{a},{b},CALL\n"*repeat)
-                return projection(root)[2]
+                return projection(root,src)[2]
+            def lambda_type(name, column):
+                src = root/name
+                return sample(1,2,20,1,f"(lambda at {src}/a.cpp:7:{column})",src)
+
+            self.assertEqual(lambda_type("one",2),lambda_type("two",2))
+            self.assertNotEqual(lambda_type("one",2),lambda_type("two",4))
             baseline = sample(1,2,20,1)
             self.assertEqual(baseline,sample(5,3,20,1))
             self.assertNotEqual(baseline,sample(5,3,21,1))

@@ -20,7 +20,7 @@ def evaluate(base):
     gold, defs = reference(base/"oracle.ref", tus, tus, unused_conflicts=conflicts)
     targets = {p for p in defs if p[0] not in tus}
     graph = base/"precise"
-    files, edges, signature = projection(graph)
+    files, edges, signature = projection(graph, root)
     if sorted(files) != sorted(units):
         raise ValueError("graph inventory")
     with (graph/"neo4j/nodes_data.csv").open(newline="") as stream:

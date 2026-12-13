@@ -8,7 +8,14 @@ from scale import digest, manifest, read, write
 from quality import VERSION
 
 
-def projection(folder):
+def projection(folder, source_root=None):
+    # Clang embeds absolute source paths in anonymous types, including lambdas.
+    # Preserve the relative path, line and column and all external paths.
+    prefix = str(source_root.resolve()) + "/" if source_root else None
+
+    def normalize(text):
+        return text.replace(prefix, "<root>/") if prefix else text
+
     # Keep multiplicity; numeric graph ids and export order depend on TU order.
     ids, files, definitions, calls = set(), [], [], []
     with (folder/"neo4j/edges_data.csv").open(newline="") as stream:
@@ -23,7 +30,7 @@ def projection(folder):
                 files.append(row[6])
             if row[0] not in ids and row[1] != "METHOD":
                 continue
-            place = (row[6], int(row[9]), row[3], row[5], row[13])
+            place = (row[6], int(row[9]), normalize(row[3]), normalize(row[5]), row[13])
             if row[1] == "METHOD":
                 definitions.append(place)
             if row[0] in ids:
