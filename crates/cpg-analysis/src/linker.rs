@@ -599,6 +599,45 @@ pub fn link_whole_program(
         }
     }
 
+    // Map a setter's formal position to the actual global it writes. Both
+    // the assignment and the call must have a global DeclRef child. A local
+    // declaration or a same-named static in another TU cannot use this map.
+    let mut setters: FxHashMap<(u32, usize), Vec<(usize, u32)>> = FxHashMap::default();
+    let mut global_reads = FxHashSet::default();
+    let mut registered: FxHashMap<(usize, u32), FxHashSet<u32>> = FxHashMap::default();
+    for (t, s) in shards.iter().enumerate() {
+        if !s.global_accesses.iter().any(|g| g.is_global != 0 && g.is_write != 0) {
+            continue;
+        }
+        let accesses: FxHashMap<_, _> = s.global_accesses.iter()
+            .filter(|g| g.is_global != 0)
+            .map(|g| (g.access_node, g))
+            .collect();
+        let mut writes = FxHashSet::default();
+        let Ok(ast) = s.edges.binary_search_by_key(&EdgeLayer::Ast.as_u32(), |(l, _)| *l)
+        else { continue };
+        for &(parent, child) in &s.edges[ast].1 {
+            if let Some(access) = accesses.get(&child) {
+                if access.is_write != 0 {
+                    writes.insert((parent, access.var_sym));
+                } else if s.node_kind.get(parent as usize) == Some(&NodeKind::CallExpr.as_u8()) {
+                    global_reads.insert((t, parent, access.var_sym));
+                }
+            }
+        }
+        for pc in &s.ptr_constraints {
+            if pc.kind != 1 || pc.enclosing_fn == u32::MAX || !writes.contains(&(pc.node_id, pc.lhs_sym)) {
+                continue;
+            }
+            let owner = node_bases[t] + pc.enclosing_fn;
+            let Some(params) = fn_param_names.get(&owner) else { continue };
+            let rhs = s.symbol_str(pc.rhs_sym);
+            if let Some(idx) = params.iter().position(|p| !p.is_empty() && p == rhs) {
+                setters.entry((owner, idx)).or_default().push((t, pc.lhs_sym));
+            }
+        }
+    }
+
     // Multi-round propagation: callback arguments (`foo(my_cb)` -> `callee::cb`),
     // struct-valued callback arguments (`foo(&h)` -> `callee::hooks.malloc_fn`),
     // and Copy / FieldStore (`D->writer = writer`, `global_hooks.allocate = hooks->malloc_fn`)
@@ -678,6 +717,11 @@ pub fn link_whole_program(
                         }
                     }
                     if !cands.is_empty() {
+                        if let Some(slots) = setters.get(&(callee_fn, idx)) {
+                            for &slot in slots {
+                                registered.entry(slot).or_default().extend(cands.iter().copied());
+                            }
+                        }
                         let key = format!("{}::{}", callee_fn_name, pname);
                         let entry = ptr_key_to_fns.entry(key).or_default();
                         for tf in cands {
@@ -1407,6 +1451,12 @@ pub fn link_whole_program(
                                     targets.insert(target_fn);
                                 }
                             }
+                        }
+                    }
+
+                    if global_reads.contains(&(t, cs.call_node, cs.callee_sym)) {
+                        if let Some(bindings) = registered.get(&(t, cs.callee_sym)) {
+                            targets.extend(bindings.iter().copied());
                         }
                     }
 

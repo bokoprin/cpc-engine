@@ -1,5 +1,6 @@
 // Project-relative expansion offsets, independently collected from Clang's AST.
 #include "clang/AST/RecursiveASTVisitor.h"
+#include "clang/AST/Mangle.h"
 #include "clang/Frontend/CompilerInstance.h"
 #include "clang/Frontend/FrontendActions.h"
 #include "clang/Index/USRGeneration.h"
@@ -12,6 +13,7 @@ namespace fs = std::filesystem;
 
 static fs::path root;
 static bool contexts = false;
+static bool symbols = false;
 static bool invalid = false;
 struct Visitor : RecursiveASTVisitor<Visitor> {
   SourceManager &sm;
@@ -64,7 +66,7 @@ struct Visitor : RecursiveASTVisitor<Visitor> {
   }
   bool VisitLambdaExpr(LambdaExpr *e) {
     auto *op = e->getCallOperator();
-    if (op && op->doesThisDeclarationHaveABody())
+    if (!symbols && op && op->doesThisDeclarationHaveABody())
       return emit(op->getBeginLoc(), "def", op);
     return true;
   }
@@ -77,6 +79,33 @@ struct Visitor : RecursiveASTVisitor<Visitor> {
     return ok;
   }
   bool VisitFunctionDecl(FunctionDecl *f) {
+    if (symbols) {
+      if (f->isImplicit() || !f->doesThisDeclarationHaveABody() ||
+          f->isDependentContext() || isa<CXXConstructorDecl>(f) ||
+          f->isInvalidDecl())
+        return true;
+      auto loc = sm.getExpansionLoc(f->getBeginLoc());
+      if (loc.isInvalid() || sm.isInSystemHeader(loc)) return true;
+      auto file = path(loc);
+      if (file.empty()) return true;
+      std::unique_ptr<MangleContext> mc(f->getASTContext().createMangleContext());
+      auto output = [&](GlobalDecl decl) {
+        std::string name;
+        llvm::raw_string_ostream out(name);
+        if (mc->shouldMangleDeclName(f)) mc->mangleName(decl, out);
+        else out << f->getNameAsString();
+        std::cout << "symbol\t" << file << "\t" << sm.getFileOffset(loc)
+                  << "\t" << sm.getExpansionLineNumber(loc) << "\t" << out.str() << '\n';
+      };
+      if (auto *dtor = dyn_cast<CXXDestructorDecl>(f)) {
+        output(GlobalDecl(dtor, Dtor_Base));
+        output(GlobalDecl(dtor, Dtor_Complete));
+        if (dtor->isVirtual()) output(GlobalDecl(dtor, Dtor_Deleting));
+      } else {
+        output(GlobalDecl(f));
+      }
+      return true;
+    }
     if (contexts && !generated && f->isDefaulted() &&
         f->doesThisDeclarationHaveABody() && f->getBody()) {
       generated = true;
@@ -93,6 +122,18 @@ struct Visitor : RecursiveASTVisitor<Visitor> {
   bool VisitCallExpr(CallExpr *c) {
     auto f = c->getDirectCallee();
     auto m = dyn_cast_or_null<CXXMethodDecl>(f);
+    if (symbols) {
+      if (f && !(m && m->isVirtual())) return true;
+      auto loc = sm.getExpansionLoc(c->getBeginLoc());
+      if (loc.isInvalid() || sm.isInSystemHeader(loc)) return true;
+      auto file = path(loc);
+      if (file.empty()) return true;
+      auto expr = sm.getExpansionLoc(c->getExprLoc());
+      std::cout << "site\t" << file << "\t" << sm.getFileOffset(loc)
+                << "\t" << sm.getExpansionLineNumber(loc) << "\t"
+                << sm.getExpansionColumnNumber(expr) << '\n';
+      return true;
+    }
     if (!f || (m && m->isVirtual()))
       return true;
     const char *kind = "call";
@@ -118,7 +159,8 @@ struct Action : ASTFrontendAction {
 };
 int main(int argc, char **argv) {
   contexts = argc == 3 && std::string(argv[2]) == "--contexts";
-  if (argc != 2 && !contexts)
+  symbols = argc == 3 && std::string(argv[2]) == "--symbols";
+  if (argc != 2 && !contexts && !symbols)
     return 2;
   root = fs::canonical(argv[1]);
   std::string err;

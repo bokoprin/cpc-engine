@@ -58,3 +58,65 @@ fn helper_local_callback_does_not_overwrite_same_named_global() {
         );
     }
 }
+
+#[test]
+fn registrations_follow_the_written_global_and_argument_position() {
+    use std::collections::BTreeSet;
+    let extractor = ClangNativeExtractor::new(common::clang_bin());
+    let sources = [
+        "typedef void (*CB)(void);
+         static CB active;
+         void install_a(CB ignored, CB cb) { active = cb; }
+         void local(CB cb) { CB active; active = cb; }
+         void run_a(void) { active(); }",
+        "typedef void (*CB)(void);
+         static CB active;
+         void install_b(CB cb) { active = cb; }
+         void run_b(void) { active(); }",
+        "typedef void (*CB)(void);
+         void install_a(CB, CB); void install_b(CB); void local(CB);
+         void run_a(void); void run_b(void);
+         void left(void) {} void right(void) {} void other(void) {}
+         int main(void) {
+             install_a(other, left); install_b(right); local(other);
+             run_a(); run_b(); return 0;
+         }",
+    ];
+    let mut shards = Vec::new();
+    for (i, source) in sources.iter().enumerate() {
+        let directory = std::env::temp_dir();
+        let file = directory.join(format!("cpc-register-{}-{i}.c", std::process::id()));
+        std::fs::write(&file, source).unwrap();
+        let cmd = CompileCommand {
+            directory,
+            file: file.clone(),
+            arguments: vec![
+                "clang".into(),
+                "-std=c11".into(),
+                file.to_string_lossy().into_owned(),
+            ],
+        };
+        let result = extractor.extract(&cmd, i);
+        std::fs::remove_file(file).unwrap();
+        shards.push(result.unwrap());
+    }
+    let points = solve_andersen_points_to(&shards);
+    let linked = link_whole_program(&shards, &AnalysisConfig::default(), &points);
+    let names: Vec<_> = shards
+        .iter()
+        .flat_map(|s| s.node_sym.iter().map(|id| s.symbol_str(id.0)))
+        .collect();
+    let split = shards[0].num_nodes();
+    let get_targets = |left: bool| {
+        linked
+            .extra_edges
+            .iter()
+            .filter(|e| e.layer_id == EdgeLayer::IndirectCall.as_u32())
+            .flat_map(|layer| &layer.edges)
+            .filter(|&&(site, _)| ((site as usize) < split) == left)
+            .map(|&(_, to)| names[to as usize])
+            .collect::<BTreeSet<_>>()
+    };
+    assert_eq!(get_targets(true), BTreeSet::from(["left"]));
+    assert_eq!(get_targets(false), BTreeSet::from(["right"]));
+}
