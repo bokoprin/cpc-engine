@@ -1,6 +1,7 @@
 """Versioned, additive decision over a legacy commercial report and independent evidence."""
 import argparse
 import json
+import random
 from pathlib import Path
 from statistics import mean
 
@@ -35,6 +36,22 @@ def counts(rows):
                 macro_precision=mean(ps) if ps else None, macro_recall=mean(rs) if rs else None)
 
 
+def intervals(rows):
+    """Fixed-seed percentile intervals, resampling whole projects together."""
+    rng = random.Random(1729)
+    data = [rows[k] for k in sorted(rows)]
+    samples = {s: [] for s in ("precision", "macro_precision", "recall", "macro_recall")}
+    for _ in range(2000):
+        trial = counts(rng.choices(data, k=len(data)))
+        for stat, values in samples.items():
+            values.append(trial[stat] or 0)
+    bounds = {}
+    for key, values in samples.items():
+        values.sort()
+        bounds[key] = [values[49], values[1950]]
+    return bounds
+
+
 def evaluate(report, plan, evidence):
     checks, metrics = {k: {} for k in "ABCDEFG"}, {}
 
@@ -44,7 +61,8 @@ def evaluate(report, plan, evidence):
         checks[group][key] = value
 
     def limit(group, key, value, floor, *, sample=False):
-        if value is not None and (type(value) not in (int, float) or not 0 <= value < float("inf")):
+        if value is not None and (type(value) not in (int, float) or not 0 <= value < float("inf")
+                                  or (floor > 1 and type(value) is not int)):
             raise ValueError(key)
         check(group, key, None if value is None or (sample and value < floor) else value >= floor)
 
@@ -62,6 +80,12 @@ def evaluate(report, plan, evidence):
     if len(names) != len(plan) or any(p["lang"] not in ("C", "C++") for p in plan):
         raise ValueError("invalid panel inventory")
     check("A", "inventory", set(records) == names if names else None)
+    for lang in ("C", "C++"):
+        limit("A", lang+"/projects", sum(p["lang"] == lang for p in plan), 10, sample=True)
+    for size, minimum in ((100000, 5), (1000000, 2)):
+        limit("A", str(size)+"/projects", sum(p["pin"].get("lines", 0) >= size for p in plan),
+              minimum, sample=True)
+    limit("A", "projects", len(names), 30, sample=True)
     for p in plan:
         q = records.get(p["name"], {}).get("quality")
         if q:
@@ -99,19 +123,18 @@ def evaluate(report, plan, evidence):
         if not set(rows) <= names:
             raise ValueError("unknown project")
         m = metrics[key] = counts(list(rows.values()))
+        m["interval95"] = intervals(rows) if m["complete"] else {}
         limit(g, key+"/projects", len(rows), dict(C=10, D=5, E=20)[g], sample=True)
         check(g, key+"/coverage", True if m["complete"] else None)
         for stat in ("precision", "macro_precision", "recall", "macro_recall"):
             threshold = (.90 if g == "E" else .95) if "precision" in stat else (.95 if g == "D" else .98)
             limit(g, key+"/"+stat, m[stat], threshold)
-            lower = item.get("lower95", {}).get(stat)
-            if lower is not None and not 0 <= lower <= 1:
-                raise ValueError("confidence bound")
+            lower = m["interval95"].get(stat, [None])[0]
             limit(g, key+"/"+stat+"/lower95", lower, threshold, sample=True)
         if g == "C":
             limit(g, key+"/sites", item.get("sites"), 300, sample=True)
             observed = item.get("observed")
-            if observed is not None and not 0 <= observed <= 1:
+            if observed is not None and (type(observed) not in (int, float) or not 0 <= observed <= 1):
                 raise ValueError("observed")
             limit(g, key+"/observed", observed, .98)
         if g == "D":
@@ -123,7 +146,15 @@ def evaluate(report, plan, evidence):
         limit("E", key, evidence.get("impact", {}).get(key), floor, sample=True)
     audit = evidence.get("impact", {})
     if audit.get("audited"):
+        if type(audit["verified"]) is not int or not 0 <= audit["verified"] <= audit["audited"]:
+            raise ValueError("trace count")
         limit("E", "trace accuracy", audit["verified"]/audit["audited"], .98)
+    if audit.get("questions"):
+        for key in ("c", "cpp", "direct", "indirect", "cross_file", "conditional", "empty", "large"):
+            if audit.get(key, 0) > audit["questions"]:
+                raise ValueError("question counts")
+        if "c" in audit and "cpp" in audit and audit["c"] + audit["cpp"] != audit["questions"]:
+            raise ValueError("language counts")
     runs = evidence.get("million", [])
     limit("F", "runs", len(runs), 3, sample=True)
     for i, run in enumerate(runs):

@@ -217,6 +217,21 @@ pub fn run_audit_with_ifds(
 
 /// Computes forward blast radius and backward dependency slice for any symbol name.
 pub fn compute_impact(graph: &MmapGraph, symbol: &str, max_depth: usize) -> ImpactReport {
+    let (seed_nodes, fwd, bwd) = impact_nodes(graph, symbol, max_depth);
+    ImpactReport {
+        symbol: symbol.to_string(),
+        seed_nodes,
+        forward_impact_nodes: fwd.len(),
+        backward_dependency_nodes: bwd.len(),
+    }
+}
+
+/// Expose the same two slices used by the CLI for source-level evaluation.
+pub fn impact_nodes(
+    graph: &MmapGraph,
+    symbol: &str,
+    max_depth: usize,
+) -> (usize, Vec<NodeId>, Vec<NodeId>) {
     let syms = graph.node_syms();
     let mut seeds = Vec::new();
     for i in 0..graph.num_nodes() {
@@ -241,10 +256,5 @@ pub fn compute_impact(graph: &MmapGraph, symbol: &str, max_depth: usize) -> Impa
     let rev_views: Vec<_> = rev_owned.iter().map(|r| r.as_view()).collect();
     let bwd = backward_slice(&rev_views, graph.num_nodes(), &seeds, max_depth);
 
-    ImpactReport {
-        symbol: symbol.to_string(),
-        seed_nodes: seeds.len(),
-        forward_impact_nodes: fwd.len(),
-        backward_dependency_nodes: bwd.len(),
-    }
+    (seeds.len(), fwd, bwd)
 }

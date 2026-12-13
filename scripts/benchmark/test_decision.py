@@ -5,7 +5,7 @@ from quality import evaluate
 
 class DecisionTest(unittest.TestCase):
     def setUp(self):
-        self.plan = [dict(name=str(i), lang="C" if i < 15 else "C++", pin=dict(tus=1))
+        self.plan = [dict(name=str(i), lang="C" if i < 15 else "C++", pin=dict(tus=1, lines=1000000))
                      for i in range(30)]
         self.tp = dict(tp=100, fp=0, fn=0)
         record = dict(quality=dict(tus=1, clang_tus=1, fuzzy_tus=0, andersen_truncated=False,
@@ -19,14 +19,13 @@ class DecisionTest(unittest.TestCase):
         self.report = dict(suite="commercial", status="PASS", release="PASS",
                            sections=dict(panel=panel, regression=dict(groups=groups, checks=dict(all=True)),
                                          holdout=dict(eligible=True, checks=dict(all=True))))
-        bounds = dict(precision=.95, recall=.98, macro_precision=.95, macro_recall=.98)
         self.e = dict(unsupported_explained=True, independent_review=True, no_silent_failures=True,
                       all_traces=True, no_total_miss=True, repeat=True, warm=True, reverse=True,
                       source_edit=True, header_edit=True, fixed_machine=True,
                       million=[dict(lines=1000000, seconds=1800, peak_bytes=32*1024**3)]*3)
         for key in ("callback", "virtual", "alias", "transfer", "branch", "impact"):
             self.e[key] = dict(projects={p["name"]: self.tp for p in self.plan},
-                               lower95=bounds.copy(), sites=300, observed=.98, negative=100)
+                               sites=300, observed=.98, negative=100)
         self.e["impact"].update(questions=200, c=100, cpp=100, direct=40, indirect=40,
                                 cross_file=40, conditional=40, empty=20, large=40,
                                 audited=100, verified=98)
@@ -46,7 +45,7 @@ class DecisionTest(unittest.TestCase):
         self.assertEqual(self.decision(), "FAIL")
 
     def test_uncertainty(self):
-        self.e["transfer"]["lower95"]["precision"] = .94
+        self.e["transfer"]["projects"]["0"] = dict(tp=20, fp=80, fn=0)
         self.assertEqual(self.decision(), "INCOMPLETE")
 
     def test_empty(self):

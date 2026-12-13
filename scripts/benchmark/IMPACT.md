@@ -1,0 +1,60 @@
+# 変更影響調査の開発試験と判定仕様 impact-1
+
+[品質計画](../../docs/COMMERCIAL_QUALITY_PLAN.md) の工程0・1。基準版 aca2af1 の解析ロジックを使用。従来の commercial の終了コードは変更していない。新しい判定は明示的に次のコマンドで実行する。
+
+## 工程0　判定
+
+```bash
+# legacy は --suite commercial --plan ... で生成したディレクトリ
+python3 -B scripts/benchmark/quality.py "$legacy" --plan "$original_plan" > quality.json
+# 独立審査後に補助証拠ファイルを指定する場合
+python3 -B scripts/benchmark/quality.py "$legacy" --plan "$original_plan" --evidence reviewed.json
+```
+
+元の計画ファイルの SHA-256 と、保存された panel/plan.json の内容を照合する。既存の release と再計算した条件と A〜G を併記する。終了コードは合格0、不合格1、資料不足2。未達と資料不足が混在するときは不合格。資料破損や計画不一致で評価を開始できなければ資料不足。少数プロジェクトの開発試験は独立試験の入力に使わない。
+
+補助証拠は審査済みの集計を受け取る JSON で、生成元の監査記録は別途必要。自己申告の真偽を検証する仕組みは含まない。入力例の構造は [判定テスト](test_decision.py) を参照。テスト中の架空の数値を実績に流用しない。
+
+- version は impact-1、summary_sha256 は legacy/summary.json のバイト列の SHA-256。
+- A は unsupported_explained、independent_review、no_silent_failures を真偽値で申告。B は既存の回帰群と追加群から判定する。
+- C の callback と virtual、D の alias、transfer、branch、E の impact は projects に登録名ごとの tp、fp、fn を記録。C は sites と実行捕捉率 observed、D は陰性数 negative も必要。信頼区間はプロジェクト単位で復元抽出を2,000回行う。乱数シード1729、両側95%の下端が閾値を割れば判定を保留する。点推定自体の未達は不合格。
+- E は impact 内に questions、c、cpp、direct、indirect、cross_file、conditional、empty、large、audited、verified の件数を記録。トップレベルの all_traces と no_total_miss は真偽値。
+- F は repeat、warm、reverse、source_edit、header_edit、fixed_machine の真偽値と、million に各試行の lines、seconds、peak_bytes を記録。G は旧回帰・独立教材試験を読み取る。
+- 既知の違反、全件空、余分な候補のみ、未測定、閾値の両側をテストする。補助証拠を省略した場合は該当条件が未確認になる。
+
+## 工程1　20問の実行
+
+```bash
+cargo build --locked --release -p cpg-analysis --example impact_probe
+python3 -B scripts/benchmark/pilot.py "$legacy/regression" \
+  "${CARGO_TARGET_DIR:-target}/release/examples/impact_probe" > pilot.json
+```
+
+[問題定義](pilot_cases.py) に対象ファイルのハッシュ、観測する関数の定義行、変更対象、正解行、根拠を固定した。ファイル名を省いた根拠行は観測対象ファイルの行。各問とも変更対象自身を候補から除く。定義行でオーバーロードを区別して観測する。変更する側は同名の全オーバーロードを対象とする。明示した2段の設問以外は直接利用だけを尋ねる。開発用にソースを読んで作った正解で、独立した複数人の審査は未実施。
+
+現行 CLI の --impact はシンボル名から前方と後方のノード数を返す。プローブは同じ探索の深さ8で両方向のノードIDを取り出す。METHOD 自身と CONTAINS で所属するノードから、指定範囲の関数へ射影した和集合を主集計にする。方向別も記録する。利用者向けの候補表示、経路説明、自然言語の条件指定はこの測定に含まれない。直接・間接の区別は設問側の条件であり、余分な候補にはより広い意味で関係のある関数も含まれる。
+
+### 初回結果
+
+| 対象 | 完全一致 | 正解と一致した候補 | 余分 | 見逃し |
+| --- | ---: | ---: | ---: | ---: |
+| cJSON | 4/5 | 8 | 0 | 1 |
+| parson | 3/5 | 17 | 3 | 0 |
+| TinyXML-2 | 2/5 | 9 | 6 | 0 |
+| Snappy | 5/5 | 9 | 0 | 0 |
+| 合計 | 14/20 | 43 | 9 | 1 |
+
+合算適合率82.69%、再現率97.73%、F1 89.58%。プロジェクト別平均の適合率86.25%、再現率97.22%。対象を全件見落とした問いは0件。目標の適合率90%、再現率98%にはどちらの集計でも届かない。20問は開発用であり、対象外の関数は採点していない。独立した E の判定は未完了。
+
+### 差が生じた6問
+
+| 変更対象 | 差分と解釈 |
+| --- | --- |
+| cJSON parse_hex4 | 直接の利用先 utf16_literal_to_utf8 は検出。さらに戻り値を使う parse_string（869行）を見逃した。677、705行と869行の CALL 辺はいずれも存在。エクスポート上で対象の辺を同方向にたどり切っても前方27、後方5ノードで止まり、869行に届かない。呼び出し元の関数へ結果を伝える処理を調査する |
+| parson read_file | ファイル読込結果を引数として受け取る文字列解析2関数も返した。直接利用と後続処理の違い |
+| parson json_object_get_value | 1466行の dotget_number も返した。点区切りキーの別関数を通る間接利用 |
+| TinyXML-2 callfopen | ファイル名版から呼ばれる FILE* 版の LoadFile と SaveFile も返した |
+| TinyXML-2 XMLPrinter::VisitEnter | Accept より外側の Print と SaveFile まで候補に含まれた |
+| TinyXML-2 XMLDocument::Accept | 文書の印字を経由する SaveFile と、子の Accept を呼ぶ XMLElement::Accept を含んだ。後者は文書を子にできるかという型・構造条件を要確認 |
+
+元の CLI で20問を再実行し、各問のシード数と両方向のノード数を照合した。4プロジェクトで新たに作ったグラフからも全20問の候補集合が再現した。工程2以降では候補を単純に削ると別の設問の見逃しを増やす恐れがある。直接利用、間接利用、値の伝播を区別した表示を優先する。

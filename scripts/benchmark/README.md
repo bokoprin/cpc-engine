@@ -1,6 +1,6 @@
 # CPC-Engine 商用品質評価基盤
 
-[商用解析品質の定義と到達計画](../../docs/COMMERCIAL_QUALITY_PLAN.md) に、変更影響調査を含む次期受入条件と実装順を記載した。以下は現在実装済みの試験の説明であり、現行の release 判定だけでは次期条件の合格を示せない。
+[商用解析品質の定義と到達計画](../../docs/COMMERCIAL_QUALITY_PLAN.md) の工程0・1は [A〜G 判定と変更影響20問](IMPACT.md) を参照。以下の従来の release 判定と併用する。
 
 ## 評価手順
 
