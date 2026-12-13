@@ -1,5 +1,7 @@
 # CPC-Engine 商用品質評価基盤
 
+[商用解析品質の定義と到達計画](../../docs/COMMERCIAL_QUALITY_PLAN.md) に、変更影響調査を含む次期受入条件と実装順を記載した。以下は現在実装済みの試験の説明であり、現行の release 判定だけでは次期条件の合格を示せない。
+
 ## 評価手順
 
 Linux または WSL の Linux ファイルシステムで実行する。Python 3.12 以降、Rust stable、Clang と LLVM 18 の開発パッケージ、libclang-cpp、g++、Z3、Git、curl が必要。出力先は毎回新しいディレクトリを指定する。
