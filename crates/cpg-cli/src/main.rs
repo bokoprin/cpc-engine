@@ -216,6 +216,27 @@ fn header_has_cpp_or_class_defs(text: &str) -> bool {
 
 mod callers;
 
+// Clang preserves relative spellings from -I. and -I../include. Resolve
+// those in the TU's compilation directory before assigning global file IDs.
+fn header_uri(root: &Path, directory: &Path, raw: &Path) -> String {
+    let path = if raw.is_absolute() {
+        raw.to_path_buf()
+    } else {
+        directory.join(raw)
+    };
+    let resolved = fs::canonicalize(&path).unwrap_or(path);
+    match resolved.strip_prefix(root) {
+        Ok(relative) if !relative.components().any(|c| c == std::path::Component::ParentDir) => {
+            relative.to_string_lossy().replace('\\', "/")
+        }
+        _ => raw
+            .file_name()
+            .unwrap_or(raw.as_os_str())
+            .to_string_lossy()
+            .into_owned(),
+    }
+}
+
 fn main() -> Result<()> {
     let args: Vec<String> = env::args().collect();
     ensure!(
@@ -843,7 +864,7 @@ fn main() -> Result<()> {
                 if li == 0 {
                     local_to_global.push(tu_fid);
                 } else {
-                    let norm = rel_tu_uri(Path::new(raw_path));
+                    let norm = header_uri(&project_dir, &commands[slot].directory, Path::new(raw_path));
                     let gid = if let Some(&existing) = global_file_to_id.get(&norm) {
                         existing
                     } else {
@@ -1162,6 +1183,27 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn same_named_headers_resolve_against_their_compile_directories() {
+        let dir = std::env::temp_dir().join(format!("cpc-header-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let root = dir.canonicalize().unwrap();
+        for name in ["left", "right"] {
+            let base = root.join(name);
+            fs::create_dir(&base).unwrap();
+            let header = base.join("common.h");
+            fs::write(&header, "").unwrap();
+            let expected = format!("{name}/common.h");
+            assert_eq!(header_uri(&root, &base, Path::new("./common.h")), expected);
+            assert_eq!(header_uri(&root, &base, &header), expected);
+            let other = base.join(format!("../{name}/common.h"));
+            assert_eq!(header_uri(&root, &base, &other), expected);
+            fs::remove_file(header).unwrap();
+            fs::remove_dir(base).unwrap();
+        }
+        fs::remove_dir(root).unwrap();
+    }
 
     #[test]
     fn profile_filtering_separates_bugs_from_misra_and_audit() {
