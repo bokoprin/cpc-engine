@@ -17,6 +17,14 @@ Rust + Native C++ Clang LibTooling static analysis engine designed to surpass Jo
 - `crates/cpg-cli`: End-to-end project analyzer CLI.
 - `examples/embedded_ecu`: Multi-TU C verification project combining STM tables (with dead state), function pointer tables, Ops structs, RTOS `send_msg`/`recv_msg`/`post_event`, and shared globals.
 
+## Analysis quality
+
+[Commercial benchmark and acceptance criteria](scripts/benchmark/README.md) cover pinned regressions, labelled graph probes, optional held-out builds and cache consistency. Use `--accuracy fast|precise|exhaustive` to select the worklist limits. The CLI defaults to `precise`. Inspect `analysis-quality.json` for coverage and cutoffs.
+
+```bash
+bash scripts/benchmark/run.sh --suite commercial --out "$(mktemp -d)/quality"
+```
+
 ## Build & Run
 
 ```bash
