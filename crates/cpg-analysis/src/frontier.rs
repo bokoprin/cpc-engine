@@ -77,4 +77,32 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn measure_lost_valuations_under_capacity() {
+        // Five incomparable states. Count concrete assignments lost, including
+        // a control where a later weaker arrival restores full coverage.
+        for shift in 0..5 {
+            for limit in [4, 5] {
+                let mut f = Frontier::default();
+                for i in 0..5 {
+                    let result = f.admit(vec![(shift + i) % 5], limit);
+                    assert_eq!(result, if i < limit { New } else { Limit });
+                }
+                let uncovered = |states: &Frontier| {
+                    (1u32..32)
+                        .filter(|v| !states.0.iter().any(|a| a.iter().all(|x| v & (1 << x) != 0)))
+                        .collect::<Vec<_>>()
+                };
+                let expected = if limit == 4 {
+                    vec![1 << ((shift + 4) % 5)]
+                } else {
+                    vec![]
+                };
+                assert_eq!(uncovered(&f), expected);
+                assert_eq!(f.admit(vec![], limit), New);
+                assert!(uncovered(&f).is_empty());
+            }
+        }
+    }
 }

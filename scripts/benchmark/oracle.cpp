@@ -11,6 +11,7 @@ using namespace clang;
 namespace fs = std::filesystem;
 
 static fs::path root;
+static bool contexts = false;
 static bool invalid = false;
 struct Visitor : RecursiveASTVisitor<Visitor> {
   SourceManager &sm;
@@ -67,7 +68,22 @@ struct Visitor : RecursiveASTVisitor<Visitor> {
       return emit(op->getBeginLoc(), "def", op);
     return true;
   }
+  unsigned templateDepth = 0;
+  bool generated = false;
+  bool TraverseTemplateArgumentLoc(const TemplateArgumentLoc &arg) {
+    ++templateDepth;
+    bool ok = RecursiveASTVisitor<Visitor>::TraverseTemplateArgumentLoc(arg);
+    --templateDepth;
+    return ok;
+  }
   bool VisitFunctionDecl(FunctionDecl *f) {
+    if (contexts && !generated && f->isDefaulted() &&
+        f->doesThisDeclarationHaveABody() && f->getBody()) {
+      generated = true;
+      bool ok = TraverseStmt(f->getBody());
+      generated = false;
+      if (!ok) return false;
+    }
     if (!f->isImplicit() && f->doesThisDeclarationHaveABody())
       return emit(f->getBeginLoc(), "def", f);
     return true;
@@ -79,7 +95,13 @@ struct Visitor : RecursiveASTVisitor<Visitor> {
     auto m = dyn_cast_or_null<CXXMethodDecl>(f);
     if (!f || (m && m->isVirtual()))
       return true;
-    return emit(c->getSourceRange().getBegin(), "call", f);
+    const char *kind = "call";
+    if (contexts) {
+      if (templateDepth) kind = "template";
+      else if (generated) kind = "defaulted";
+      else return true;
+    }
+    return emit(c->getSourceRange().getBegin(), kind, f);
   }
 };
 struct Consumer : ASTConsumer {
@@ -95,7 +117,8 @@ struct Action : ASTFrontendAction {
   }
 };
 int main(int argc, char **argv) {
-  if (argc != 2)
+  contexts = argc == 3 && std::string(argv[2]) == "--contexts";
+  if (argc != 2 && !contexts)
     return 2;
   root = fs::canonical(argv[1]);
   std::string err;
