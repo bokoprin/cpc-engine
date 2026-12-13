@@ -18,6 +18,30 @@ pub struct AndersenResult {
     pub scc_collapsed: usize,
     pub iterations: usize,
     pub truncated: bool,
+    /// Only rejected additions and unfinished work count as truncation.
+    pub coverage: PointsCoverage,
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct PointsCoverage {
+    pub iteration_limit_hit: bool,
+    pub rejected_updates: usize,
+    pub redundant_at_capacity: usize,
+    pub field_capacity_hits: usize,
+}
+
+impl PointsCoverage {
+    fn truncated(&self) -> bool {
+        self.iteration_limit_hit || self.rejected_updates > 0 || self.field_capacity_hits > 0
+    }
+
+    fn at_capacity(&mut self, redundant: bool) {
+        if redundant {
+            self.redundant_at_capacity += 1;
+        } else {
+            self.rejected_updates += 1;
+        }
+    }
 }
 
 impl AndersenResult {
@@ -105,19 +129,30 @@ impl SparseBitSet {
         self.bit_count
     }
 
+    fn covers_word(&self, block: u32, mask: u64) -> bool {
+        self.blocks
+            .binary_search_by_key(&block, |&(b, _)| b)
+            .is_ok_and(|i| mask & !self.blocks[i].1 == 0)
+    }
+
     /// Unions `src` into `self` and appends newly added bit indices into `delta_out`.
-    /// Returns `true` if `max_bits` truncation occurred.
+    /// The threshold applies between atomic deltas, not inside one delta.
+    /// At capacity an already covered source is still a successful no-op.
     fn union_with_delta(
         &mut self,
         src: &SparseBitSet,
         max_bits: usize,
         delta_out: &mut Vec<u32>,
-    ) -> bool {
+        coverage: &mut PointsCoverage,
+    ) {
         if src.blocks.is_empty() {
-            return false;
+            return;
         }
         if self.len_bits() >= max_bits {
-            return true;
+            let redundant = src.len_bits() <= self.len_bits()
+                && src.blocks.iter().all(|&(b, m)| self.covers_word(b, m));
+            coverage.at_capacity(redundant);
+            return;
         }
         let mut i = 0usize;
         let mut j = 0usize;
@@ -158,7 +193,6 @@ impl SparseBitSet {
         }
         self.blocks = merged;
         self.bit_count = new_count;
-        false
     }
 
     fn iter_bits(&self) -> impl Iterator<Item = u32> + '_ {
@@ -193,20 +227,25 @@ fn union_pts_pair(
     dst: usize,
     max_bits: usize,
     delta_out: &mut Vec<u32>,
-) -> bool {
+    coverage: &mut PointsCoverage,
+) {
     if src == dst {
-        return false;
+        return;
     }
     if src < dst {
         let (left, right) = pts.split_at_mut(dst);
-        right[0].union_with_delta(&left[src], max_bits, delta_out)
+        right[0].union_with_delta(&left[src], max_bits, delta_out, coverage)
     } else {
         let (left, right) = pts.split_at_mut(src);
-        left[dst].union_with_delta(&right[0], max_bits, delta_out)
+        left[dst].union_with_delta(&right[0], max_bits, delta_out, coverage)
     }
 }
 
 pub fn solve_andersen_points_to(shards: &[TuShard]) -> AndersenResult {
+    solve_with_limits(shards, 250_000, 65_536)
+}
+
+fn solve_with_limits(shards: &[TuShard], max_iterations: usize, field_capacity: usize) -> AndersenResult {
     let mut str_to_id: FxHashMap<String, u32> = FxHashMap::default();
     let mut id_to_str: Vec<String> = Vec::new();
     let mut intern = |s: &str| -> u32 {
@@ -447,21 +486,20 @@ pub fn solve_andersen_points_to(shards: &[TuShard]) -> AndersenResult {
     }
 
     let mut iterations = 0usize;
-    let mut truncated = false;
-    const MAX_ITERS: usize = 250_000;
+    let mut coverage = PointsCoverage::default();
     const MAX_PTS_PER_VAR: usize = 256;
     const MAX_FIELD_DEPTH: u8 = 2;
     let mut new_bits_buf: Vec<u32> = Vec::with_capacity(64);
     let mut field_cache: FxHashMap<(u32, u32), u32> = FxHashMap::default();
-    let max_total_vars = num_vars + 65_536;
+    let max_total_vars = num_vars.saturating_add(field_capacity);
 
     while let Some(v) = worklist.pop_front() {
         in_wl[v as usize] = false;
-        iterations += 1;
-        if iterations > MAX_ITERS {
-            truncated = true;
+        if iterations == max_iterations {
+            coverage.iteration_limit_hit = true;
             break;
         }
+        iterations += 1;
 
         let delta = std::mem::take(&mut delta_pts[v as usize]);
         if delta.is_empty() {
@@ -478,15 +516,14 @@ pub fn solve_andersen_points_to(shards: &[TuShard]) -> AndersenResult {
                     if ro != lhs && copy_adj_set[ro as usize].insert(lhs) {
                         copy_adj[ro as usize].push(lhs);
                         if !pts[ro as usize].is_empty() {
-                            if union_pts_pair(
+                            union_pts_pair(
                                 &mut pts,
                                 ro as usize,
                                 lhs as usize,
                                 MAX_PTS_PER_VAR,
                                 &mut new_bits_buf,
-                            ) {
-                                truncated = true;
-                            }
+                                &mut coverage,
+                            );
                             if !new_bits_buf.is_empty() {
                                 for &b in &new_bits_buf {
                                     delta_pts[lhs as usize].insert(b);
@@ -513,15 +550,14 @@ pub fn solve_andersen_points_to(shards: &[TuShard]) -> AndersenResult {
                     if rhs != ro && copy_adj_set[rhs as usize].insert(ro) {
                         copy_adj[rhs as usize].push(ro);
                         if !pts[rhs as usize].is_empty() {
-                            if union_pts_pair(
+                            union_pts_pair(
                                 &mut pts,
                                 rhs as usize,
                                 ro as usize,
                                 MAX_PTS_PER_VAR,
                                 &mut new_bits_buf,
-                            ) {
-                                truncated = true;
-                            }
+                                &mut coverage,
+                            );
                             if !new_bits_buf.is_empty() {
                                 for &b in &new_bits_buf {
                                     delta_pts[ro as usize].insert(b);
@@ -546,12 +582,14 @@ pub fn solve_andersen_points_to(shards: &[TuShard]) -> AndersenResult {
                     let (lhs, fid) = fields_by_rhs[v as usize][fi];
                     let depth = field_depth[o as usize];
                     let k_limited = depth >= MAX_FIELD_DEPTH
-                        || last_field_id[o as usize] == Some(fid)
-                        || id_to_str.len() >= max_total_vars;
+                        || last_field_id[o as usize] == Some(fid);
                     let fld_obj = if k_limited {
                         o
                     } else if let Some(&existing) = field_cache.get(&(o, fid)) {
                         existing
+                    } else if id_to_str.len() >= max_total_vars {
+                        coverage.field_capacity_hits += 1;
+                        o
                     } else {
                         let key = format!("{}::{}", id_to_str[o as usize], id_to_str[fid as usize]);
                         let id = id_to_str.len() as u32;
@@ -572,7 +610,8 @@ pub fn solve_andersen_points_to(shards: &[TuShard]) -> AndersenResult {
                         id
                     };
                     if pts[lhs as usize].len_bits() >= MAX_PTS_PER_VAR {
-                        truncated = true;
+                        let known = pts[lhs as usize].covers_word(fld_obj >> 6, 1 << (fld_obj & 63));
+                        coverage.at_capacity(known);
                     } else if pts[lhs as usize].insert(fld_obj) {
                         delta_pts[lhs as usize].insert(fld_obj);
                         if !in_wl[lhs as usize] {
@@ -592,12 +631,14 @@ pub fn solve_andersen_points_to(shards: &[TuShard]) -> AndersenResult {
                     let (rhs, fid) = field_stores_by_lhs[v as usize][fsi];
                     let depth = field_depth[o as usize];
                     let k_limited = depth >= MAX_FIELD_DEPTH
-                        || last_field_id[o as usize] == Some(fid)
-                        || id_to_str.len() >= max_total_vars;
+                        || last_field_id[o as usize] == Some(fid);
                     let fld_obj = if k_limited {
                         o
                     } else if let Some(&existing) = field_cache.get(&(o, fid)) {
                         existing
+                    } else if id_to_str.len() >= max_total_vars {
+                        coverage.field_capacity_hits += 1;
+                        o
                     } else {
                         let key = format!("{}::{}", id_to_str[o as usize], id_to_str[fid as usize]);
                         let id = id_to_str.len() as u32;
@@ -620,15 +661,14 @@ pub fn solve_andersen_points_to(shards: &[TuShard]) -> AndersenResult {
                     if rhs != fld_obj && copy_adj_set[rhs as usize].insert(fld_obj) {
                         copy_adj[rhs as usize].push(fld_obj);
                         if !pts[rhs as usize].is_empty() {
-                            if union_pts_pair(
+                            union_pts_pair(
                                 &mut pts,
                                 rhs as usize,
                                 fld_obj as usize,
                                 MAX_PTS_PER_VAR,
                                 &mut new_bits_buf,
-                            ) {
-                                truncated = true;
-                            }
+                                &mut coverage,
+                            );
                             if !new_bits_buf.is_empty() {
                                 for &b in &new_bits_buf {
                                     delta_pts[fld_obj as usize].insert(b);
@@ -649,9 +689,9 @@ pub fn solve_andersen_points_to(shards: &[TuShard]) -> AndersenResult {
         let n_dsts = copy_adj[v as usize].len();
         for di in 0..n_dsts {
             let dst = copy_adj[v as usize][di];
-            if pts[dst as usize].union_with_delta(&delta, MAX_PTS_PER_VAR, &mut new_bits_buf) {
-                truncated = true;
-            }
+            pts[dst as usize].union_with_delta(
+                &delta, MAX_PTS_PER_VAR, &mut new_bits_buf, &mut coverage,
+            );
             if !new_bits_buf.is_empty() {
                 for &b in &new_bits_buf {
                     delta_pts[dst as usize].insert(b);
@@ -686,7 +726,8 @@ pub fn solve_andersen_points_to(shards: &[TuShard]) -> AndersenResult {
         resolved_alias_vars,
         scc_collapsed,
         iterations,
-        truncated,
+        truncated: coverage.truncated(),
+        coverage,
     }
 }
 
@@ -766,6 +807,84 @@ fn compute_scc_reps(n: usize, adj: &[Vec<u32>]) -> (Vec<u32>, usize) {
 mod tests {
     use super::*;
     use cpg_builder::{PtrConstraint, TuShardBuilder};
+
+    #[test]
+    fn capacity_distinguishes_subset_from_missing_word_or_bit() {
+        let mut target = SparseBitSet::default();
+        for x in [1, 63, 64, 191] {
+            target.insert(x);
+        }
+        for (bits, rejected) in [
+            (vec![], false),
+            (vec![1, 64], false),
+            (vec![1, 63, 64, 191], false),
+            (vec![1, 65], true),
+            (vec![192], true),
+            (vec![1, 63, 64, 191, 192], true),
+        ] {
+            let mut src = SparseBitSet::default();
+            for x in bits {
+                src.insert(x);
+            }
+            let mut status = PointsCoverage::default();
+            let mut delta = Vec::new();
+            target.union_with_delta(&src, 4, &mut delta, &mut status);
+            assert!(delta.is_empty());
+            assert_eq!(status.truncated(), rejected);
+            assert_eq!(status.rejected_updates, usize::from(rejected));
+            assert_eq!(status.redundant_at_capacity, usize::from(!rejected && !src.is_empty()));
+        }
+    }
+
+    #[test]
+    fn large_initial_set_does_not_mask_a_real_drop() {
+        for n in [256, 502] {
+            for novel in [false, true] {
+                let mut b = TuShardBuilder::with_capacity("large.c", n + 2, 0);
+                let dst = b.intern("dst").0;
+                let src = b.intern("src").0;
+                for i in 0..n {
+                    let rhs_sym = b.intern(&format!("object{i}")).0;
+                    b.add_ptr_constraint(PtrConstraint { lhs_sym: dst, rhs_sym, ..Default::default() });
+                }
+                let rhs_sym = b.intern(if novel { "extra" } else { "object255" }).0;
+                b.add_ptr_constraint(PtrConstraint { lhs_sym: src, rhs_sym, ..Default::default() });
+                b.add_ptr_constraint(PtrConstraint { lhs_sym: dst, rhs_sym: src, kind: 1, ..Default::default() });
+                let r = solve_andersen_points_to(&[b.finish()]);
+                assert_eq!(r.pts["dst"].len(), n);
+                assert_eq!(r.truncated, novel);
+                assert_eq!(r.coverage.rejected_updates, usize::from(novel));
+                assert_eq!(r.coverage.redundant_at_capacity, usize::from(!novel));
+            }
+        }
+    }
+
+    #[test]
+    fn exact_worklist_and_field_boundaries() {
+        let empty = solve_with_limits(&[], 0, 0);
+        assert!(!empty.truncated);
+        assert_eq!(empty.iterations, 0);
+        let mut b = TuShardBuilder::with_capacity("limits.c", 4, 0);
+        let p = b.intern("p").0;
+        let rhs_sym = b.intern("obj").0;
+        let lhs_sym = b.intern("out").0;
+        let field_sym = b.intern("field").0;
+        b.add_ptr_constraint(PtrConstraint { lhs_sym: p, rhs_sym, ..Default::default() });
+        for _ in 0..2 {
+            b.add_ptr_constraint(PtrConstraint { lhs_sym, rhs_sym: p, field_sym, kind: 5, ..Default::default() });
+        }
+        let input = [b.finish()];
+        let complete = solve_with_limits(&input, 2, 1);
+        assert_eq!(complete.iterations, 2);
+        assert!(!complete.truncated);
+        assert!(complete.pts["out"].contains("obj::field"));
+        assert_eq!(complete.pts["out"].len(), 1);
+        let cut = solve_with_limits(&input, 1, 1);
+        assert!(cut.truncated && cut.coverage.iteration_limit_hit);
+        assert_eq!(cut.iterations, 1);
+        let cut = solve_with_limits(&input, 2, 0);
+        assert!(cut.truncated && cut.coverage.field_capacity_hits > 0);
+    }
 
     #[test]
     fn andersen_scc_cycle_field_sensitive_and_alias() {

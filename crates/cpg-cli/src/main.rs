@@ -1166,6 +1166,7 @@ fn main() -> Result<()> {
         eprintln!("[Quality] incomplete Clang analysis: {}", incomplete.join(", "));
     }
     let quality = serde_json::json!({
+        "andersen_coverage": andersen.coverage, "andersen_iterations": andersen.iterations,
         "andersen_truncated": andersen.truncated, "ifds_truncated": ifds_taint.truncated,
         "schema": 1, "budget": budget, "incomplete_reasons": incomplete,
         "tus": commands.len(), "clang_tus": clang_units,
