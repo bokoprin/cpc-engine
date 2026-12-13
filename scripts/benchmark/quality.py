@@ -7,7 +7,7 @@ from statistics import mean
 
 import gate
 
-VERSION = "impact-1"
+VERSION = "impact-2"
 EXIT = {"PASS": 0, "FAIL": 1, "INCOMPLETE": 2}
 
 
@@ -67,7 +67,19 @@ def evaluate(report, plan, evidence):
         check(group, key, None if value is None or (sample and value < floor) else value >= floor)
 
     panel = report.get("sections", {}).get("panel", {})
-    regression = report.get("sections", {}).get("regression", {}).get("groups", {})
+    baseline = report.get("sections", {}).get("regression", {})
+    regression = baseline.get("groups", {})
+    for name, row in baseline.get("projects", {}).items():
+        info = row.get("quality", {})
+        work = info.get("budget", {})
+        key = "regression/" + name
+        if not work:
+            check("A", key + "/quality", None)
+            continue
+        check("A", key + "/complete", not work["cutoffs"] and not info["fuzzy_tus"]
+              and not info["andersen_truncated"] and not info["ifds_truncated"])
+        skipped = work.get("path_5_work", {}).get("visit_cap_skips")
+        check("A", key + "/visit_coverage", True if type(skipped) is int and skipped == 0 else None)
     for label, floor in (("C direct", .995), ("C++ direct", .99), ("C++ headers", .98)):
         group = regression.get(label, {})
         for stat in ("macro", "micro", "minimum"):
@@ -92,6 +104,11 @@ def evaluate(report, plan, evidence):
             n = p["pin"]["tus"]
             check("A", p["name"]+"/coverage", n > 0 and q["tus"] == q["clang_tus"] == n
                   and q["fuzzy_tus"] == 0 and q["budget"]["mode"] == "precise")
+            # The visit cap merges or drops arrivals locally, unlike an
+            # aborted query. Their equivalence is not certified.
+            skipped = q["budget"].get("path_5_work", {}).get("visit_cap_skips")
+            check("A", p["name"]+"/visit_coverage",
+                  True if type(skipped) is int and skipped == 0 else None)
             check("A", p["name"]+"/complete", q["budget"]["cutoffs"] == 0
                   and not q["andersen_truncated"] and not q["ifds_truncated"])
         else:

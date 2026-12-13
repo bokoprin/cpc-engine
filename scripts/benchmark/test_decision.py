@@ -9,7 +9,7 @@ class DecisionTest(unittest.TestCase):
                      for i in range(30)]
         self.tp = dict(tp=100, fp=0, fn=0)
         record = dict(quality=dict(tus=1, clang_tus=1, fuzzy_tus=0, andersen_truncated=False,
-                                   ifds_truncated=False, budget=dict(mode="precise", cutoffs=0)),
+                                   ifds_truncated=False, budget=dict(mode="precise", cutoffs=0, path_5_work=dict(visit_cap_skips=0))),
                       direct=self.tp, headers=self.tp)
         group = dict(valid=15, total=15, micro=1, macro=1, minimum=.95, macro_recall=1)
         groups = {k: group for k in ("C direct", "C++ direct", "C++ headers")}
@@ -46,6 +46,11 @@ class DecisionTest(unittest.TestCase):
 
     def test_uncertainty(self):
         self.e["transfer"]["projects"]["0"] = dict(tp=20, fp=80, fn=0)
+        self.assertEqual(self.decision(), "INCOMPLETE")
+
+    def test_uncertain_visits_block_release(self):
+        record = self.report["sections"]["panel"]["projects"]["0"]
+        record["quality"]["budget"]["path_5_work"]["visit_cap_skips"] = 1
         self.assertEqual(self.decision(), "INCOMPLETE")
 
     def test_empty(self):

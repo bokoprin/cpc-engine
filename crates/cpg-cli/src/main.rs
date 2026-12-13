@@ -1111,9 +1111,29 @@ fn main() -> Result<()> {
         }).collect();
         std::fs::write(out_dir.join("points-to.json"), serde_json::to_vec_pretty(&points)?)?;
     }
+    let budget = budget::snapshot();
+    let mut incomplete = Vec::new();
+    if clang_units < commands.len() {
+        incomplete.push("non_clang_units");
+    }
+    if andersen.truncated {
+        incomplete.push("andersen_truncated");
+    }
+    if ifds_taint.truncated {
+        incomplete.push("ifds_truncated");
+    }
+    if budget["cutoffs"].as_u64().unwrap_or(0) > 0 {
+        incomplete.push("worklist_cutoff");
+    }
+    if budget["path_5_work"]["visit_cap_skips"].as_u64().unwrap_or(0) > 0 {
+        incomplete.push("visit_coverage_unverified");
+    }
+    if !incomplete.is_empty() {
+        eprintln!("[Quality] incomplete Clang analysis: {}", incomplete.join(", "));
+    }
     let quality = serde_json::json!({
         "andersen_truncated": andersen.truncated, "ifds_truncated": ifds_taint.truncated,
-        "schema": 1, "budget": budget::snapshot(),
+        "schema": 1, "budget": budget, "incomplete_reasons": incomplete,
         "tus": commands.len(), "clang_tus": clang_units,
         "fuzzy_tus": commands.len() - clang_units,
         "cache_hits": hits, "cache_misses": misses,

@@ -21,7 +21,7 @@ bash scripts/benchmark/run.sh --suite commercial --out "$work/development"
 
 ## モードと精度の観測
 
-CLI の `--accuracy fast|precise|exhaustive` は9か所の作業リストの処理上限を変更する。fast は従来値、標準の precise は4倍、exhaustive は16倍。これらの倍率は精度保証や時間の倍率を表さない。exhaustive にも上限がある。Rust ライブラリ単体は明示的な設定がなければ従来値を使用する。
+CLI の `--accuracy fast|precise|exhaustive` は9か所の作業リストの処理上限を変更する。fast は従来値、標準の precise は基準の4倍、exhaustive は16倍。path_5 の precise と exhaustive は、終点に到達できるノード数を256〜16,384の範囲に収めて基準値とする。これらの倍率は精度保証や時間の倍率を表さない。exhaustive にも上限がある。Rust ライブラリ単体は明示的な設定がなければ従来値を使用する。
 
 ```bash
 target/release/cpg-cli /path/to/project --accuracy precise --out "$work/analysis"
@@ -32,6 +32,8 @@ bash scripts/benchmark/run.sh --suite compare --repeat 3 \
 入力には信頼できるビルドで生成した compile_commands.json を使う。各方式で解析キャッシュが空の状態と全件ヒット状態を照合する。OSのページキャッシュは消去しない。時間比較時は他の重い処理を止めて測定する。呼び出し辺の両端の位置とシンボル、辺種別、MISRA/CERT のルール・位置・確信度をハッシュ化し、同一モードでの再現性を検査する。モード間での差は distinct_outputs と measurements.json に残す。差の正誤には正解データが必要。
 
 `analysis-quality.json` の budget.passes は各処理が従来の上限を超えた回数と実際の打ち切り回数を記録する。zone は関係抽象解釈、abstract は SSA 上の抽象解釈、concurrency は並行性解析。path_1 から path_6 は path_check.rs の各探索箇所に対応する。Andersen と IFDS の打ち切りは別の真偽値。SMT の時間切れやすべての近似を網羅する値ではない。unresolved_indirect は間接扱いの呼び出しのうち出力に宛先辺がない件数。未実体化テンプレートや外部定義も含み得る。誤判定率として使用しない。小例での確認用に `--emit-points-to` を指定すると points-to.json も出力する。
+
+budget.path_5_work は旧固定上限 fixed_limit、最大上限 maximum_limit、従来の上限を超えて継続したクエリ数 extended_queries、最大処理数 peak_pops を記録する。visit_cap_skips は同一地点の既存の4回制限で省略された到着回数。クエリ全体の打ち切りと別に数え、同じ経路の重複を含み得る。回帰群・追加群でこれが正数または未計測なら quality.py の A は合格させない。incomplete_reasons は Clang 以外の処理、Andersen・IFDS の打ち切り、作業リスト打ち切りを示す。空でも全経路の網羅は保証しない。
 
 ## プロジェクト群の事前登録
 

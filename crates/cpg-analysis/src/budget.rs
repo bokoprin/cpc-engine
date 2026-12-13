@@ -70,17 +70,71 @@ const LABELS: [&str; 9] = [
 static BEYOND_FAST: [AtomicU64; LABELS.len()] = [const { AtomicU64::new(0) }; LABELS.len()];
 static STOPPED: [AtomicU64; LABELS.len()] = [const { AtomicU64::new(0) }; LABELS.len()];
 
+// An absolute cap still applies on large graphs. Keep the original fast
+// budget and expose the original fixed threshold for longitudinal comparisons.
+const GRAPH_BASE: usize = 256;
+const MAX_GRAPH_NODES: usize = 16_384;
+static GRAPH_EXTENSIONS: AtomicU64 = AtomicU64::new(0);
+static GRAPH_PEAK: AtomicU64 = AtomicU64::new(0);
+static NODE_LIMITS: AtomicU64 = AtomicU64::new(0);
+
+fn graph_limit(accuracy: Accuracy, nodes: usize) -> usize {
+    let base = match accuracy {
+        Accuracy::Fast => GRAPH_BASE,
+        _ => nodes.clamp(GRAPH_BASE, MAX_GRAPH_NODES),
+    };
+    base * accuracy.factor()
+}
+
+pub(crate) struct GraphBudget {
+    limit: usize,
+    steps: usize,
+    fixed: usize,
+}
+
+impl GraphBudget {
+    pub(crate) fn new(nodes: usize) -> Self {
+        Self {
+            limit: graph_limit(mode(), nodes),
+            steps: 0,
+            fixed: GRAPH_BASE * mode().factor(),
+        }
+    }
+
+    pub(crate) fn exhausted(&mut self) -> bool {
+        self.steps += 1;
+        if self.steps == self.fixed + 1 && self.limit > self.fixed {
+            GRAPH_EXTENSIONS.fetch_add(1, Relaxed);
+        }
+        check(Pass::Path5, self.steps, GRAPH_BASE, self.limit)
+    }
+
+    pub(crate) fn note_node_limit(&self) {
+        NODE_LIMITS.fetch_add(1, Relaxed);
+    }
+}
+
+impl Drop for GraphBudget {
+    fn drop(&mut self) {
+        GRAPH_PEAK.fetch_max(self.steps as u64, Relaxed);
+    }
+}
+
 /// Both checks occur at worklist pops. Count the first extra step once per
 /// invocation, including when the fast mode breaks immediately at that step.
 #[inline]
 pub(crate) fn exceeded(pass: Pass, step: usize, base: usize) -> bool {
+    check(pass, step, base, base.saturating_mul(mode().factor()))
+}
+
+fn check(pass: Pass, step: usize, base: usize, limit: usize) -> bool {
     if step <= base {
         return false;
     }
     if step == base + 1 {
         BEYOND_FAST[pass as usize].fetch_add(1, Relaxed);
     }
-    if step > base.saturating_mul(mode().factor()) {
+    if step > limit {
         STOPPED[pass as usize].fetch_add(1, Relaxed);
         return true;
     }
@@ -100,12 +154,35 @@ pub fn snapshot() -> Value {
             }),
         );
     }
-    json!({"mode":mode().name(),"factor":mode().factor(),"cutoffs":hits,"passes":passes})
+    json!({"mode":mode().name(),"factor":mode().factor(),"cutoffs":hits,"passes":passes,
+        "path_5_work": {
+            "fixed_limit": GRAPH_BASE * mode().factor(),
+            "maximum_limit": graph_limit(mode(), MAX_GRAPH_NODES),
+            "extended_queries": GRAPH_EXTENSIONS.load(Relaxed),
+            "peak_pops": GRAPH_PEAK.load(Relaxed),
+            "visit_cap_skips": NODE_LIMITS.load(Relaxed)
+        }
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn graph_budget_is_finite_and_fast_stays_fixed() {
+        assert_eq!(graph_limit(Accuracy::Fast, 9000), 256);
+        assert_eq!(graph_limit(Accuracy::Precise, 1), 1024);
+        assert_eq!(graph_limit(Accuracy::Precise, 500), 2000);
+        assert_eq!(graph_limit(Accuracy::Precise, usize::MAX), 65536);
+        assert_eq!(graph_limit(Accuracy::Exhaustive, usize::MAX), 262144);
+        let mut budget = GraphBudget::new(1);
+        for _ in 0..GRAPH_BASE {
+            assert!(!budget.exhausted());
+        }
+        assert!(budget.exhausted());
+        assert!(snapshot()["passes"]["path_5"]["cutoffs"].as_u64().unwrap() > 0);
+    }
+
     #[test]
     fn limits_are_explicit_and_bounded() {
         for (name, multiplier) in [("fast", 1), ("precise", 4), ("exhaustive", 16)] {

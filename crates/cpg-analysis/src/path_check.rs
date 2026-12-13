@@ -149,6 +149,7 @@ fn analyze_tu_path_sensitive(
         }
     }
 
+    let reverse_cfg = std::cell::OnceCell::new();
     let lift_to_cfg = |mut nid: u32| -> u32 {
         let mut steps = 0;
         while !is_cfg_node.contains(&nid) && (nid as usize) < n && steps < 16 {
@@ -1197,6 +1198,7 @@ fn analyze_tu_path_sensitive(
                                     read_cfg,
                                     v,
                                     &cfg_adj,
+                                    &reverse_cfg,
                                     fn_conds,
                                     &cfg_reassigns,
                                     &ast_parent,
@@ -1546,6 +1548,7 @@ fn analyze_tu_path_sensitive(
                                             deref_cfg,
                                             v,
                                             &cfg_adj,
+                                            &reverse_cfg,
                                             fn_conds,
                                             &cfg_reassigns,
                                             &ast_parent,
@@ -3226,6 +3229,39 @@ fn is_sum_positive_in_zone(expr: &str, zone: Option<&crate::abstract_interp::Zon
 }
 
 
+type Adjacency = FxHashMap<u32, Vec<u32>>;
+
+/// Exclude nodes outside the destination's reverse reachability set.
+/// The reverse index is shared by queries after CFG construction is complete.
+fn predecessors_of(
+    target: u32,
+    graph: &Adjacency,
+    index: &std::cell::OnceCell<Adjacency>,
+) -> FxHashSet<u32> {
+    let reverse = index.get_or_init(|| {
+        let mut reverse = Adjacency::default();
+        for (&from, edges) in graph {
+            for &to in edges {
+                reverse.entry(to).or_default().push(from);
+            }
+        }
+        reverse
+    });
+    let mut seen = FxHashSet::default();
+    let mut stack = vec![target];
+    seen.insert(target);
+    while let Some(node) = stack.pop() {
+        if let Some(parents) = reverse.get(&node) {
+            for &parent in parents {
+                if seen.insert(parent) {
+                    stack.push(parent);
+                }
+            }
+        }
+    }
+    seen
+}
+
 /// Bounded Disjunctive Path-Splitting Symbolic Verifier (`ExplodedGraph`-style).
 /// Explores CFG paths from `null_cfg` (where `var` was explicitly initialized to `NULL`/`nullptr`)
 /// to `deref_cfg`, maintaining per-path symbolic branch constraints (`RelConstraint`) and pruning
@@ -3237,12 +3273,17 @@ fn disjunctive_null_path_feasible(
     deref_cfg: u32,
     var: &str,
     cfg_adj: &FxHashMap<u32, Vec<u32>>,
+    reverse_cfg: &std::cell::OnceCell<Adjacency>,
     fn_conds: &[&PathCondMeta],
     nonnull_ptr_assigns: &FxHashMap<u32, Vec<&str>>,
     ast_parent: &[u32],
     fn_id: u32,
     s: &TuShard,
 ) -> bool {
+    let relevant = predecessors_of(deref_cfg, cfg_adj, reverse_cfg);
+    if !relevant.contains(&null_cfg) {
+        return false;
+    }
     let mut cond_by_edge: FxHashMap<(u32, u32), Vec<&PathCondMeta>> = FxHashMap::default();
     let mut cond_by_branch: FxHashMap<u32, Vec<&PathCondMeta>> = FxHashMap::default();
     for &pc in fn_conds {
@@ -3305,10 +3346,9 @@ fn disjunctive_null_path_feasible(
     wl.push_back((null_cfg, true, init_rels));
     visited_count.insert((null_cfg, true), 1);
 
-    let mut steps = 0usize;
+    let mut budget = crate::budget::GraphBudget::new(relevant.len());
     while let Some((u, is_null, rels)) = wl.pop_front() {
-        steps += 1;
-        if crate::budget::exceeded(crate::budget::Pass::Path5, steps, 256) {
+        if budget.exhausted() {
             // Budget exhausted -> fail safe (do not report noisy FP)
             return false;
         }
@@ -3316,6 +3356,9 @@ fn disjunctive_null_path_feasible(
             continue;
         };
         for &w in succs {
+            if !relevant.contains(&w) {
+                continue;
+            }
             let mut next_rels = rels.clone();
             let mut added_cond = false;
             if let Some(pcs) = cond_by_edge.get(&(u, w)).or_else(|| cond_by_branch.get(&u)) {
@@ -3402,10 +3445,16 @@ fn disjunctive_null_path_feasible(
                 }
                 continue;
             }
+            // False is absorbing, and can never satisfy the target predicate.
+            if !next_null {
+                continue;
+            }
             let vc = visited_count.entry((w, next_null)).or_default();
             if *vc < 4 {
                 *vc += 1;
                 wl.push_back((w, next_null, next_rels));
+            } else {
+                budget.note_node_limit();
             }
         }
     }
@@ -3548,6 +3597,18 @@ mod tests {
     use crate::points_to::solve_andersen_points_to;
     use cpg_builder::{CallSiteMeta, GuardMeta, PtrConstraint, TuShardBuilder};
     use cpg_core::{EdgeLayer, NodeFlags, NodeKind, Span, SymbolId};
+
+    #[test]
+    fn reverse_reachability_handles_cycles_and_reuses_index() {
+        let mut graph = Adjacency::default();
+        graph.insert(1, vec![2, 3]);
+        graph.insert(2, vec![1, 4]);
+        graph.insert(3, vec![3]);
+        let reverse = std::cell::OnceCell::new();
+        let nodes = predecessors_of(4, &graph, &reverse);
+        assert_eq!(nodes, [1, 2, 4].into_iter().collect());
+        assert_eq!(predecessors_of(7, &graph, &reverse).len(), 1);
+    }
 
     #[test]
     fn loop_realloc_and_static_nonzero_param_suppress_false_positives() {

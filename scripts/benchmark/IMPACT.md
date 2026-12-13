@@ -1,6 +1,8 @@
-# 変更影響調査の開発試験と判定仕様 impact-1
+# 変更影響調査の開発試験と判定仕様 impact-2
 
 [品質計画](../../docs/COMMERCIAL_QUALITY_PLAN.md) の工程0・1。基準版 aca2af1 の解析ロジックを使用。従来の commercial の終了コードは変更していない。新しい判定は明示的に次のコマンドで実行する。
+
+工程2で impact-1 から impact-2 に更新した。ノードごとの訪問回数制限が初めて可視化されたため、回帰群・追加群で省略がある場合や測定記録が欠ける場合は A の当該項目を未確認とする。旧版との単純な合否比較は避ける。工程1の20問と採点範囲は変更していない。
 
 ## 工程0　判定
 
@@ -15,7 +17,7 @@ python3 -B scripts/benchmark/quality.py "$legacy" --plan "$original_plan" --evid
 
 補助証拠は審査済みの集計を受け取る JSON で、生成元の監査記録は別途必要。自己申告の真偽を検証する仕組みは含まない。入力例の構造は [判定テスト](test_decision.py) を参照。テスト中の架空の数値を実績に流用しない。
 
-- version は impact-1、summary_sha256 は legacy/summary.json のバイト列の SHA-256。
+- version は impact-2、summary_sha256 は legacy/summary.json のバイト列の SHA-256。
 - A は unsupported_explained、independent_review、no_silent_failures を真偽値で申告。B は既存の回帰群と追加群から判定する。
 - C の callback と virtual、D の alias、transfer、branch、E の impact は projects に登録名ごとの tp、fp、fn を記録。C は sites と実行捕捉率 observed、D は陰性数 negative も必要。信頼区間はプロジェクト単位で復元抽出を2,000回行う。乱数シード1729、両側95%の下端が閾値を割れば判定を保留する。点推定自体の未達は不合格。
 - E は impact 内に questions、c、cpp、direct、indirect、cross_file、conditional、empty、large、audited、verified の件数を記録。トップレベルの all_traces と no_total_miss は真偽値。

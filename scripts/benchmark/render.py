@@ -59,6 +59,9 @@ def markdown(report):
             q = v.get("quality", {})
             stat = (f"、打ち切り {q['budget']['cutoffs']}、未解決 {q['unresolved_indirect']}/{q['indirect_sites']}"
                     if q else "")
+            work = q.get("budget", {}).get("path_5_work", {})
+            if work:
+                stat += f"、旧上限超過 {work['extended_queries']}、訪問上限による省略 {work['visit_cap_skips']}"
             lines.append(f"- {_esc(n)}　" + (_esc(v['error']) if 'error' in v else
                          f"直接F1 {_pct(v['direct']['f1'])}、ヘッダー再現率 {_pct(v['headers']['recall'])}{stat}"))
         for n,v in sec.get("metrics",{}).items():

@@ -5,8 +5,8 @@
 
 use crate::smt_z3::Interval;
 use cpg_builder::{PathCondMeta, TuShard, NO_INT_VAL};
-use rustc_hash::FxHashMap;
-use std::collections::VecDeque;
+use rustc_hash::{FxHashMap, FxHashSet};
+use std::collections::BTreeSet;
 
 const INF: i64 = i64::MAX / 4;
 
@@ -359,12 +359,27 @@ pub fn run_zone_abstract_interp(
 
     let mut states: FxHashMap<u32, ZoneDomain> = FxHashMap::default();
     let mut visit_cnt: FxHashMap<u32, usize> = FxHashMap::default();
-    let mut wl: VecDeque<u32> = VecDeque::new();
+    // Acyclic predecessors should settle before a join is processed. Compute
+    // postorder iteratively to keep very deep control flow off the call stack.
+    let mut order = FxHashMap::default();
+    let mut seen = FxHashSet::default();
+    let mut stack = vec![(fn_id, false)];
+    while let Some((node, exiting)) = stack.pop() {
+        if exiting {
+            order.insert(node, order.len());
+        } else if seen.insert(node) {
+            stack.push((node, true));
+            if let Some(next) = cfg_adj.get(&node) {
+                stack.extend(next.iter().rev().map(|&child| (child, false)));
+            }
+        }
+    }
+    // A pending key always sees the most recently joined state.
+    let mut pending = BTreeSet::from([(order[&fn_id], fn_id)]);
     states.insert(fn_id, ZoneDomain::new());
-    wl.push_back(fn_id);
 
     let mut steps = 0usize;
-    while let Some(u) = wl.pop_front() {
+    while let Some((_, u)) = pending.pop_last() {
         steps += 1;
         if crate::budget::exceeded(crate::budget::Pass::Zone, steps, 10_000) {
             break;
@@ -401,14 +416,14 @@ pub fn run_zone_abstract_interp(
                     } else {
                         joined.join(&next_state);
                     }
-                    if joined.dim != prev.dim || joined.mat != prev.mat {
-                        *prev = joined;
-                        wl.push_back(w);
+                    if joined.dim == prev.dim && joined.mat == prev.mat {
+                        continue;
                     }
+                    *prev = joined;
                 } else {
                     states.insert(w, next_state);
-                    wl.push_back(w);
                 }
+                pending.insert((order[&w], w));
             }
         }
     }
@@ -419,6 +434,21 @@ pub fn run_zone_abstract_interp(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zone_worklist_visits_chains_joins_and_exits_after_a_cycle() {
+        let shard = cpg_builder::TuShardBuilder::with_capacity("work.c", 8, 8).finish();
+        let mut graph = FxHashMap::default();
+        graph.insert(0, vec![1, 2]);
+        graph.insert(1, vec![3]);
+        graph.insert(2, vec![3]);
+        graph.insert(3, vec![4]);
+        graph.insert(4, vec![1, 5]);
+        graph.insert(6, vec![7]);
+        let states = run_zone_abstract_interp(0, &graph, &[], &shard);
+        assert_eq!(states.len(), 6);
+        assert!((0..=5).all(|n| states.contains_key(&n)));
+    }
 
     #[test]
     fn zone_domain_proves_relational_bounds() {
