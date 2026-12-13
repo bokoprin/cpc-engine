@@ -46,6 +46,21 @@ class ProtocolTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 panel.reference(ref,{"a.c"},src)
 
+    def test_unused_definitions_only_in_supplementary_mode(self):
+        ref = self.root/"truth"
+        data = "tu\ta.c\ndef\tu.h\t5\t\tx\ndef\tu.h\t9\t\tx\n"
+        ref.write_text(data)
+        with self.assertRaises(ValueError):
+            panel.reference(ref, {"a.c"}, {"a.c"})
+        conflict = []
+        calls, defs = panel.reference(ref, {"a.c"}, {"a.c"}, unused_conflicts=conflict)
+        self.assertEqual((calls,defs), (set(), {("u.h",5),("u.h",9)}))
+        self.assertEqual(len(conflict), 1)
+        for source in ["a.c","u.h"]:
+            ref.write_text(data+f"call\t{source}\t8\t\tx\n")
+            with self.assertRaises(ValueError):
+                panel.reference(ref, {"a.c"}, {"a.c"}, unused_conflicts=[])
+
     def test_duplicate_and_unsafe_names(self):
         path = self.root/"plan"
         for names in [["x","x"],["../escape"],[".."],[]]:

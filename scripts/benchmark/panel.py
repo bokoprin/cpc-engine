@@ -64,8 +64,11 @@ def freeze(path, output):
     print("Frozen", len(plan), "projects, SHA256", digest(output))
 
 
-def reference(path, tus, sources):
+def reference(path, tus, sources, *, unused_conflicts=None):
+    # Keep the release path strict. Supplementary measurements may retain
+    # every definition site only when no call uses the ambiguous identity.
     seen, definitions, calls = [], {}, []
+    conflicts, referenced = {}, set()
     with path.open() as stream:
         for row in stream:
             fields = row.rstrip("\n").split("\t")
@@ -79,15 +82,24 @@ def reference(path, tus, sources):
                 raise ValueError("invalid reference")
             if kind == "def":
                 if definitions.setdefault(key,position) != position:
-                    raise ValueError(f"conflicting definitions for {key}")
+                    if unused_conflicts is None:
+                        raise ValueError(f"conflicting definitions for {key}")
+                    conflicts.setdefault(key, {definitions[key]}).add(position)
             elif kind == "call":
+                referenced.add(key)
                 if file in sources:
                     calls.append((position,key))
             else:
                 raise ValueError("invalid reference record")
     if Counter(seen) != Counter(tus):
         raise ValueError("incomplete oracle")
-    return {(p,definitions[k]) for p,k in calls if k in definitions}, set(definitions.values())
+    if referenced.intersection(conflicts):
+        raise ValueError("ambiguous target of a call")
+    positions = set(definitions.values())
+    for key, sites in conflicts.items():
+        positions.update(sites)
+        unused_conflicts.append(dict(identity=key, sites=sorted(sites)))
+    return {(p,definitions[k]) for p,k in calls if k in definitions}, positions
 
 
 def score_one(opts, row, dest):
