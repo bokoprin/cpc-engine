@@ -366,7 +366,7 @@ pub fn run_zone_abstract_interp(
     let mut steps = 0usize;
     while let Some(u) = wl.pop_front() {
         steps += 1;
-        if steps > 10_000 {
+        if crate::budget::exceeded(crate::budget::Pass::Zone, steps, 10_000) {
             break;
         }
         let cur_state = states.get(&u).cloned().unwrap_or_default();

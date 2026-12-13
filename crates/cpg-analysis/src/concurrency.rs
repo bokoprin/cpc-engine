@@ -521,7 +521,7 @@ pub fn run_concurrency_analysis(
                 let mut steps = 0usize;
                 while let Some(u) = wl.pop_front() {
                     steps += 1;
-                    if steps > 10_000 {
+                    if crate::budget::exceeded(crate::budget::Pass::Concurrency, steps, 10_000) {
                         break;
                     }
                     let mut cur_ls = cfg_held.get(&u).cloned().unwrap_or_default();

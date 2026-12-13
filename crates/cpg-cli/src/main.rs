@@ -1,6 +1,6 @@
 mod lsp;
 
-use anyhow::{bail, ensure, Result};
+use anyhow::{bail, ensure, Context, Result};
 use cpg_analysis::{
     analyze_llvm_ssa, compute_function_summaries_with_db, compute_impact, diff_against_baseline,
     link_whole_program, run_audit_with_ifds, run_concurrency_analysis, run_ifds_taint,
@@ -218,7 +218,7 @@ fn main() -> Result<()> {
     let args: Vec<String> = env::args().collect();
     ensure!(
         args.len() >= 2,
-        "Usage:\n  cpg-cli <project_dir> [--out <dir>] [--dialect auto|iar|keil|renesas|ghs|gnu] [--profile all|bug-only|misra] [--exclude-tests] [--baseline <prev.sarif>] [--impact <sym>] ...\n  cpg-cli query <graph.cpgslab> \"<query>\"\n  cpg-cli intercept <work_dir> <out_compile_commands.json> -- <build_cmd...>\n  cpg-cli lsp <findings.sarif>"
+        "Usage:\n  cpg-cli <project_dir> [--out <dir>] [--dialect auto|iar|keil|renesas|ghs|gnu] [--profile all|bug-only|misra] [--accuracy fast|precise|exhaustive] [--emit-points-to] [--exclude-tests] [--baseline <prev.sarif>] [--impact <sym>] ...\n  cpg-cli query <graph.cpgslab> \"<query>\"\n  cpg-cli intercept <work_dir> <out_compile_commands.json> -- <build_cmd...>\n  cpg-cli lsp <findings.sarif>"
     );
 
     match args[1].as_str() {
@@ -322,6 +322,9 @@ fn main() -> Result<()> {
     let mut recursive = true;
     let mut enable_llvm_ir = false;
     let mut fuzzy_mode = false;
+    use cpg_analysis::budget::{self, Accuracy};
+    let mut accuracy = Accuracy::Precise;
+    let mut emit_points_to = false;
     let mut profile = OutputProfile::All;
     let mut exclude_tests = false;
 
@@ -374,6 +377,15 @@ fn main() -> Result<()> {
             }
             "--impact" if i + 1 < args.len() => {
                 impact_sym = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--emit-points-to" => {
+                emit_points_to = true;
+                i += 1;
+            }
+            "--accuracy" => {
+                accuracy = args.get(i + 1).and_then(|name| Accuracy::parse(name))
+                    .context("--accuracy expects fast, precise or exhaustive")?;
                 i += 2;
             }
             "--profile" if i + 1 < args.len() => {
@@ -650,6 +662,8 @@ fn main() -> Result<()> {
         }
     };
     let mut tu_file_names = tu_file_names;
+    budget::configure(accuracy).map_err(|_| anyhow::anyhow!("accuracy already set"))?;
+    let mut clang_units = 0;
     let (mut shards, hits, misses, extract_dt) = if fuzzy_mode || !extractor.extractor_bin.exists() {
         // Include C++ / definition headers (.hpp/.hh/.hxx and class-defining .h) as TUs in fuzzy mode.
         // When compile_commands.json scopes the build, restrict to headers transitively #include'd by
@@ -774,6 +788,7 @@ fn main() -> Result<()> {
                     .filter_map(|(i, s)| s.is_none().then_some(i))
                     .collect();
                 let clang_ok = commands.len() - missing_idxs.len();
+                clang_units = clang_ok;
                 let fuzzy_fb = missing_idxs.len();
                 if !missing_idxs.is_empty() {
                     let fb_cmds: Vec<CompileCommand> = missing_idxs.iter().map(|&i| commands[i].clone()).collect();
@@ -869,6 +884,14 @@ fn main() -> Result<()> {
     let link_summary = linked.summary;
     drop(linked.extra_nodes);
     drop(linked.extra_edges);
+    // Shard-relative call nodes must be remapped before releasing the columns.
+    let mut offset = 0;
+    let mut indirect_sites = Vec::new();
+    for shard in &shards {
+        indirect_sites.extend(shard.call_sites.iter().filter(|c| c.is_indirect != 0)
+            .map(|c| cpg_core::NodeId(offset + c.call_node)));
+        offset += shard.num_nodes() as u32;
+    }
     shards.iter_mut().for_each(TuShard::release_merged_columns);
 
     println!(
@@ -1075,6 +1098,30 @@ fn main() -> Result<()> {
         neo4j_stats.num_edges,
         out_dir.display(),
     );
+
+    let indirect = graph.edge_layer(EdgeLayer::IndirectCall);
+    let unresolved = indirect_sites.iter().filter(|&&node| {
+        indirect.as_ref().map_or(true, |layer| layer.neighbors(node).is_empty())
+    }).count();
+    if emit_points_to {
+        let points: std::collections::BTreeMap<_, _> = andersen.pts.iter().map(|(name, targets)| {
+            let mut sorted: Vec<_> = targets.iter().collect();
+            sorted.sort_unstable();
+            (name, sorted)
+        }).collect();
+        std::fs::write(out_dir.join("points-to.json"), serde_json::to_vec_pretty(&points)?)?;
+    }
+    let quality = serde_json::json!({
+        "andersen_truncated": andersen.truncated, "ifds_truncated": ifds_taint.truncated,
+        "schema": 1, "budget": budget::snapshot(),
+        "tus": commands.len(), "clang_tus": clang_units,
+        "fuzzy_tus": commands.len() - clang_units,
+        "cache_hits": hits, "cache_misses": misses,
+        "indirect_sites": indirect_sites.len(), "unresolved_indirect": unresolved,
+        "extract_ms": extract_dt.as_secs_f64()*1000.0,
+        "analysis_ms": deep_dt.as_secs_f64()*1000.0,
+    });
+    std::fs::write(out_dir.join("analysis-quality.json"), serde_json::to_vec_pretty(&quality)?)?;
 
     Ok(())
 }

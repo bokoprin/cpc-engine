@@ -4555,7 +4555,7 @@ fn analyze_function_ssa_core(
     while let Some(std::cmp::Reverse((_, bid))) = worklist.pop() {
         in_queue.remove(&bid);
         steps += 1;
-        if steps > max_steps {
+        if crate::budget::exceeded(crate::budget::Pass::Abstract, steps, max_steps) {
             break;
         }
         let Some(&blk) = block_map.get(&bid) else { continue };

@@ -1437,7 +1437,7 @@ fn analyze_tu_path_sensitive(
                                         let mut steps = 0usize;
                                         while let Some(cur) = q.pop_front() {
                                             steps += 1;
-                                            if steps > 512 {
+                                            if crate::budget::exceeded(crate::budget::Pass::Path1, steps, 512) {
                                                 break;
                                             }
                                             if cur == use_cfg {
@@ -2212,7 +2212,7 @@ fn analyze_tu_path_sensitive(
                         let mut steps = 0usize;
                         while let Some(u) = q.pop_front() {
                             steps += 1;
-                            if steps > 2000 {
+                            if crate::budget::exceeded(crate::budget::Pass::Path2, steps, 2000) {
                                 break;
                             }
                             if u == call_cfg {
@@ -2270,7 +2270,7 @@ fn analyze_tu_path_sensitive(
                             let mut steps = 0usize;
                             while let Some(u) = q.pop_front() {
                                 steps += 1;
-                                if steps > 2000 {
+                                if crate::budget::exceeded(crate::budget::Pass::Path3, steps, 2000) {
                                     break;
                                 }
                                 if check_nodes.contains(&u) {
@@ -2354,7 +2354,7 @@ fn analyze_tu_path_sensitive(
             while let Some(u) = wl.pop_front() {
                 visited_once.insert(u);
                 steps += 1;
-                if steps > 50_000 {
+                if crate::budget::exceeded(crate::budget::Pass::Path4, steps, 50_000) {
                     break;
                 }
                 let mut out_map = in_freed.get(&u).cloned().unwrap_or_default();
@@ -3308,7 +3308,7 @@ fn disjunctive_null_path_feasible(
     let mut steps = 0usize;
     while let Some((u, is_null, rels)) = wl.pop_front() {
         steps += 1;
-        if steps > 256 {
+        if crate::budget::exceeded(crate::budget::Pass::Path5, steps, 256) {
             // Budget exhausted -> fail safe (do not report noisy FP)
             return false;
         }
@@ -3475,7 +3475,7 @@ fn heap_null_path_feasible(
     let mut steps = 0usize;
     while let Some((u, rels)) = wl.pop_front() {
         steps += 1;
-        if steps > 256 {
+        if crate::budget::exceeded(crate::budget::Pass::Path6, steps, 256) {
             return true; // Budget exhausted -> conservative
         }
         let Some(succs) = cfg_adj.get(&u) else {
