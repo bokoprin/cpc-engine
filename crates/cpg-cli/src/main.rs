@@ -214,11 +214,13 @@ fn header_has_cpp_or_class_defs(text: &str) -> bool {
     false
 }
 
+mod callers;
+
 fn main() -> Result<()> {
     let args: Vec<String> = env::args().collect();
     ensure!(
         args.len() >= 2,
-        "Usage:\n  cpg-cli <project_dir> [--out <dir>] [--dialect auto|iar|keil|renesas|ghs|gnu] [--profile all|bug-only|misra] [--accuracy fast|precise|exhaustive] [--emit-points-to] [--exclude-tests] [--baseline <prev.sarif>] [--impact <sym>] ...\n  cpg-cli query <graph.cpgslab> \"<query>\"\n  cpg-cli intercept <work_dir> <out_compile_commands.json> -- <build_cmd...>\n  cpg-cli lsp <findings.sarif>"
+        "Usage:\n  cpg-cli <project_dir> [--out <dir>] [--dialect auto|iar|keil|renesas|ghs|gnu] [--profile all|bug-only|misra] [--accuracy fast|precise|exhaustive] [--emit-points-to] [--exclude-tests] [--baseline <prev.sarif>] [--impact <sym>] [--impact-depth 1..32] ...\n  cpg-cli query <graph.cpgslab> \"<query>\"\n  cpg-cli intercept <work_dir> <out_compile_commands.json> -- <build_cmd...>\n  cpg-cli lsp <findings.sarif>"
     );
 
     match args[1].as_str() {
@@ -318,7 +320,8 @@ fn main() -> Result<()> {
     let mut dialect = CompilerDialect::Auto;
     let mut extra_flags: Vec<String> = Vec::new();
     let mut excludes: Vec<String> = Vec::new();
-    let mut impact_sym: Option<String> = None;
+    let mut impacts = Vec::new();
+    let mut impact_depth = 2usize;
     let mut recursive = true;
     let mut enable_llvm_ir = false;
     let mut fuzzy_mode = false;
@@ -376,7 +379,13 @@ fn main() -> Result<()> {
                 i += 2;
             }
             "--impact" if i + 1 < args.len() => {
-                impact_sym = Some(args[i + 1].clone());
+                ensure!(!args[i + 1].trim().is_empty(), "empty impact symbol");
+                impacts.push(args[i + 1].clone());
+                i += 2;
+            }
+            "--impact-depth" if i + 1 < args.len() => {
+                impact_depth = args[i + 1].parse()?;
+                ensure!((1..=32).contains(&impact_depth), "impact depth must be 1..32");
                 i += 2;
             }
             "--emit-points-to" => {
@@ -1040,12 +1049,16 @@ fn main() -> Result<()> {
         fg_verify.string_pool_count,
     );
 
-    if let Some(ref sym) = impact_sym {
+    for sym in &impacts {
         let imp = compute_impact(&graph, sym, 8);
         println!(
             "[Impact] symbol=`{}` | seeds: {} | forward_impact: {} nodes | backward_deps: {} nodes",
             imp.symbol, imp.seed_nodes, imp.forward_impact_nodes, imp.backward_dependency_nodes
         );
+    }
+
+    if !impacts.is_empty() {
+        callers::export(&graph, &tu_file_names, &project_dir, &out_dir, &impacts, impact_depth)?;
     }
 
     // 6. Parallel Exports (SARIF 2.1.0, TSV, NDJSON, Mermaid, DOT, Interactive Web UI)

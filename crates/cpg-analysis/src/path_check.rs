@@ -3340,14 +3340,23 @@ fn disjunctive_null_path_feasible(
         }
     }
 
-    // Worklist of (cfg_node, is_null, path_rels)
-    let mut wl: VecDeque<(u32, bool, Vec<RelConstraint>)> = VecDeque::new();
-    let mut visited_count: FxHashMap<(u32, bool), u8> = FxHashMap::default();
-    wl.push_back((null_cfg, true, init_rels));
-    visited_count.insert((null_cfg, true), 1);
+    // Intern ordered prefixes only for observation. Do not change scheduling,
+    // the four admission slots, or the constraints passed to the solver.
+    let mut prefixes = FxHashMap::default();
+    let mut intern = |mut prefix: usize, tail: &[RelConstraint]| {
+        for item in tail {
+            let id = prefixes.len() + 1;
+            prefix = *prefixes.entry((prefix, item.clone())).or_insert(id);
+        }
+        prefix
+    };
+    let initial = intern(0, &init_rels);
+    let mut wl = VecDeque::from([(null_cfg, true, init_rels, initial)]);
+    let mut admissions: FxHashMap<(u32, bool), Vec<usize>> = FxHashMap::default();
+    admissions.insert((null_cfg, true), vec![initial]);
 
     let mut budget = crate::budget::GraphBudget::new(relevant.len());
-    while let Some((u, is_null, rels)) = wl.pop_front() {
+    while let Some((u, is_null, rels, prefix)) = wl.pop_front() {
         if budget.exhausted() {
             // Budget exhausted -> fail safe (do not report noisy FP)
             return false;
@@ -3449,12 +3458,13 @@ fn disjunctive_null_path_feasible(
             if !next_null {
                 continue;
             }
-            let vc = visited_count.entry((w, next_null)).or_default();
-            if *vc < 4 {
-                *vc += 1;
-                wl.push_back((w, next_null, next_rels));
+            let id = intern(prefix, &next_rels[rels.len()..]);
+            let admitted = admissions.entry((w, next_null)).or_default();
+            if admitted.len() < 4 {
+                admitted.push(id);
+                wl.push_back((w, next_null, next_rels, id));
             } else {
-                budget.note_node_limit();
+                budget.note_node_limit(admitted.contains(&id));
             }
         }
     }

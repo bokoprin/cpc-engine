@@ -60,3 +60,31 @@ python3 -B scripts/benchmark/pilot.py "$legacy/regression" \
 | TinyXML-2 XMLDocument::Accept | 文書の印字を経由する SaveFile と、子の Accept を呼ぶ XMLElement::Accept を含んだ。後者は文書を子にできるかという型・構造条件を要確認 |
 
 元の CLI で20問を再実行し、各問のシード数と両方向のノード数を照合した。4プロジェクトで新たに作ったグラフからも全20問の候補集合が再現した。工程2以降では候補を単純に削ると別の設問の見逃しを増やす恐れがある。直接利用、間接利用、値の伝播を区別した表示を優先する。
+
+## 工程3　呼び出し元の調査
+
+`cpg-cli src --out result --impact foo --impact bar --impact-depth 2`
+で result/impact.json を生成する。段数は1〜32、既定2。既存のコンソールの
+スライス集計は従来通り深さ8。JSONは完全一致する定義をすべて起点に、
+CALL と INDIRECT_CALL を逆向きにたどる。起点を除いた各呼び出し元に
+最短経路を1本添える。各段の from は呼び出される定義、to は呼び出し元、
+site は呼び出し位置、target_count は同種の辺での候補数を表す。
+not_found と候補なしを区別する。多候補は実行可能性を保証しない。
+値の伝播や戻り値への影響には別途確認が必要。
+
+```sh
+python3 -B scripts/benchmark/caller_eval.py --cli target/release/cpg-cli \
+  --extractor tools/cpg-clang-extract/cpg-clang-extract --out /tmp/caller-run \
+  --regression /path/to/commercial/regression
+```
+
+出力は新規ディレクトリを使う。最後の引数を省くとCI用の合成試験のみ。
+既存20問では同じ観測範囲・正解表を使い、2段と指定した4問以外は
+距離1に絞る。範囲外も含め根拠の各段をCSVの位置・呼び出し辺・所属と照合。
+旧 pilot.py は従来の投影を測るため併存する。transfer.cpp は別名と
+選定したグラフ辺を照合し、2分岐も実行する。実行結果は静的な戻り値・
+副作用の正解率に含めない。いずれも開発用で、独立評価には算入しない。
+
+path_5_work.matching_arrivals は訪問上限で省略した到着のうち、同じ
+探索で同じノードの受理済み状態と制約列が一致した件数。探索結果の
+同一性を証明するものではなく、visit_cap_skips から差し引かない。

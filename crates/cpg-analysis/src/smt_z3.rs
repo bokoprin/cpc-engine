@@ -167,7 +167,7 @@ pub enum LinearConstraint {
 }
 
 /// Multi-variable relational constraint for Stage-2 SMT / DBM feasibility checking.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
 pub enum RelConstraint {
     VarLtConst(String, i64),
     VarLeConst(String, i64),
