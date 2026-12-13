@@ -9,6 +9,7 @@ pub mod lib_models;
 pub mod fp_flow;
 pub mod linker;
 pub mod misra;
+mod ownership;
 pub mod path_check;
 pub mod points_to;
 pub mod svfg;

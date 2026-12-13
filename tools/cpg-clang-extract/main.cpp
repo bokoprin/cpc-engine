@@ -953,7 +953,7 @@ class CpgExtractorVisitor {
         return false;
     }
 
-    void emit_usr(uint32_t nid, const Decl* D, const std::string& scoped_name, bool is_static) {
+    std::string linkage_usr(const Decl* D, const std::string& scoped_name, bool is_static) {
         bool internal = is_internal_linkage(D, is_static);
         llvm::SmallString<128> usr_buf;
         std::string usr_str;
@@ -970,6 +970,12 @@ class CpgExtractorVisitor {
                 usr_str += "#file=" + decl_file;
             }
         }
+        return usr_str;
+    }
+
+    void emit_usr(uint32_t nid, const Decl* D, const std::string& scoped_name, bool is_static) {
+        const bool internal = is_internal_linkage(D, is_static);
+        const auto usr_str = linkage_usr(D, scoped_name, is_static);
         SymbolUsrMeta um{};
         um.node_id = nid;
         um.usr_sym = S.intern(usr_str);
@@ -2452,6 +2458,9 @@ class CpgExtractorVisitor {
         uint32_t cdg_ctrl
     ) {
         if (!St) return prev_cfg;
+        // Attributes such as [[likely]] and #pragma clang loop wrap the
+        // executable statement. They do not introduce a control-flow node.
+        while (const auto* attr = dyn_cast<AttributedStmt>(St)) St = attr->getSubStmt();
 
         uint8_t flags = NF_NONE;
         if (St->getBeginLoc().isMacroID()) flags |= NF_IS_MACRO_EXPANDED;
@@ -2477,10 +2486,15 @@ class CpgExtractorVisitor {
         }
 
         if (const auto* ifs = dyn_cast<IfStmt>(St)) {
+            auto entry_cfg = prev_cfg;
+            if (const Stmt* init = ifs->getInit())
+                entry_cfg = visit_stmt(init, parent_ast, entry_cfg, cdg_ctrl);
+            if (const Stmt* decl = ifs->getConditionVariableDeclStmt())
+                entry_cfg = visit_stmt(decl, parent_ast, entry_cfg, cdg_ctrl);
             uint32_t nid = S.add_node(NK_IfStmt, flags, SYM_NONE, SYM_NONE, sp);
             stmt_to_nid[St] = nid;
             S.edges_ast.emplace_back(parent_ast, nid);
-            connect_cfg(prev_cfg, nid);
+            connect_cfg(entry_cfg, nid);
             if (cdg_ctrl != SYM_NONE) S.edges_cdg.emplace_back(cdg_ctrl, nid);
 
             std::vector<std::string> then_null, else_null, then_bounds, else_bounds;
@@ -2569,11 +2583,16 @@ class CpgExtractorVisitor {
         }
 
         if (const auto* sw = dyn_cast<SwitchStmt>(St)) {
+            auto entry_cfg = prev_cfg;
+            if (const Stmt* init = sw->getInit())
+                entry_cfg = visit_stmt(init, parent_ast, entry_cfg, cdg_ctrl);
+            if (const Stmt* decl = sw->getConditionVariableDeclStmt())
+                entry_cfg = visit_stmt(decl, parent_ast, entry_cfg, cdg_ctrl);
             uint32_t cond_sym = S.intern(extract_expr_symbol(sw->getCond()));
             uint32_t nid = S.add_node(NK_SwitchStmt, flags, cond_sym, SYM_NONE, sp);
             stmt_to_nid[St] = nid;
             S.edges_ast.emplace_back(parent_ast, nid);
-            connect_cfg(prev_cfg, nid);
+            connect_cfg(entry_cfg, nid);
             if (cdg_ctrl != SYM_NONE) S.edges_cdg.emplace_back(cdg_ctrl, nid);
             visit_expr(sw->getCond(), nid, false);
             uint32_t saved_cond = current_switch_cond;
@@ -2614,6 +2633,8 @@ class CpgExtractorVisitor {
                 if (fs->getInit()) visit_stmt(fs->getInit(), nid, {nid}, nid);
                 auto saved_ln = active_null_guards;
                 auto saved_lb = active_bounds_guards;
+                if (const Stmt* decl = fs->getConditionVariableDeclStmt())
+                    visit_stmt(decl, nid, {nid}, nid);
                 if (fs->getCond()) {
                     std::vector<std::string> tn, en, tb, eb;
                     collect_cond_guards(fs->getCond(), nid, tn, en, tb, eb);
@@ -2628,6 +2649,8 @@ class CpgExtractorVisitor {
             } else if (const auto* ws = dyn_cast<WhileStmt>(St)) {
                 auto saved_ln = active_null_guards;
                 auto saved_lb = active_bounds_guards;
+                if (const Stmt* decl = ws->getConditionVariableDeclStmt())
+                    visit_stmt(decl, nid, {nid}, nid);
                 if (ws->getCond()) {
                     std::vector<std::string> tn, en, tb, eb;
                     collect_cond_guards(ws->getCond(), nid, tn, en, tb, eb);
@@ -2786,28 +2809,88 @@ class CpgExtractorVisitor {
         return prev_cfg;
     }
 
-    // Keep virtual calls indirect, but use the final overrider's USR when a
-    // local reference binds directly to a concrete object of a final class.
-    // A pointer, parameter, explicit qualification or rebinding expression
-    // lacks that proof. Leave those calls to the normal hierarchy lookup.
-    const FunctionDecl* dispatch_decl(const CallExpr* call, const FunctionDecl* callee) {
-        const auto* method = dyn_cast<CXXMethodDecl>(callee);
-        const auto* member = dyn_cast<CXXMemberCallExpr>(call);
-        if (!method || !member || !method->isVirtual() || call->isTypeDependent()) return callee;
+    // A pointer load preserves its binding. All other uses, including taking
+    // its address, binding a reference or capturing by reference, invalidate
+    // our proof. Index once on demand per function, not once per call site.
+    const FunctionDecl* active_function = nullptr;
+    std::unordered_map<const FunctionDecl*, std::unordered_set<const VarDecl*>> unstable_pointers;
+
+    bool stable_pointer(const VarDecl* var) {
+        if (!active_function || var->getDeclContext() != active_function ||
+            !var->hasLocalStorage() || var->getType().isVolatileQualified()) return false;
+        auto entry = unstable_pointers.try_emplace(active_function);
+        auto& unstable = entry.first->second;
+        if (entry.second) {
+            std::vector<const Stmt*> pending{active_function->getBody()};
+            while (!pending.empty()) {
+                const Stmt* st = pending.back();
+                pending.pop_back();
+                if (!st) continue;
+                if (const auto* cast = dyn_cast<ImplicitCastExpr>(st)) {
+                    if (cast->getCastKind() == CK_LValueToRValue &&
+                        isa<DeclRefExpr>(cast->getSubExpr()->IgnoreParens())) continue;
+                }
+                if (const auto* ref = dyn_cast<DeclRefExpr>(st)) {
+                    if (const auto* v = dyn_cast<VarDecl>(ref->getDecl()))
+                        unstable.insert(v);
+                }
+                for (const auto* child : st->children()) pending.push_back(child);
+            }
+        }
+        return !unstable.count(var);
+    }
+
+    // Follow local reference/pointer copies to a concrete object. Never use
+    // the static pointee type of an unknown parameter as its dynamic type.
+    const CXXRecordDecl* receiver_class(const Expr* base) {
+        for (unsigned depth = 0; base && depth < 32; ++depth) {
+            if (base->isTypeDependent() || base->isValueDependent()) break;
+            base = base->IgnoreParenImpCasts();
+            if (const auto* op = dyn_cast<UnaryOperator>(base)) {
+                if (op->getOpcode() != UO_AddrOf && op->getOpcode() != UO_Deref) break;
+                base = op->getSubExpr();
+                continue;
+            }
+            const auto* ref = dyn_cast<DeclRefExpr>(base);
+            const auto* var = ref ? dyn_cast<VarDecl>(ref->getDecl()) : nullptr;
+            if (!var || var->getType()->isDependentType()) break;
+            QualType ty = var->getType();
+            if (!ty->isPointerType() && !ty->isReferenceType())
+                return ty->getAsCXXRecordDecl();
+            if (!var->isLocalVarDecl() || !var->hasInit() || !var->hasLocalStorage()) break;
+            if (ty->isPointerType() && !stable_pointer(var)) break;
+            base = var->getInit();
+        }
+        return nullptr;
+    }
+
+    static bool pure_method(const CXXMethodDecl* method) {
+#if CLANG_VERSION_MAJOR >= 18
+        return method->isPureVirtual();
+#else
+        return method->isPure();
+#endif
+    }
+
+    // Keep the indirect edge kind, but do not expand a proven target again.
+    const CXXMethodDecl* exact_dispatch(const CallExpr* call, const CXXMethodDecl* method) {
+        if (!method || !method->isVirtual() || call->isTypeDependent()) return nullptr;
         const auto* access = dyn_cast<MemberExpr>(call->getCallee()->IgnoreParenImpCasts());
-        if (!access || access->isArrow() || access->hasQualifier()) return callee;
-        const auto* ref = dyn_cast<DeclRefExpr>(access->getBase()->IgnoreParenImpCasts());
-        const auto* binding = ref ? dyn_cast<VarDecl>(ref->getDecl()) : nullptr;
-        if (!binding || !binding->isLocalVarDecl() || !binding->getType()->isReferenceType() ||
-            !binding->hasInit() || binding->getInit()->isTypeDependent()) return callee;
-        const auto* init = dyn_cast<DeclRefExpr>(binding->getInit()->IgnoreParenImpCasts());
-        const auto* object = init ? dyn_cast<VarDecl>(init->getDecl()) : nullptr;
-        if (!object || object->getType()->isReferenceType()) return callee;
-        const auto* cls = object->getType()->getAsCXXRecordDecl();
-        if (!cls || !cls->hasDefinition() || !cls->hasAttr<FinalAttr>() ||
-            !cls->isDerivedFrom(method->getParent())) return callee;
-        const auto* target = method->getCorrespondingMethodDeclaredInClass(cls);
-        return target ? target : callee;
+        if (!access) return nullptr;
+        if (access->hasQualifier()) return method;
+        if (!isa<CXXMemberCallExpr>(call)) return nullptr;
+        const auto* cls = receiver_class(access->getBase());
+        if (!cls || !(cls = cls->getDefinition()) || cls->isDependentType()) return nullptr;
+        // Ambiguous base subobjects require a path-sensitive subobject model.
+        const auto* owner = method->getParent()->getCanonicalDecl();
+        const auto* cur = cls;
+        while (cur->getCanonicalDecl() != owner) {
+            if (cur->getNumBases() != 1) return nullptr;
+            const auto* parent = cur->bases_begin()->getType()->getAsCXXRecordDecl();
+            if (!parent || !(cur = parent->getDefinition())) return nullptr;
+        }
+        const auto* target = method->getCorrespondingMethodInClass(cls);
+        return target && !pure_method(target) ? target : nullptr;
     }
 
     uint32_t visit_expr(const Expr* E, uint32_t parent_ast, bool is_write_ctx) {
@@ -2855,7 +2938,9 @@ class CpgExtractorVisitor {
             uint32_t nid = S.add_node(NK_CallExpr, flags, csym, ty_sym, sp);
             S.edges_ast.emplace_back(parent_ast, nid);
             stmt_to_nid[E] = nid;
-            const auto* target = direct && is_indirect ? dispatch_decl(ce, direct) : direct;
+            const auto* method = dyn_cast_or_null<CXXMethodDecl>(direct);
+            const auto* exact = is_indirect ? exact_dispatch(ce, method) : nullptr;
+            const FunctionDecl* target = exact ? exact : direct;
             if (target) {
                 emit_usr(nid, target->getCanonicalDecl(), target == direct ? callee_name : target->getQualifiedNameAsString(),
                          !target->isExternallyVisible());
@@ -2872,17 +2957,8 @@ class CpgExtractorVisitor {
             meta.arg1_sym = SYM_NONE;
             meta.arg2_sym = SYM_NONE;
             meta.is_indirect = is_indirect ? 1 : 0;
-            // An unqualified virtual call cannot dispatch to a pure base.
-            // Keep qualified calls (which may invoke a pure method's body).
-            if (is_indirect && target) {
-                const auto* access = dyn_cast<MemberExpr>(ce->getCallee()->IgnoreParenImpCasts());
-#if CLANG_VERSION_MAJOR >= 18
-                const bool pure = target->isPureVirtual();
-#else
-                const bool pure = target->isPure();
-#endif
-                if (pure && access && !access->hasQualifier()) meta.is_indirect = 2;
-            }
+            if (exact) meta.is_indirect = 3;
+            else if (is_indirect && method && pure_method(method)) meta.is_indirect = 2;
 
             bool is_input_source = (!is_indirect && (
                 callee_name == "read" || callee_name == "recv" || callee_name == "recvfrom" ||
@@ -3727,16 +3803,16 @@ class CpgExtractorVisitor {
                     b.node_id = nid;
                     b.is_func_ptr = 1;
                     S.init_bindings.push_back(b);
-                    llvm::SmallString<128> base_usr_buf, md_usr_buf;
-                    if (!generate_decl_usr(base_m->getCanonicalDecl(), base_usr_buf) &&
-                        !generate_decl_usr(md->getCanonicalDecl(), md_usr_buf)) {
+                    // Use the same TU-qualified keys as definitions and calls.
+                    // A pure intermediate override cannot itself be dispatched.
+                    if (!pure_method(md)) {
                         InitBinding ub{};
                         ub.row_idx = -2;
                         ub.col_idx = -1;
                         ub.val_int = NO_INT_VAL;
-                        ub.table_sym = S.intern(std::string(base_usr_buf.str()));
+                        ub.table_sym = S.intern(linkage_usr(base_m->getCanonicalDecl(), base_m->getQualifiedNameAsString(), false));
                         ub.field_sym = S.intern(base_m->getNameAsString());
-                        ub.val_sym = S.intern(std::string(md_usr_buf.str()));
+                        ub.val_sym = S.intern(linkage_usr(md->getCanonicalDecl(), scoped_fn, is_static_fn));
                         ub.node_id = nid;
                         ub.is_func_ptr = 1;
                         S.init_bindings.push_back(ub);
@@ -3748,6 +3824,8 @@ class CpgExtractorVisitor {
                 }
             }
 
+            const auto* saved_function = active_function;
+            active_function = fd;
             uint32_t saved_fn = current_fn;
             std::string saved_fn_name = std::move(current_fn_name);
             auto saved_null = active_null_guards;
@@ -3810,12 +3888,14 @@ class CpgExtractorVisitor {
             }
             auto saved_stmt_map = std::move(stmt_to_nid);
             stmt_to_nid.clear();
-            if (fd->hasBody()) {
+            if (fd->doesThisDeclarationHaveABody()) {
                 size_t cfg_edge_start = S.edges_cfg.size();
                 visit_stmt(fd->getBody(), nid, {nid}, SYM_NONE);
                 build_clang_cfg(fd, nid, cfg_edge_start);
             }
             stmt_to_nid = std::move(saved_stmt_map);
+            active_function = saved_function;
+            unstable_pointers.erase(fd);
             current_fn = saved_fn;
             current_fn_name = std::move(saved_fn_name);
             active_null_guards = std::move(saved_null);

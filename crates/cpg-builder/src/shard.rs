@@ -35,7 +35,7 @@ pub struct CallSiteMeta {
     pub arg0_sym: u32,
     pub arg1_sym: u32,
     pub arg2_sym: u32,
-    /// 0 direct, 1 indirect, 2 virtual dispatch through a pure base method.
+    /// 0 direct, 1 indirect, 2 virtual through a pure base, 3 exact virtual target.
     pub is_indirect: u8,
     pub _pad: [u8; 7],
 }

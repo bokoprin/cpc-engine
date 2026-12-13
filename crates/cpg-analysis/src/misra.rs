@@ -34,23 +34,7 @@ pub fn run_misra_cert_rules(graph: &MmapGraph, tu_files: &[String]) -> MisraRepo
         }
     }
 
-    // Propagate owning FunctionDecl down AST edges (single linear BFS)
-    let mut owner_fn = vec![u32::MAX; graph.num_nodes()];
-    if let Some(ast) = graph.edge_layer(EdgeLayer::Ast) {
-        let mut stack: Vec<(u32, u32)> = fn_nodes_set.iter().map(|&f| (f, f)).collect();
-        while let Some((u, fn_id)) = stack.pop() {
-            if owner_fn[u as usize] != u32::MAX {
-                continue;
-            }
-            owner_fn[u as usize] = fn_id;
-            for &v in ast.neighbors(NodeId(u)) {
-                if owner_fn[v.0 as usize] == u32::MAX {
-                    stack.push((v.0, fn_id));
-                }
-            }
-        }
-    }
-
+    let owner_fn = crate::ownership::function_owners(graph);
     for layer in [EdgeLayer::Call, EdgeLayer::IndirectCall] {
         if let Some(csr) = graph.edge_layer(layer) {
             for call_u in 0..graph.num_nodes() {

@@ -743,7 +743,7 @@ pub fn run_concurrency_analysis(
     let g_flags = graph.node_flags();
     let n = graph.num_nodes();
 
-    let mut owner_fn = vec![u32::MAX; n];
+    let owner_fn = crate::ownership::function_owners(graph);
     let mut fn_name_by_gid: FxHashMap<u32, String> = FxHashMap::default();
     let mut fn_name_to_ids: FxHashMap<String, Vec<u32>> = FxHashMap::default();
     for (tu_idx, s) in shards.iter().enumerate() {
@@ -770,27 +770,6 @@ pub fn run_concurrency_analysis(
             }
         }
     }
-    if let Some(ast) = graph.edge_layer(EdgeLayer::Ast) {
-        let mut stack: Vec<(u32, u32)> = (0..n)
-            .filter(|&i| {
-                kinds[i] == NodeKind::FunctionDecl.as_u8()
-                    || kinds[i] == NodeKind::MethodDecl.as_u8()
-            })
-            .map(|i| (i as u32, i as u32))
-            .collect();
-        while let Some((u, fn_id)) = stack.pop() {
-            if owner_fn[u as usize] != u32::MAX {
-                continue;
-            }
-            owner_fn[u as usize] = fn_id;
-            for &v in ast.neighbors(NodeId(u)) {
-                if owner_fn[v.0 as usize] == u32::MAX {
-                    stack.push((v.0, fn_id));
-                }
-            }
-        }
-    }
-
     // Map global function NodeId -> earliest thread-spawn byte offset (for happens-before startup-phase separation).
     // Propagate 2 levels upward (e.g., main() -> init_workers() -> pthread_create()) so pre-spawn calls in main()
     // are recognized as strictly happening-before any spawned worker thread!

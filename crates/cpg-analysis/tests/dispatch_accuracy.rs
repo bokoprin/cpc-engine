@@ -1,0 +1,233 @@
+mod common;
+
+use cpg_analysis::{
+    link_whole_program, run_misra_cert_rules, solve_andersen_points_to, AnalysisConfig,
+};
+use cpg_builder::{merge_and_write_slab, CompileCommand, TuExtractor, TuShard, TuShardBuilder};
+use cpg_clang::ClangNativeExtractor;
+use cpg_core::{EdgeLayer, MmapGraph, NodeFlags, NodeKind, Span};
+use std::collections::{BTreeMap, BTreeSet};
+
+fn extract(name: &str, code: &str) -> TuShard {
+    let directory = std::env::temp_dir();
+    let file = directory.join(format!("cpc-{}-{name}.cpp", std::process::id()));
+    std::fs::write(&file, code).unwrap();
+    let cmd = CompileCommand {
+        directory,
+        file: file.clone(),
+        arguments: vec![
+            "clang++".into(),
+            "-std=c++20".into(),
+            file.to_string_lossy().into_owned(),
+        ],
+    };
+    let result = ClangNativeExtractor::new(common::clang_bin()).extract(&cmd, 0);
+    std::fs::remove_file(file).unwrap();
+    result.unwrap()
+}
+
+fn virtual_targets(name: &str, code: &str) -> Vec<Vec<String>> {
+    let shard = extract(name, code);
+    let shards = std::slice::from_ref(&shard);
+    let linked = link_whole_program(
+        shards,
+        &AnalysisConfig::default(),
+        &solve_andersen_points_to(shards),
+    );
+    let mut by_site = BTreeMap::<u32, BTreeSet<String>>::new();
+    for layer in linked.extra_edges {
+        if layer.layer_id != EdgeLayer::IndirectCall.as_u32() {
+            continue;
+        }
+        for (site, target) in layer.edges {
+            let pos = shard.node_span[site as usize].start_byte;
+            by_site
+                .entry(pos)
+                .or_default()
+                .insert(shard.symbol_str(shard.node_sym[target as usize].0).into());
+        }
+    }
+    by_site
+        .into_values()
+        .map(|s| s.into_iter().collect())
+        .collect()
+}
+
+#[test]
+fn pointers_and_reference_copies_preserve_exact_receivers() {
+    let got = virtual_targets(
+        "aliases",
+        r#"
+    struct B { virtual int f(){return 1;} };
+    struct A:B { int f()override{return 2;} };
+    struct D:A { int f()override{return 3;} };
+    int run(B& unknown){
+        A a; B* p=&a; auto q=p; B& r=*q;
+        return p->f()+(*q).f()+r.f()+unknown.B::f()+unknown.f();
+    }"#,
+    );
+    assert_eq!(
+        got,
+        [
+            vec!["A::f"],
+            vec!["A::f"],
+            vec!["A::f"],
+            vec!["B::f"],
+            vec!["A::f", "B::f", "D::f"]
+        ]
+    );
+}
+
+#[test]
+fn rebinding_escape_and_unknown_input_keep_feasible_overrides() {
+    let got = virtual_targets(
+        "escape",
+        r#"
+    struct B { virtual int f()=0; };
+    struct A final:B { int f()override{return 1;} };
+    struct D final:B { int f()override{return 2;} };
+    void change(B*&);
+    int run(B* other,bool flag){
+        A a; D d; B* p=&a; if(flag)p=&d;
+        B* q=&a; change(q);
+        B* x=&a; B** pp=&x; *pp=&d;
+        return p->f()+q->f()+x->f()+other->f();
+    }"#,
+    );
+    assert_eq!(got, vec![vec!["A::f", "D::f"]; 4]);
+}
+
+#[test]
+fn pure_intermediate_and_internal_linkage() {
+    let got = virtual_targets(
+        "internal",
+        r#"
+    namespace {
+    struct I { virtual int f()=0; };
+    struct M:I { int f() override=0; };
+    struct A:M { int f()override{return 1;} };
+    struct D:M { int f()override{return 2;} };
+    int run(I& x){return x.f();}
+    }"#,
+    );
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].len(), 2);
+    for suffix in ["A::f", "D::f"] {
+        assert!(got[0].iter().any(|s| s.ends_with(suffix)), "{got:?}");
+    }
+}
+
+#[test]
+fn control_initializers_and_attributed_statements_are_evaluated_once() {
+    let s = extract(
+        "statements",
+        r#"
+    int get();
+    int run();
+    int run() {
+        if(int i=get();i) [[likely]] get();
+        if(int j=get()) get();
+        switch(int k=get();k){default:break;}
+        while(int l=get()) break;
+        for(; int m=get();) break;
+        #pragma clang loop unroll(disable)
+        for(int i=0;i<2;++i) get();
+        return 0;
+    }"#,
+    );
+    let sites: Vec<_> = s
+        .call_sites
+        .iter()
+        .filter(|c| s.symbol_str(c.callee_sym) == "get")
+        .collect();
+    let positions: BTreeSet<_> = sites
+        .iter()
+        .map(|cs| s.node_span[cs.call_node as usize].start_byte)
+        .collect();
+    assert_eq!(positions.len(), 8);
+    assert_eq!(sites.len(), 8);
+    assert!(sites
+        .iter()
+        .all(|cs| s.node_flags[cs.enclosing_fn as usize] & NodeFlags::IS_DEFINITION != 0));
+}
+
+#[test]
+fn nested_function_boundaries_do_not_depend_on_order_or_depth() {
+    let path = std::env::temp_dir().join(format!("cpc-owner-{}.slab", std::process::id()));
+    for pad in 0..16 {
+        for reverse in [false, true] {
+            for depth in 0..3 {
+                for case in 0..4 {
+                    let mut b = TuShardBuilder::with_capacity("sample.cpp", 48, 48);
+                    let ty = b.intern("int ()");
+                    let mut node = |kind, flags, name, pos| {
+                        let sym = b.intern(name);
+                        b.add_node(
+                            kind,
+                            flags,
+                            sym,
+                            ty,
+                            Span {
+                                file_id: 0,
+                                start_byte: pos,
+                                len: 1,
+                            },
+                        )
+                    };
+                    for _ in 0..pad {
+                        node(NodeKind::BlockStmt, 0, "pad", 1);
+                    }
+                    let mut function = |inner| {
+                        if inner {
+                            node(NodeKind::MethodDecl, NodeFlags::IS_DEFINITION, "inner", 20)
+                        } else {
+                            node(
+                                NodeKind::FunctionDecl,
+                                NodeFlags::IS_DEFINITION,
+                                "outer",
+                                10,
+                            )
+                        }
+                    };
+                    let first = function(reverse);
+                    let second = function(!reverse);
+                    let (outer, inner) = if reverse {
+                        (second, first)
+                    } else {
+                        (first, second)
+                    };
+                    let call = node(NodeKind::CallExpr, 0, "callee", 40);
+                    let other = node(NodeKind::CallExpr, 0, "second", 41);
+                    let blocks: Vec<_> = (0..depth)
+                        .map(|i| node(NodeKind::BlockStmt, 0, "body", 30 + i))
+                        .collect();
+                    b.add_edge(EdgeLayer::Ast, outer, inner);
+                    let mut parent = if case == 2 { outer } else { inner };
+                    for block in blocks {
+                        b.add_edge(EdgeLayer::Ast, parent, block);
+                        parent = block;
+                    }
+                    b.add_edge(EdgeLayer::Ast, parent, call);
+                    b.add_edge(EdgeLayer::Call, call, if case == 1 { inner } else { outer });
+                    if case == 3 {
+                        b.add_edge(EdgeLayer::Ast, outer, other);
+                        b.add_edge(EdgeLayer::IndirectCall, other, inner);
+                    }
+                    merge_and_write_slab(&[b.finish()], &path).unwrap();
+                    let g = MmapGraph::open(&path).unwrap();
+                    let report = run_misra_cert_rules(&g, &[]);
+                    drop(g);
+                    std::fs::remove_file(&path).unwrap();
+                    assert_eq!(
+                        report.recursive_cycles,
+                        usize::from(case != 0),
+                        "{pad}/{reverse}/{depth}/{case}"
+                    );
+                    if case == 3 {
+                        assert!(report.findings[0].message.contains("2 function"));
+                    }
+                }
+            }
+        }
+    }
+}

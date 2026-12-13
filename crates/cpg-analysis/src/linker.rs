@@ -481,7 +481,10 @@ pub fn link_whole_program(
                 if !base_usr.is_empty() && !ov_usr.is_empty() {
                     let target_gid = sym_pool
                         .get(ov_usr)
-                        .and_then(|ouid| usr_fn_defs.get(&ouid).copied())
+                        .and_then(|uid| {
+                            static_usr_fn_defs.get(&(t, uid)).copied()
+                                .or_else(|| usr_fn_defs.get(&uid).copied())
+                        })
                         .unwrap_or(base + b.node_id);
                     usr_overrides.entry(base_usr.to_string()).or_default().insert(target_gid);
                     points_to_edges.push((base + b.node_id, target_gid));
@@ -1304,8 +1307,12 @@ pub fn link_whole_program(
                     // Stage 0: Exact Clang virtual method USR dispatch (eliminates C++ overload collisions).
                     let mut targets: FxHashSet<u32> = FxHashSet::default();
                     if let Some((custr, is_internal_call)) = call_node_usr.get(&(t, cs.call_node)) {
-                        if let Some(ov_set) = usr_overrides.get(custr.as_str()) {
-                            targets.extend(ov_set.iter().copied());
+                        // A qualified call or proven receiver has exactly one
+                        // target, even if the target method itself is not final.
+                        if cs.is_indirect != 3 {
+                            if let Some(ov_set) = usr_overrides.get(custr.as_str()) {
+                                targets.extend(ov_set.iter().copied());
+                            }
                         }
                         let base_def_opt = sym_pool.get(custr.as_str()).and_then(|cuid| {
                             if *is_internal_call {
