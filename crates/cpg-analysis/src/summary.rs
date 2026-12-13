@@ -12,6 +12,9 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 #[derive(Debug, Clone, Default)]
 pub struct FunctionSummaries {
+    /// Possible writes through a formal pointer, not proof of initialization
+    /// or a non-null postcondition. Includes direct forwarding wrappers.
+    pub written_params: FxHashMap<String, FxHashSet<usize>>,
     /// Function name -> set of parameter indices freed by this function (supports arbitrary arg index).
     pub frees_param: FxHashMap<String, FxHashSet<usize>>,
     /// Functions that return heap-allocated / nullable pointers (e.g. `malloc`, `calloc`, custom alloc wrappers).
@@ -242,6 +245,36 @@ pub fn compute_function_summaries_with_db(
                     has_neg_ret: false,
                     has_pos_ret: false,
                 });
+            }
+        }
+
+        // Scalar stores (*dst = value) need not generate points-to constraints.
+        // Match the LHS only, never a dereference on the right hand side.
+        for (&op, children) in &fn_ast_children {
+            let kind = |id: u32| s.node_kind[id as usize];
+            let sym = |id: u32| s.symbol_str(s.node_sym[id as usize].0);
+            if kind(op) != NodeKind::BinaryOp.as_u8() || sym(op) != "=" || children.len() != 2 {
+                continue;
+            }
+            let lhs = children[0];
+            if kind(lhs) != NodeKind::UnaryOp.as_u8() || sym(lhs) != "*" {
+                continue;
+            }
+            let Some(&[base]) = fn_ast_children.get(&lhs).map(Vec::as_slice) else { continue };
+            if kind(base) != NodeKind::Identifier.as_u8() || sym(base).is_empty() {
+                continue;
+            }
+            let mut owner = ast_parent[op as usize];
+            for _ in 0..n {
+                if let Some(&idx) = fn_idx_map.get(&owner) {
+                    let f = &all_fns[idx];
+                    if let Some(pos) = f.params.iter().position(|name| name == sym(base)) {
+                        sum.written_params.entry(f.name.clone()).or_default().insert(pos);
+                    }
+                    break;
+                }
+                let Some(&parent) = ast_parent.get(owner as usize) else { break };
+                owner = parent;
             }
         }
 
@@ -890,6 +923,14 @@ pub fn compute_function_summaries_with_db(
                 } else {
                     &norm_callee
                 };
+                if let Some(writes) = sum.written_params.get(callee).cloned() {
+                    for pos in writes {
+                        let Some(arg) = args.get(pos).filter(|a| !a.is_empty()) else { continue };
+                        if let Some(i) = f.params.iter().position(|p| p == arg) {
+                            changed |= sum.written_params.entry(f.name.clone()).or_default().insert(i);
+                        }
+                    }
+                }
                 // Propagate `frees_param` only on unconditional call sites in wrapper/free-like functions
                 if *is_uncond && allow_free_prop {
                     if let Some(callee_freed) = sum.frees_param.get(callee).cloned() {

@@ -2727,6 +2727,14 @@ class CpgExtractorVisitor {
             if (cdg_ctrl != SYM_NONE) S.edges_cdg.emplace_back(cdg_ctrl, nid);
             if (rs->getRetValue()) {
                 uint32_t rv = visit_expr(rs->getRetValue(), nid, false);
+                // Preserve direct integer returns only. Stripping casts here would
+                // misclassify narrowing conversions such as byte(256).
+                if (rv != SYM_NONE && S.node_kind[rv] == NK_Literal) {
+                    if (const auto* lit = dyn_cast<IntegerLiteral>(rs->getRetValue()->IgnoreParens())) {
+                        if (lit->getValue().getActiveBits() <= 64)
+                            S.node_sym[rv] = S.intern(std::to_string(lit->getValue().getZExtValue()));
+                    }
+                }
                 if (rv != SYM_NONE) S.edges_df.emplace_back(rv, nid);
             }
             for (auto sit = raii_scopes.rbegin(); sit != raii_scopes.rend(); ++sit) {
