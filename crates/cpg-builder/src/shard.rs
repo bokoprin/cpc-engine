@@ -41,6 +41,16 @@ pub struct CallSiteMeta {
 }
 
 impl CallSiteMeta {
+    /// TUSHARD6 bytes 50..53 and SymbolUsrMeta bytes 13..16 encode the
+    /// first 12 C parameters, two bits each. Unspecified types, old shards
+    /// and C++ producers provide zeros. Only integer vs pointer conflicts
+    /// are conclusive; matching kinds do not prove compatible signatures.
+    pub fn conflicts_with(&self, params: &[u8; 3]) -> bool {
+        self._pad[1..4].iter().zip(params).any(|(&a, &b)| {
+            (0..4).any(|i| matches!(((a >> (i*2)) & 3, (b >> (i*2)) & 3), (1, 2) | (2, 1)))
+        })
+    }
+
     /// TUSHARD6 byte 49, formerly reserved. Zero from old or fuzzy
     /// producers means unavailable, never a concrete dispatch prediction.
     pub fn dispatch_kind(&self) -> &'static str {

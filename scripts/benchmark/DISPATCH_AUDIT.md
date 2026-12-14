@@ -32,3 +32,19 @@ python3 -B "$b/dispatch_audit.py" plan.json results/panel "$PWD/dispatch-ref" au
 - Neo4j CSV の DYNAMIC_DISPATCH から抽出器のインラインアセンブリ用疑似ノードを除き、全件数・未解決数を検査する。照合には翻訳単位、ファイル、開始位置、種類を使い、各参照レコードは1回まで使う。参照側にだけある間接式は reference-only.json に残す。余りがある場合や旧版で式分類がない場合は終了値2とし、全件対応した場合だけ0とする。余りは抽出器と参照側の対象範囲を確認する手掛かりであり、実行時の見逃し数とは限らない。
 - audit.json の total と unresolved は位置だけから見た内訳。複数種類の候補がある位置は ambiguous、対応なしは unmatched。engine は抽出時の式分類を照合した集計。旧版のグラフでは engine が null になる。各プロジェクトの sites.json に個別の証拠を残す。
 - 依存式を削除して再現率を算出しない。仮引数に渡される関数がプロジェクト内で定義されるか、利用者から提供されるかは種類だけでは判断できない。独立評価の正解や合否には流用しない。
+
+## libevent の登録経路を追う開発用回帰試験
+
+libevent 5df3037d10556bfcb675bc73e516978b75fc7bc7 の固定パネル用19翻訳単位を root/compile_commands.json に置き、同じ構成の CMake 生成ファイル root/build/compile_commands.json を残す。後者から evdns.c と evthread_pthread.c の最初の項目を加える。元のパネルに変更は加えない。Linux、Clang 18 で実施。
+
+```sh
+CPG_STRICT_CLANG=1 python3 -B scripts/benchmark/libevent_registration.py "$root" "$cli" "$extractor" "$out"
+```
+
+新規出力先の extended.json は実際の入力、result.json は個別の地点と宛先。以下を満たす場合に終了値0、測定値の不一致は2とする。
+
+- Clang が21単位を処理し、指定した25地点に欠落・重複がない。
+- evthread_pthread.c の登録（189行）と evthread.c の代入を経て evthread_id_fn_ の15地点に同じ定義（evthread_pthread.c の宣言先頭85行）が結び付く。利用者が差し替える可能性はある。
+- evdns_getaddrinfo_request の user_cb 8地点、evdns_server_port の user_callback と evbuffer_file_segment の cleanup_cb 各1地点に event.c の通知用関数2個を誤って結び付けない。通知用関数の先頭2引数は整数で、各フィールドの先頭または第2引数はポインタ。この10地点の正しい宛先は網羅判定していない。未解決を正解に数えない。
+
+この試験の合否は指定経路だけに適用する。incomplete_reasons が残る場合は全体の完全性を主張できない。C の関数プロトタイプの先頭12引数を2ビットずつ格納する。TUSHARD6 の CallSiteMeta の dispatch_kind 直後3バイト、SymbolUsrMeta の末尾3バイトを使用し、0は不明、1は整数、2はポインタ。C++、型情報なし、上限外はこの比較による除外を行わない。旧抽出器と新抽出器のキャッシュを混用しない。

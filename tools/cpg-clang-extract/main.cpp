@@ -173,7 +173,8 @@ struct CallSiteMeta {
     uint32_t arg2_sym;
     uint8_t is_indirect;
     uint8_t dispatch_kind;
-    uint8_t _pad[6];
+    uint8_t parameter_kinds[3];
+    uint8_t _pad[3];
 };
 static_assert(sizeof(CallSiteMeta) == 56, "CallSiteMeta must be 56 bytes");
 
@@ -999,6 +1000,20 @@ class CpgExtractorVisitor {
         return usr_str;
     }
 
+    // C prototype parameters only. Zero means no proof. Compare declared
+    // types, never the argument spelling (e.g. an integer null constant).
+    void parameter_kinds(QualType type, uint8_t (&out)[3]) const {
+        if (Ctx.getLangOpts().CPlusPlus || type.isNull()) return;
+        if (type->isFunctionPointerType()) type = type->getPointeeType();
+        const auto* proto = type->getAs<FunctionProtoType>();
+        if (!proto) return;
+        for (unsigned i = 0; i < 12 && i < proto->getNumParams(); ++i) {
+            QualType param = proto->getParamType(i);
+            unsigned kind = param->isPointerType() ? 2 : param->isIntegerType() ? 1 : 0;
+            out[i / 4] |= static_cast<uint8_t>(kind << (2 * (i % 4)));
+        }
+    }
+
     void emit_usr(uint32_t nid, const Decl* D, const std::string& scoped_name, bool is_static) {
         const bool internal = is_internal_linkage(D, is_static);
         const auto usr_str = linkage_usr(D, scoped_name, is_static);
@@ -1007,6 +1022,8 @@ class CpgExtractorVisitor {
         um.usr_sym = S.intern(usr_str);
         um.scoped_sym = S.intern(scoped_name);
         um.is_static = internal ? 1 : 0;
+        if (const auto* fn = dyn_cast_or_null<FunctionDecl>(D))
+            parameter_kinds(fn->getType(), um._pad);
         S.symbol_usrs.push_back(um);
     }
 
@@ -3007,7 +3024,10 @@ class CpgExtractorVisitor {
             meta.arg1_sym = SYM_NONE;
             meta.arg2_sym = SYM_NONE;
             meta.is_indirect = is_indirect ? 1 : 0;
-            if (is_indirect) meta.dispatch_kind = indirect_kind(ce, method);
+            if (is_indirect) {
+                meta.dispatch_kind = indirect_kind(ce, method);
+                parameter_kinds(ce->getCallee()->getType(), meta.parameter_kinds);
+            }
             if (exact) meta.is_indirect = 3;
             else if (is_indirect && method && pure_method(method)) meta.is_indirect = 2;
 
@@ -3561,6 +3581,21 @@ class CpgExtractorVisitor {
                     bool is_const_arr = vt->isArrayType() && vt->getArrayElementTypeNoTypeQual() &&
                                         vt->getAsArrayTypeUnsafe()->getElementType().isConstQualified();
                     if (var->hasGlobalStorage() && !vt.isConstQualified() && !is_const_arr && !is_tls && !is_atomic) {
+                        // Attach a declaration identity to the access itself. Do not
+                        // substitute a spelling when USR generation fails: a bare name
+                        // cannot establish that two translation units share storage.
+                        if (vt->isFunctionPointerType()) {
+                            const auto* decl = var->getCanonicalDecl();
+                            llvm::SmallString<128> usr;
+                            if (!generate_decl_usr(decl, usr) && !usr.empty()) {
+                                SymbolUsrMeta id{};
+                                id.node_id = nid;
+                                id.usr_sym = S.intern(std::string(usr.str()));
+                                id.scoped_sym = SYM_NONE;
+                                id.is_static = !decl->isExternallyVisible();
+                                S.symbol_usrs.push_back(id);
+                            }
+                        }
                         GlobalAccessMeta gm{nid, current_fn, sym, SYM_NONE, static_cast<uint8_t>(is_write_ctx ? 1 : 0), 1, {}};
                         S.global_accesses.push_back(gm);
                     }

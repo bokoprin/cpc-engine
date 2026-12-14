@@ -435,10 +435,14 @@ pub fn link_whole_program(
     // Pass 2: Collect Function Pointer Tables, Ops Structs, vtable Overrides & Dynamic Callbacks
     // -------------------------------------------------------------------------
     // Exact canonical USR maps for direct calls (`call_node -> callee_usr`) and virtual overrides (`base_usr -> {override_gid}`).
+    let mut prototype_kinds = FxHashMap::default();
     let mut call_node_usr: FxHashMap<(usize, u32), (String, bool)> = FxHashMap::default();
     for (t, s) in shards.iter().enumerate() {
         for um in &s.symbol_usrs {
             let lid = um.node_id as usize;
+            if s.node_kind.get(lid) == Some(&NodeKind::FunctionDecl.as_u8()) && um._pad != [0; 3] {
+                prototype_kinds.insert(node_bases[t] + um.node_id, um._pad);
+            }
             if lid < s.node_kind.len() && s.node_kind[lid] == NodeKind::CallExpr.as_u8() {
                 let ustr = s.symbol_str(um.usr_sym);
                 if !ustr.is_empty() {
@@ -599,41 +603,76 @@ pub fn link_whole_program(
         }
     }
 
-    // Map a setter's formal position to the actual global it writes. Both
-    // the assignment and the call must have a global DeclRef child. A local
-    // declaration or a same-named static in another TU cannot use this map.
-    let mut setters: FxHashMap<(u32, usize), Vec<(usize, u32)>> = FxHashMap::default();
-    let mut global_reads = FxHashSet::default();
-    let mut registered: FxHashMap<(usize, u32), FxHashSet<u32>> = FxHashMap::default();
+    // Registration crosses a TU boundary only with a shared Clang identity.
+    // Internal names stay TU-local even for two copies of the same header.
+    #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+    enum Slot<'a> {
+        External(&'a str),
+        Internal(usize, &'a str),
+        Legacy(usize, u32),
+    }
+    let mut setters: FxHashMap<(u32, usize), Vec<Slot>> = FxHashMap::default();
+    let mut global_reads = FxHashMap::default();
+    let mut registered: FxHashMap<Slot, FxHashSet<u32>> = FxHashMap::default();
+    let mut first_slot = FxHashMap::default();
+    let mut ambiguous_slots = FxHashSet::default();
     for (t, s) in shards.iter().enumerate() {
-        if !s.global_accesses.iter().any(|g| g.is_global != 0 && g.is_write != 0) {
+        if !s.global_accesses.iter().any(|g| g.is_global != 0) {
+            continue;
+        }
+        let identities: FxHashMap<_, _> = s.symbol_usrs.iter().filter_map(|u| {
+            if s.node_kind.get(u.node_id as usize) != Some(&NodeKind::Identifier.as_u8()) {
+                return None;
+            }
+            let usr = s.symbol_str(u.usr_sym);
+            if usr.is_empty() { return None }
+            let slot = if u.is_static != 0 { Slot::Internal(t, usr) } else { Slot::External(usr) };
+            Some((u.node_id, slot))
+        }).collect();
+        // Older extractors cannot join units. Avoid scanning an entire AST
+        // for ordinary globals that have neither identity nor a local write.
+        if identities.is_empty() && !s.global_accesses.iter().any(|g| g.is_global != 0 && g.is_write != 0) {
             continue;
         }
         let accesses: FxHashMap<_, _> = s.global_accesses.iter()
             .filter(|g| g.is_global != 0)
             .map(|g| (g.access_node, g))
             .collect();
-        let mut writes = FxHashSet::default();
+        if accesses.is_empty() { continue }
+        let mut writes = FxHashMap::default();
         let Ok(ast) = s.edges.binary_search_by_key(&EdgeLayer::Ast.as_u32(), |(l, _)| *l)
         else { continue };
         for &(parent, child) in &s.edges[ast].1 {
-            if let Some(access) = accesses.get(&child) {
-                if access.is_write != 0 {
-                    writes.insert((parent, access.var_sym));
-                } else if s.node_kind.get(parent as usize) == Some(&NodeKind::CallExpr.as_u8()) {
-                    global_reads.insert((t, parent, access.var_sym));
+            let Some(access) = accesses.get(&child) else { continue };
+            let slot = identities.get(&child).copied().unwrap_or(Slot::Legacy(t, access.var_sym));
+            if identities.contains_key(&child) {
+                let name = s.symbol_str(access.var_sym);
+                if *first_slot.entry(name).or_insert(slot) != slot {
+                    ambiguous_slots.insert(name);
+                }
+            }
+            if access.is_write != 0 {
+                writes.insert((parent, access.var_sym), slot);
+            } else if s.node_kind.get(parent as usize) == Some(&NodeKind::CallExpr.as_u8()) {
+                global_reads.insert((t, parent, access.var_sym), slot);
+            }
+        }
+        for g in &s.global_accesses {
+            if g.rhs_fn_sym == u32::MAX { continue }
+            if let Some(&slot) = writes.get(&(g.access_node, g.var_sym)) {
+                if let Some(target) = resolve_fn(t, s.symbol_str(g.rhs_fn_sym), None) {
+                    registered.entry(slot).or_default().insert(target);
                 }
             }
         }
         for pc in &s.ptr_constraints {
-            if pc.kind != 1 || pc.enclosing_fn == u32::MAX || !writes.contains(&(pc.node_id, pc.lhs_sym)) {
-                continue;
-            }
+            if pc.kind != 1 || pc.enclosing_fn == u32::MAX { continue }
+            let Some(&slot) = writes.get(&(pc.node_id, pc.lhs_sym)) else { continue };
             let owner = node_bases[t] + pc.enclosing_fn;
             let Some(params) = fn_param_names.get(&owner) else { continue };
             let rhs = s.symbol_str(pc.rhs_sym);
             if let Some(idx) = params.iter().position(|p| !p.is_empty() && p == rhs) {
-                setters.entry((owner, idx)).or_default().push((t, pc.lhs_sym));
+                setters.entry((owner, idx)).or_default().push(slot);
             }
         }
     }
@@ -1429,7 +1468,11 @@ pub fn link_whole_program(
                             targets.extend(set.iter().copied());
                         }
                     }
-                    if targets.is_empty() {
+                    let storage = global_reads.get(&(t, cs.call_node, cs.callee_sym));
+                    // A bare points-to set can pool two different file-local
+                    // objects. In that case use only identity-bound registrations.
+                    let collision = storage.is_some() && ambiguous_slots.contains(callee_name);
+                    if targets.is_empty() && !collision {
                         for cand in [callee_name, clean_callee] {
                             if let Some(set) = ptr_key_to_fns.get(cand) {
                                 targets.extend(set.iter().copied());
@@ -1445,6 +1488,7 @@ pub fn link_whole_program(
                     }
                     // Qualified Andersen points-to (do not mix bare field names if qualified keys already matched)
                     for key in [callee_name, clean_callee] {
+                        if collision { break }
                         if let Some(pts_set) = andersen.pts.get(key) {
                             for target_name in pts_set {
                                 if let Some(target_fn) = resolve_fn(t, target_name, arity) {
@@ -1454,10 +1498,8 @@ pub fn link_whole_program(
                         }
                     }
 
-                    if global_reads.contains(&(t, cs.call_node, cs.callee_sym)) {
-                        if let Some(bindings) = registered.get(&(t, cs.callee_sym)) {
-                            targets.extend(bindings.iter().copied());
-                        }
+                    if let Some(bindings) = storage.and_then(|key| registered.get(key)) {
+                        targets.extend(bindings.iter().copied());
                     }
 
                     // Stage 2: Bare field-name fallback ONLY if no qualified target was resolved
@@ -1483,6 +1525,12 @@ pub fn link_whole_program(
                                 }
                             }
                         }
+                    }
+
+                    // Field-name inference may cross unrelated records. Do not
+                    // keep incompatible C prototypes just because arity matches.
+                    if cs.dispatch_kind() == "member" {
+                        targets.retain(|id| !prototype_kinds.get(id).is_some_and(|p| cs.conflicts_with(p)));
                     }
 
                     // Stage 3: Arity filter to prune signature-incompatible false positives
