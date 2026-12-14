@@ -51,6 +51,14 @@ impl CallSiteMeta {
         })
     }
 
+    /// TUSHARD6 bytes 53..56. Group ids are local to one translation unit.
+    /// Bit 23 distinguishes an instantiation from its pattern. Zero is unknown.
+    pub fn template_origin(&self) -> Option<(u32, bool)> {
+        let [lo, mid, hi] = [self._pad[4], self._pad[5], self._pad[6]];
+        let id = u32::from_le_bytes([lo, mid, hi & 0x7f, 0]);
+        (id != 0).then_some((id, hi & 0x80 != 0))
+    }
+
     /// TUSHARD6 byte 49, formerly reserved. Zero from old or fuzzy
     /// producers means unavailable, never a concrete dispatch prediction.
     pub fn dispatch_kind(&self) -> &'static str {

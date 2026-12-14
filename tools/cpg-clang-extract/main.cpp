@@ -174,7 +174,7 @@ struct CallSiteMeta {
     uint8_t is_indirect;
     uint8_t dispatch_kind;
     uint8_t parameter_kinds[3];
-    uint8_t _pad[3];
+    uint8_t template_origin[3];
 };
 static_assert(sizeof(CallSiteMeta) == 56, "CallSiteMeta must be 56 bytes");
 
@@ -2865,6 +2865,20 @@ class CpgExtractorVisitor {
     // its address, binding a reference or capturing by reference, invalidate
     // our proof. Index once on demand per function, not once per call site.
     const FunctionDecl* active_function = nullptr;
+    // TU-local canonical pattern identity. Never infer linkage from an offset.
+    std::unordered_map<const FunctionDecl*, uint32_t> template_groups;
+    uint32_t active_origin = 0;
+
+    uint32_t template_origin(const FunctionDecl* fn) {
+        if (!Ctx.getLangOpts().CPlusPlus) return 0;
+        const auto* pattern = fn->getTemplateInstantiationPattern();
+        if (!pattern && !fn->isDependentContext()) return 0;
+        const auto* key = (pattern ? pattern : fn)->getCanonicalDecl();
+        auto entry = template_groups.try_emplace(key, template_groups.size() + 1);
+        uint32_t group = entry.first->second;
+        if (group >= (1u << 23)) return 0;
+        return group | (pattern ? (1u << 23) : 0);
+    }
     std::unordered_map<const FunctionDecl*, std::unordered_set<const VarDecl*>> unstable_pointers;
 
     bool stable_pointer(const VarDecl* var) {
@@ -2947,6 +2961,12 @@ class CpgExtractorVisitor {
         if (!access) return nullptr;
         if (access->hasQualifier()) return method;
         if (!isa<CXXMemberCallExpr>(call)) return nullptr;
+        // Let Clang prove the final overrider for e.g. a value-returning
+        // factory or a by-value field. A borrowed reference may still vary.
+        if (const auto* target = method->getDevirtualizedMethod(
+                access->getBase(), Ctx.getLangOpts().AppleKext)) {
+            if (!pure_method(target)) return target;
+        }
         const auto* cls = receiver_class(access->getBase());
         if (!cls || !(cls = cls->getDefinition()) || cls->isDependentType()) return nullptr;
         // Ambiguous base subobjects require a path-sensitive subobject model.
@@ -3028,6 +3048,8 @@ class CpgExtractorVisitor {
             }
 
             CallSiteMeta meta{};
+            for (unsigned i = 0; i < 3; ++i)
+                meta.template_origin[i] = static_cast<uint8_t>(active_origin >> (8 * i));
             meta.arg0_int = NO_INT_VAL;
             meta.arg1_int = NO_INT_VAL;
             meta.arg2_int = NO_INT_VAL;
@@ -3936,6 +3958,8 @@ class CpgExtractorVisitor {
 
             const auto* saved_function = active_function;
             active_function = fd;
+            const auto saved_origin = active_origin;
+            active_origin = template_origin(fd);
             uint32_t saved_fn = current_fn;
             std::string saved_fn_name = std::move(current_fn_name);
             auto saved_null = active_null_guards;
@@ -4004,6 +4028,7 @@ class CpgExtractorVisitor {
                 build_clang_cfg(fd, nid, cfg_edge_start);
             }
             stmt_to_nid = std::move(saved_stmt_map);
+            active_origin = saved_origin;
             active_function = saved_function;
             unstable_pointers.erase(fd);
             current_fn = saved_fn;

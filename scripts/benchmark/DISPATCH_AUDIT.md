@@ -48,3 +48,15 @@ CPG_STRICT_CLANG=1 python3 -B scripts/benchmark/libevent_registration.py "$root"
 - evdns_getaddrinfo_request の user_cb 8地点、evdns_server_port の user_callback と evbuffer_file_segment の cleanup_cb 各1地点に event.c の通知用関数2個を誤って結び付けない。通知用関数の先頭2引数は整数で、各フィールドの先頭または第2引数はポインタ。この10地点の正しい宛先は網羅判定していない。未解決を正解に数えない。
 
 この試験の合否は指定経路だけに適用する。incomplete_reasons が残る場合は全体の完全性を主張できない。C の関数プロトタイプの先頭12引数を2ビットずつ格納する。TUSHARD6 の CallSiteMeta の dispatch_kind 直後3バイト、SymbolUsrMeta の末尾3バイトを使用し、0は不明、1は整数、2はポインタ。C++、型情報なし、上限外はこの比較による除外を行わない。旧抽出器と新抽出器のキャッシュを混用しない。
+
+## テンプレートの実体化
+
+dispatch-sites.ndjson の dependent レコードに任意の template_instances を追加した。値は同じグラフ内の CALL ノードIDの配列。直接呼び出しの場合は NDJSON には現れないので neo4j/nodes_data.csv と edges_data.csv を参照する。元の式には実体化先の呼び出し辺を付けず、resolved や未解決数も変えない。実体化とリンク先の確定は個別に確認する。
+
+TUSHARD6 の CallSiteMeta の末尾3バイトをリトルエンディアンで使う。下位23ビットは翻訳単位内の正規化した関数テンプレート宣言のグループ（0は不明）、最上位ビットは実体化を表す。グループ、ファイル、開始位置、長さが一致し、元の依存式が一意の場合だけ対応付ける。マクロ展開フラグ付き、長さゼロ、依存したままの実体化は除外する。関連情報の欠落を未使用の証明には使えない。
+
+```sh
+python3 -B scripts/benchmark/template_audit.py results/panel/Catch2/graph audit/Catch2/dispatch.tsv
+```
+
+別走査の参照と翻訳単位、ファイル、開始位置、呼び出し種別、出現回数を照合する。with_target は宛先のあるインスタンス数。参照は Clang を共有し、テンプレートの対応関係そのものや宛先の正しさを保証しない。独立評価の正解数に含めない。

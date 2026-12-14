@@ -258,3 +258,76 @@ fn included_definitions_keep_initializer_calls_without_a_fake_caller() {
     assert_eq!(sites.len(), 2);
     assert!(sites.iter().all(|cs| cs.enclosing_fn == u32::MAX));
 }
+
+#[test]
+fn value_receivers_exclude_subclasses_but_references_keep_them() {
+    let got = virtual_targets(
+        "value-receivers",
+        r#"
+    struct B { virtual int f(){return 0;} };
+    struct A:B { int f()override{return 1;} };
+    struct D:A { int f()override{return 2;} };
+    struct E:B { int f()override{return 3;} };
+    A make();
+    A& borrow();
+    struct Box { A item; A& ref; };
+    int run(Box& box){
+        return make().f()+borrow().f()+box.item.f()+box.ref.f();
+    }"#,
+    );
+    assert_eq!(
+        got,
+        [
+            vec!["A::f"],
+            vec!["A::f", "D::f"],
+            vec!["A::f"],
+            vec!["A::f", "D::f"]
+        ]
+    );
+}
+
+#[test]
+fn template_instantiations_share_only_their_own_pattern() {
+    let shard = extract(
+        "origins",
+        r#"
+    struct A { virtual int f(){ return 1; } };
+    struct D:A { int f()override{ return 2; } };
+    struct Plain { int f(){ return 3; } };
+    template<class T> int invoke(){ return T{}.f(); }
+    template<class T> int unused(T& t){ return t.f(); }
+    int test(){ return invoke<A>() + invoke<D>() + invoke<Plain>(); }
+    "#,
+    );
+    let mut groups = BTreeMap::new();
+    for call in &shard.call_sites {
+        if let Some((id, instantiated)) = call.template_origin() {
+            let kind = if call.is_indirect == 0 {
+                "direct"
+            } else {
+                call.dispatch_kind()
+            };
+            groups
+                .entry(id)
+                .or_insert_with(Vec::new)
+                .push((instantiated, kind));
+        }
+    }
+    let mut actual: Vec<_> = groups.into_values().collect();
+    for row in &mut actual {
+        row.sort_unstable();
+    }
+    actual.sort_unstable();
+    assert_eq!(
+        actual,
+        [
+            vec![(false, "dependent")],
+            vec![
+                (false, "dependent"),
+                (true, "direct"),
+                (true, "virtual"),
+                (true, "virtual")
+            ],
+        ]
+    );
+}
