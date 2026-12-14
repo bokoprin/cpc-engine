@@ -49,7 +49,10 @@ class ReviewTests(unittest.TestCase):
                 reconcile(self.slots,a,bad)
 
     def test_exclusions(self):
-        for replacement in [self.pins[1],dict(self.pins[0],repository='test/FFmpeg.git')]:
+        for replacement in [self.pins[1],dict(self.pins[0],repository='test/FFmpeg.git'),
+                            dict(self.pins[0],repository='test/curl.git'),
+                            dict(self.pins[0],repository='test/SpdLog.git'),
+                            dict(self.pins[0],repository='test/lua.git')]:
             with self.assertRaises(ValueError):
                 allocate([replacement]+self.pins[1:])
 
