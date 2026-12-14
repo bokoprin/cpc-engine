@@ -71,3 +71,19 @@ class BlindReviewTests(unittest.TestCase):
                 self.pin = hashlib.sha256(data).hexdigest()
                 with self.assertRaises(ValueError):
                     self.status()
+
+    def test_gemini_profile_is_explicit_and_checks_locations(self):
+        def review():
+            return list(check(self.key, self.pin, self.root, self.rows, None, gemini=True).values())
+        self.assertEqual(review(), ['incomplete'])
+        self.rows[0]['reviewer'] = 'gemini-4-neon-high'
+        self.assertEqual(review(), ['reviewed'])
+        with self.assertRaises(ValueError):
+            check(self.key, self.pin, self.root, self.rows, self.rows, gemini=True)
+        self.rows[0]['targets'] = []
+        self.assertEqual(review(), ['check_category'])
+        self.rows[0]['targets'] = None
+        self.assertEqual(review(), ['incomplete'])
+        self.rows[0]['targets'] = [dict(self.target, line=9)]
+        with self.assertRaises(ValueError):
+            review()

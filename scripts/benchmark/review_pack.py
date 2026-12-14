@@ -43,8 +43,8 @@ def filled(obj, *keys):
     return all(isinstance(obj.get(k),str) and obj[k].strip() for k in keys)
 
 
-def compare(slot, a, b):
-    """Require two explicit labels. [] is a reviewed empty set, null is unknown."""
+def _compare(slot, a, b=None):
+    """Validate each supplied label. [] is a reviewed empty set, null is unknown."""
     if not filled(slot, 'file', 'symbol', 'condition'):
         return 'incomplete'
     if type(slot.get('line')) is not int or slot['line'] < 1:
@@ -53,7 +53,7 @@ def compare(slot, a, b):
                for k in ('db_sha256','source_sha256')):
         return 'incomplete'
     labels = []
-    for row in (a,b):
+    for row in ((a, b) if b is not None else (a,)):
         if (row.get('id') != slot['id'] or not filled(row, 'reviewer', 'evidence')
                 or not isinstance(row.get('targets'), list)):
             return 'incomplete'
@@ -66,6 +66,12 @@ def compare(slot, a, b):
         if len(entries) != len(row['targets']):
             return 'incomplete'
         labels.append(entries)
+    if b is None:
+        if not re.fullmatch(r'gemini-[a-z0-9]+(?:[.-][a-z0-9]+)*', a['reviewer']):
+            return 'incomplete'
+        if (slot['category'] == 'empty') != (not labels[0]):
+            return 'check_category'
+        return 'reviewed'
     if a['reviewer'].strip().casefold() == b['reviewer'].strip().casefold():
         return 'incomplete'
     if labels[0] != labels[1]:
@@ -75,12 +81,25 @@ def compare(slot, a, b):
     return 'agreement'
 
 
-def reconcile(slots, left, right):
+def compare(slot, a, b):
+    if b is None:
+        return 'incomplete'
+    return _compare(slot, a, b)
+
+
+def reconcile(slots, left, right, *, gemini=False):
     def index(rows):
         table = {row['id']: row for row in rows}
         if len(table) != len(rows):
             raise ValueError('duplicate review ID')
         return table
+    if gemini:
+        ids, a = index(slots), index(left)
+        if right is not None or not ids or ids.keys() != a.keys():
+            raise ValueError('expected one complete Gemini packet')
+        if len({row.get('reviewer') for row in left}) != 1:
+            raise ValueError('mixed reviewers')
+        return {key: _compare(slot, a[key]) for key, slot in ids.items()}
     ids, a, b = map(index, (slots, left, right))
     if not ids or ids.keys() != a.keys() or ids.keys() != b.keys():
         raise ValueError('question mismatch')

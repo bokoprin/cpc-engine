@@ -82,14 +82,14 @@ def prepare(questions, inputs, out):
     return digest((out/'private.json').read_bytes())
 
 
-def check(private, pin, inputs, left, right):
+def check(private, pin, inputs, left, right, *, gemini=False):
     data = private.read_bytes()
     if digest(data) != pin:
         raise ValueError('changed question manifest')
     slots, revisions = freeze(json.loads(data), inputs, sealed=True)
-    results = reconcile(slots, left, right)
+    results = reconcile(slots, left, right, gemini=gemini)
     by_id = {s['id']:s for s in slots}
-    for row in left + right:
+    for row in left + ([] if gemini else right):
         if isinstance(row.get('targets'), list):
             for target in row['targets']:
                 location(target, revisions[by_id[row['id']]['revision']][0])
@@ -101,8 +101,18 @@ if __name__ == '__main__':
     parser.add_argument('questions', type=Path)
     parser.add_argument('inputs', type=Path)
     parser.add_argument('out', type=Path)
-    parser.add_argument('--check', nargs=3, metavar=('PIN','LEFT','RIGHT'))
+    checks = parser.add_mutually_exclusive_group()
+    checks.add_argument('--gemini', nargs=2, metavar=('PIN', 'ANSWERS'))
+    checks.add_argument('--check', nargs=3, metavar=('PIN','LEFT','RIGHT'))
     args = parser.parse_args()
+    if args.gemini:
+        pin, path = args.gemini
+        answers = json.loads(Path(path).read_bytes())
+        result = check(args.questions, pin, args.inputs, answers, None, gemini=True)
+        with args.out.open('x') as stream:
+            json.dump(dict(profile='gemini-1', reviewer=answers[0]['reviewer'],
+                           results=result), stream, indent=2)
+        raise SystemExit(0 if all(v == 'reviewed' for v in result.values()) else 2)
     if not args.check:
         print(prepare(json.loads(args.questions.read_bytes()), args.inputs, args.out))
     else:
