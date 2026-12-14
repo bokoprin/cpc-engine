@@ -78,6 +78,9 @@ static GRAPH_EXTENSIONS: AtomicU64 = AtomicU64::new(0);
 static GRAPH_PEAK: AtomicU64 = AtomicU64::new(0);
 static COVERED: AtomicU64 = AtomicU64::new(0);
 static EQUIVALENT: AtomicU64 = AtomicU64::new(0);
+static GRAPH_QUERIES: AtomicU64 = AtomicU64::new(0);
+static LIMITED_QUERIES: AtomicU64 = AtomicU64::new(0);
+static MAX_SKIPS: AtomicU64 = AtomicU64::new(0);
 static NODE_LIMITS: AtomicU64 = AtomicU64::new(0);
 
 fn graph_limit(accuracy: Accuracy, nodes: usize) -> usize {
@@ -92,6 +95,7 @@ pub(crate) struct GraphBudget {
     limit: usize,
     steps: usize,
     fixed: usize,
+    skipped: u64,
 }
 
 impl GraphBudget {
@@ -99,6 +103,7 @@ impl GraphBudget {
         Self {
             limit: graph_limit(mode(), nodes),
             steps: 0,
+            skipped: 0,
             fixed: GRAPH_BASE * mode().factor(),
         }
     }
@@ -116,13 +121,21 @@ impl GraphBudget {
         counter.fetch_add(1, Relaxed);
     }
 
-    pub(crate) fn note_node_limit(&self) {
-        NODE_LIMITS.fetch_add(1, Relaxed);
+    pub(crate) fn note_node_limit(&mut self) {
+        self.skipped += 1;
     }
 }
 
 impl Drop for GraphBudget {
     fn drop(&mut self) {
+        // Commit once on every exit, including early returns. A query may
+        // reject many arrivals, even at a single vertex.
+        GRAPH_QUERIES.fetch_add(1, Relaxed);
+        if self.skipped > 0 {
+            NODE_LIMITS.fetch_add(self.skipped, Relaxed);
+            LIMITED_QUERIES.fetch_add(1, Relaxed);
+            MAX_SKIPS.fetch_max(self.skipped, Relaxed);
+        }
         GRAPH_PEAK.fetch_max(self.steps as u64, Relaxed);
     }
 }
@@ -167,6 +180,9 @@ pub fn snapshot() -> Value {
             "maximum_limit": graph_limit(mode(), MAX_GRAPH_NODES),
             "extended_queries": GRAPH_EXTENSIONS.load(Relaxed),
             "peak_pops": GRAPH_PEAK.load(Relaxed),
+            "queries": GRAPH_QUERIES.load(Relaxed),
+            "visit_limited_queries": LIMITED_QUERIES.load(Relaxed),
+            "max_skips_per_query": MAX_SKIPS.load(Relaxed),
             "visit_cap_skips": NODE_LIMITS.load(Relaxed),
             "matching_arrivals": 0, // equivalent states no longer consume admission slots
             "equivalent_merges": EQUIVALENT.load(Relaxed),
@@ -191,6 +207,20 @@ mod tests {
         }
         assert!(budget.exhausted());
         assert!(snapshot()["passes"]["path_5"]["cutoffs"].as_u64().unwrap() > 0);
+    }
+
+    #[test]
+    fn skipped_arrivals_are_counted_per_query() {
+        let mut budget = GraphBudget::new(3);
+        budget.note_node_limit();
+        budget.note_node_limit();
+        assert_eq!(budget.skipped, 2);
+        drop(budget);
+        let work = &snapshot()["path_5_work"];
+        assert!(work["queries"].as_u64().unwrap() >= 1);
+        assert_eq!(work["visit_limited_queries"], 1);
+        assert_eq!(work["visit_cap_skips"], 2);
+        assert_eq!(work["max_skips_per_query"], 2);
     }
 
     #[test]

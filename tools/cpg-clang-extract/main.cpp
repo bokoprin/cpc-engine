@@ -878,6 +878,7 @@ class CpgExtractorVisitor {
     ShardData& S;
     std::unordered_map<const Decl*, uint32_t> decl_nodes;
     std::unordered_set<const Decl*> visited_decls;
+    std::unordered_set<const Expr*> active_defaults;
     std::unordered_map<const Stmt*, uint32_t> stmt_to_nid;
     std::unordered_map<const Stmt*, uint32_t> expr_to_nid;
     std::unordered_map<std::string, uint32_t> func_nodes;
@@ -2964,6 +2965,19 @@ class CpgExtractorVisitor {
         if (!E) return SYM_NONE;
         if (isa<UnaryExprOrTypeTraitExpr>(E->IgnoreParenImpCasts())) return SYM_NONE;
         E = E->IgnoreParens();
+        // Clang shares the declaration expression across omitted arguments.
+        // Expand per use, not per declaration, and stop only active recursion.
+        if (const auto* arg = dyn_cast<CXXDefaultArgExpr>(E)) {
+            const auto* param = arg->getParam();
+            if (!param || param->hasUnparsedDefaultArg() ||
+                param->hasUninstantiatedDefaultArg()) return SYM_NONE;
+            const Expr* value = arg->getExpr();
+            if (!value || is_system_loc(value->getBeginLoc()) ||
+                !active_defaults.insert(value).second) return SYM_NONE;
+            uint32_t result = visit_expr(value, parent_ast, false);
+            active_defaults.erase(value);
+            return result;
+        }
         uint8_t flags = NF_NONE;
         if (E->getBeginLoc().isMacroID()) flags |= NF_IS_MACRO_EXPANDED;
         Span sp = get_span(E->getSourceRange());

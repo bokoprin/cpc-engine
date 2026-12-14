@@ -8,7 +8,12 @@ def _pct(value):
 
 def markdown(report):
     lines = [f"# CPC-Engine 評価　{_esc(report.get('suite', ''))}", ""]
-    lines.append(f"**判定**　{_esc(report.get('status', '不明'))}")
+    if report.get("suite") == "commercial":
+        lines.append(f"**商用受入判定**　{_esc(report.get('release', '未集計'))}")
+        lines.append("")
+        lines.append(f"**開発回帰試験**　{_esc(report.get('status', '不明'))}")
+    else:
+        lines.append(f"**判定**　{_esc(report.get('status', '不明'))}")
     lines.append("")
 
     lines.append("回帰試験と独立評価を区別します。INCOMPLETE は未測定または資料不足を示します。")
@@ -62,6 +67,9 @@ def markdown(report):
             work = q.get("budget", {}).get("path_5_work", {})
             if work:
                 stat += f"、旧上限超過 {work['extended_queries']}、訪問上限による省略 {work['visit_cap_skips']}"
+                if "visit_limited_queries" in work:
+                    stat += (f"、省略があった探索 {work['visit_limited_queries']}/{work['queries']}"
+                             f"、1探索あたり最大 {work['max_skips_per_query']}回")
             lines.append(f"- {_esc(n)}　" + (_esc(v['error']) if 'error' in v else
                          f"直接F1 {_pct(v['direct']['f1'])}、ヘッダー再現率 {_pct(v['headers']['recall'])}{stat}"))
         for n,v in sec.get("metrics",{}).items():
