@@ -8,7 +8,31 @@ from pathlib import Path
 from dispatch_audit import references
 
 
-def check(graph, reference):
+def provenance(path, expected, covered, records):
+    pending = expected.copy()
+    counts = Counter()
+    direct = {'system_header', 'definition_in_tu', 'declaration_only', 'implicit_destructor'}
+    with path.open() as stream:
+        for line in stream:
+            row = json.loads(line)
+            node, pattern = row['node'], row['pattern']
+            if (type(node) is not int or type(pattern) is not int
+                    or pending.pop(node, None) != pattern
+                    or row['linked'] is not (node in covered)):
+                raise ValueError('instance link mismatch')
+            origin = row['origin']
+            if origin == 'pseudo_destructor' and row['linked']:
+                raise ValueError('pseudo destructor cannot have a call target')
+            if origin != 'unknown' and origin not in (
+                    {'indirect', 'pseudo_destructor'} if node in records else direct):
+                raise ValueError('inconsistent callee origin')
+            counts['linked' if row['linked'] else origin] += 1
+    if pending:
+        raise ValueError('incomplete instance origins')
+    return dict(counts)
+
+
+def check(graph, reference, require_origins=False):
     with reference.open() as f:
         _, kinds = references(f)
     records = {}
@@ -68,12 +92,17 @@ def check(graph, reference):
             counts[kind] += 1
     if checked != origins | expected.keys():
         raise ValueError('missing call node')
-    return dict(patterns=len(origins), instances=len(expected), counts=dict(counts))
+    result = dict(patterns=len(origins), instances=len(expected), counts=dict(counts))
+    path = graph / 'template-instances.ndjson'
+    if require_origins or path.exists():
+        result['outcomes'] = provenance(path, expected, covered, records)
+    return result
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('graph', type=Path)
     parser.add_argument('reference', type=Path)
+    parser.add_argument('--require-origins', action='store_true')
     args = parser.parse_args()
-    print(json.dumps(check(args.graph, args.reference), indent=2))
+    print(json.dumps(check(args.graph, args.reference, args.require_origins), indent=2))

@@ -39,6 +39,8 @@
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <map>
+#include <set>
 #include <utility>
 #include <queue>
 #include <vector>
@@ -136,7 +138,7 @@ struct InitBinding {
 };
 static_assert(sizeof(InitBinding) == 48, "InitBinding must be 48 bytes");
 
-// TUSHARD6, byte 49. Keep zero for older producers and direct calls.
+// TUSHARD6, byte 49. Low nibble for kind, high nibble for source classification.
 enum DispatchKind : uint8_t {
     DK_Dependent = 1, DK_Virtual, DK_Parameter, DK_StaticStorage,
     DK_Local, DK_Member, DK_Index, DK_Expression
@@ -2906,6 +2908,78 @@ class CpgExtractorVisitor {
         return !unstable.count(var);
     }
 
+    // Keep pointer-to-member arguments separate by canonical specialization
+    // and parameter index. Resolve after traversal to allow forward calls.
+    using Slot = std::pair<const FunctionDecl*, unsigned>;
+    std::map<Slot, std::set<const CXXMethodDecl*>> member_values;
+    std::map<Slot, std::set<Slot>> member_forward;
+    std::vector<std::pair<uint32_t, Slot>> member_uses;
+
+    const ParmVarDecl* member_param(const Expr* e) {
+        const auto* ref = dyn_cast<DeclRefExpr>(e->IgnoreParenImpCasts());
+        const auto* p = ref ? dyn_cast<ParmVarDecl>(ref->getDecl()) : nullptr;
+        if (!p || !p->getType()->isMemberFunctionPointerType() || !stable_pointer(p))
+            return nullptr;
+        return p;
+    }
+
+    void record_member_calls(const CallExpr* ce, const FunctionDecl* fn, uint32_t id) {
+        if (!active_function || ce->isTypeDependent()) return;
+        auto source = [&](const ParmVarDecl* p) -> Slot {
+            return {active_function->getCanonicalDecl(), p->getFunctionScopeIndex()};
+        };
+        if (!fn) {
+            const auto* op = dyn_cast<BinaryOperator>(ce->getCallee()->IgnoreParenImpCasts());
+            if (op && (op->getOpcode() == BO_PtrMemD || op->getOpcode() == BO_PtrMemI))
+                if (const auto* p = member_param(op->getRHS()))
+                    member_uses.emplace_back(id, source(p));
+            return;
+        }
+        if (isa<CXXOperatorCallExpr>(ce) || (isa<CXXMethodDecl>(fn) &&
+            cast<CXXMethodDecl>(fn)->isVirtual())) return;
+        for (unsigned i = 0; i < ce->getNumArgs() && i < fn->getNumParams(); ++i) {
+            if (!fn->getParamDecl(i)->getType()->isMemberFunctionPointerType()) continue;
+            const auto* arg = ce->getArg(i)->IgnoreParenImpCasts();
+            const Slot dst{fn->getCanonicalDecl(), i};
+            if (const auto* p = member_param(arg)) {
+                member_forward[source(p)].insert(dst);
+            } else if (const auto* addr = dyn_cast<UnaryOperator>(arg);
+                       addr && addr->getOpcode() == UO_AddrOf) {
+                const auto* ref = dyn_cast<DeclRefExpr>(addr->getSubExpr()->IgnoreParens());
+                if (const auto* m = ref ? dyn_cast<CXXMethodDecl>(ref->getDecl()) : nullptr)
+                    member_values[dst].insert(m->getCanonicalDecl());
+            }
+        }
+    }
+
+    void finish_member_calls() {
+        std::queue<Slot> pending;
+        for (const auto& entry : member_values) pending.push(entry.first);
+        while (!pending.empty()) {
+            const Slot src = pending.front();
+            pending.pop();
+            for (const auto& dst : member_forward[src]) {
+                auto& set = member_values[dst];
+                const auto size = set.size();
+                if (src != dst) set.insert(member_values[src].begin(), member_values[src].end());
+                if (size != set.size()) pending.push(dst);
+            }
+        }
+        for (const auto& use : member_uses) {
+            std::vector<std::pair<std::string, const CXXMethodDecl*>> ordered;
+            for (const auto* m : member_values[use.second])
+                ordered.emplace_back(linkage_usr(m, m->getQualifiedNameAsString(),
+                                                !m->isExternallyVisible()), m);
+            std::sort(ordered.begin(), ordered.end());
+            for (const auto& entry : ordered) {
+                const auto* m = entry.second;
+                emit_usr(use.first, m, m->getQualifiedNameAsString(), !m->isExternallyVisible());
+                S.symbol_usrs.back().scoped_sym = SYM_NONE;
+                S.symbol_usrs.back()._pad[0] = pure_method(m) ? 0xfe : 0xfd;
+            }
+        }
+    }
+
     // Follow local reference/pointer copies to a concrete object. Never use
     // the static pointee type of an unknown parameter as its dynamic type.
     const CXXRecordDecl* receiver_class(const Expr* base) {
@@ -3064,6 +3138,19 @@ class CpgExtractorVisitor {
                 meta.dispatch_kind = indirect_kind(ce, method);
                 parameter_kinds(ce->getCallee()->getType(), meta.parameter_kinds);
             }
+            // High nibble records provenance, independent of dispatch kind.
+            if (!is_indirect && direct) {
+                const auto* def = direct->getDefinition();
+                const auto* decl = def ? def : direct;
+                auto loc = SM.getExpansionLoc(decl->getLocation());
+                if (loc.isValid() && SM.isInSystemHeader(loc)) meta.dispatch_kind |= 0x10;
+                else if (isa<CXXDestructorDecl>(direct) && direct->isImplicit()) meta.dispatch_kind |= 0x20;
+                else if (def) meta.dispatch_kind |= 0x30;
+                else meta.dispatch_kind |= 0x40;
+            } else if (isa<CXXPseudoDestructorExpr>(ce->getCallee()->IgnoreParenImpCasts())) {
+                meta.dispatch_kind |= 0x50;
+            }
+            if (Ctx.getLangOpts().CPlusPlus) record_member_calls(ce, direct, nid);
             if (exact) meta.is_indirect = 3;
             else if (is_indirect && method && pure_method(method)) meta.is_indirect = 2;
 
@@ -3936,8 +4023,8 @@ class CpgExtractorVisitor {
                     b.is_func_ptr = 1;
                     S.init_bindings.push_back(b);
                     // Use the same TU-qualified keys as definitions and calls.
-                    // A pure intermediate override cannot itself be dispatched.
-                    if (!pure_method(md)) {
+                    // Pure overrides and uninstantiated patterns are not concrete callees.
+                    if (!pure_method(md) && !md->isDependentContext()) {
                         InitBinding ub{};
                         ub.row_idx = -2;
                         ub.col_idx = -1;
@@ -4272,6 +4359,7 @@ public:
         for (const Decl* D : TU->decls()) {
             visit_decl(D, tu_node);
         }
+        finish_member_calls();
     }
 };
 

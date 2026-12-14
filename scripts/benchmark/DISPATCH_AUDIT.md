@@ -60,3 +60,13 @@ python3 -B scripts/benchmark/template_audit.py results/panel/Catch2/graph audit/
 ```
 
 別走査の参照と翻訳単位、ファイル、開始位置、呼び出し種別、出現回数を照合する。with_target は宛先のあるインスタンス数。参照は Clang を共有し、テンプレートの対応関係そのものや宛先の正しさを保証しない。独立評価の正解数に含めない。
+
+## 実体化後の宛先の内訳
+
+CLI は template-instances.ndjson に対応元 pattern と実体化した node のID、抽出時の origin、グラフで CALL または INDIRECT_CALL の宛先があるかを示す linked を出力する。ID は同じ解析の Neo4j CSV と対応する。template_audit.py に --require-origins を付けると全件のID・重複・欠落・辺との整合性も検査する。旧版を調べるときだけファイル省略を許容する。
+
+- system_header はシステムヘッダーで宣言・定義された関数。definition_in_tu は現在の翻訳単位に定義が見える関数。declaration_only はここで宣言しか見えない関数で、他の翻訳単位に定義がある場合も含む。
+- implicit_destructor はコンパイラが暗黙生成するデストラクタ。メンバーや基底の破棄を伴う場合があり、未解析の処理を含み得る。pseudo_destructor は実体化後のスカラーなどへの疑似デストラクタ式。関数への辺を作らない。元の間接呼び出しの分母は維持する。
+- indirect は通常の間接呼び出し。unknown は情報なし。いずれも外部実装の証明にはならない。outcomes は辺があるものを linked として優先集計し、辺のないものだけを origin ごとに示す。候補の存在から正しさは判定できない。
+
+TUSHARD6 の CallSiteMeta の49バイト目（0起点）は下位4ビットが従来の種類、上位4ビットが宛先の由来。SymbolUsrMeta の呼び出しノード用予約領域の先頭 0xfd と 0xfe はメンバ関数ポインタの候補と純粋仮想候補を示し、同じ地点で複数の登録を許す。同一翻訳単位内の値渡しとその転送を対象とし、関数の実体化と引数の位置を区別する。再代入や参照への流出を否定できない場合はこの推定を行わない。純粋仮想関数と実体化されていないテンプレートのオーバーライドは具体的な呼び出し先として追加しない。

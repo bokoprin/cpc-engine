@@ -43,3 +43,18 @@ class TemplateTest(unittest.TestCase):
         self.ref.write_text('tu\ta.cpp\nkind\ta.cpp\t9\tdependent\n')
         with self.assertRaises(ValueError):
             self.audit([2])
+
+    def test_origins_require_exact_inventory_and_graph_edges(self):
+        path = self.graph / 'template-instances.ndjson'
+        row = dict(pattern=1, node=2, linked=True, origin='definition_in_tu')
+        path.write_text(json.dumps(row))
+        self.assertEqual(self.audit([2])['outcomes'], dict(linked=1))
+        for changes in [dict(linked=False), dict(linked=1), dict(pattern=2),
+                        dict(origin='indirect'), dict(origin='pseudo_destructor')]:
+            path.write_text(json.dumps(dict(row, **changes)))
+            with self.assertRaises(ValueError):
+                self.audit([2])
+        for n in (0, 2):
+            path.write_text((json.dumps(row) + '\n') * n)
+            with self.assertRaises(ValueError):
+                self.audit([2])

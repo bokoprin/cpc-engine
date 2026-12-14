@@ -11,6 +11,7 @@ pub struct Site {
     span: Span,
     kind: &'static str,
     instances: Vec<u32>,
+    origins: Vec<&'static str>,
 }
 
 pub fn collect(shards: &[TuShard]) -> Vec<Site> {
@@ -36,7 +37,7 @@ pub fn collect(shards: &[TuShard]) -> Vec<Site> {
                 .or_insert_with(|| (Vec::new(), Vec::new()));
             if instantiated {
                 if call.dispatch_kind() != "dependent" {
-                    instances.push(base + call.call_node);
+                    instances.push((base + call.call_node, call.callee_origin()));
                 }
             } else if call.dispatch_kind() == "dependent" {
                 patterns.push(call.call_node);
@@ -49,12 +50,18 @@ pub fn collect(shards: &[TuShard]) -> Vec<Site> {
             .collect();
         for call in &shard.call_sites {
             if call.is_indirect != 0 {
+                let (instances, origins) = related
+                    .remove(&call.call_node)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .unzip();
                 sites.push(Site {
                     id: NodeId(base + call.call_node),
                     tu,
                     span: shard.node_span[call.call_node as usize],
                     kind: call.dispatch_kind(),
-                    instances: related.remove(&call.call_node).unwrap_or_default(),
+                    instances,
+                    origins,
                 });
             }
         }
@@ -72,6 +79,10 @@ pub fn export(
     let layer = graph.edge_layer(EdgeLayer::IndirectCall);
     let mut output = BufWriter::new(std::fs::File::create(
         directory.join("dispatch-sites.ndjson"),
+    )?);
+    let direct = graph.edge_layer(EdgeLayer::Call);
+    let mut trace = BufWriter::new(std::fs::File::create(
+        directory.join("template-instances.ndjson"),
     )?);
     let mut counts = BTreeMap::new();
     let mut unresolved = 0;
@@ -91,11 +102,27 @@ pub fn export(
             "offset": site.span.start_byte, "length": site.span.len
         });
         if !site.instances.is_empty() {
+            for (&id, &origin) in site.instances.iter().zip(&site.origins) {
+                let node = NodeId(id);
+                let linked = [&direct, &layer].iter().any(|edges| {
+                    edges
+                        .as_ref()
+                        .is_some_and(|l| !l.neighbors(node).is_empty())
+                });
+                serde_json::to_writer(
+                    &mut trace,
+                    &serde_json::json!({
+                        "pattern": site.id.0, "node": id, "origin": origin, "linked": linked
+                    }),
+                )?;
+                trace.write_all(b"\n")?;
+            }
             record["template_instances"] = serde_json::json!(site.instances);
         }
         serde_json::to_writer(&mut output, &record)?;
         output.write_all(b"\n")?;
     }
+    trace.flush()?;
     output.flush()?;
     Ok((
         unresolved,

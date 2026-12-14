@@ -436,6 +436,9 @@ pub fn link_whole_program(
     // -------------------------------------------------------------------------
     // Exact canonical USR maps for direct calls (`call_node -> callee_usr`) and virtual overrides (`base_usr -> {override_gid}`).
     let mut prototype_kinds = FxHashMap::default();
+    // The same member-pointer parameter may receive several methods.
+    // These records describe possible bindings, not one exact callee.
+    let mut member_refs: FxHashMap<_, Vec<(&str, bool, bool)>> = FxHashMap::default();
     let mut call_node_usr: FxHashMap<(usize, u32), (String, bool)> = FxHashMap::default();
     for (t, s) in shards.iter().enumerate() {
         for um in &s.symbol_usrs {
@@ -446,6 +449,11 @@ pub fn link_whole_program(
             if lid < s.node_kind.len() && s.node_kind[lid] == NodeKind::CallExpr.as_u8() {
                 let ustr = s.symbol_str(um.usr_sym);
                 if !ustr.is_empty() {
+                    if matches!(um._pad[0], 0xfd | 0xfe) {
+                        member_refs.entry((t, um.node_id)).or_default()
+                            .push((ustr, um.is_static != 0, um._pad[0] == 0xfe));
+                        continue;
+                    }
                     call_node_usr.insert((t, um.node_id), (ustr.to_string(), um.is_static != 0));
                 }
             }
@@ -1284,7 +1292,7 @@ pub fn link_whole_program(
             for &cs in &s.call_sites {
                 let call_gid = base + cs.call_node;
                 let callee_name = s.symbol_str(cs.callee_sym);
-                if callee_name.is_empty() {
+                if callee_name.is_empty() && !member_refs.contains_key(&(t, cs.call_node)) {
                     continue;
                 }
                 let arity = call_args_map.get(&cs.call_node).map(|v| v.len());
@@ -1389,26 +1397,30 @@ pub fn link_whole_program(
                     // Precision-first indirect call resolution:
                     // Stage 0: Exact Clang virtual method USR dispatch (eliminates C++ overload collisions).
                     let mut targets: FxHashSet<u32> = FxHashSet::default();
-                    if let Some((custr, is_internal_call)) = call_node_usr.get(&(t, cs.call_node)) {
-                        // A qualified call or proven receiver has exactly one
-                        // target, even if the target method itself is not final.
-                        if cs.is_indirect != 3 {
-                            if let Some(ov_set) = usr_overrides.get(custr.as_str()) {
-                                targets.extend(ov_set.iter().copied());
+                    if cs.callee_origin() == "pseudo_destructor" {
+                        continue;
+                    }
+                    let key = (t, cs.call_node);
+                    let exact = call_node_usr.get(&key);
+                    let bound = member_refs.get(&key);
+                    if exact.is_some() || bound.is_some() {
+                        let methods = exact.into_iter()
+                            .map(|(usr, local)| (usr.as_str(), *local, cs.is_indirect == 2))
+                            .chain(bound.into_iter().flatten().copied());
+                        for (usr, local, pure) in methods {
+                            if cs.is_indirect != 3 {
+                                if let Some(overrides) = usr_overrides.get(usr) {
+                                    targets.extend(overrides.iter().copied());
+                                }
                             }
-                        }
-                        let base_def_opt = sym_pool.get(custr.as_str()).and_then(|cuid| {
-                            if *is_internal_call {
-                                static_usr_fn_defs.get(&(t, cuid)).copied()
-                            } else {
-                                static_usr_fn_defs
-                                    .get(&(t, cuid))
-                                    .copied()
-                                    .or_else(|| usr_fn_defs.get(&cuid).copied())
+                            if pure { continue; }
+                            if let Some(id) = sym_pool.get(usr) {
+                                let def = static_usr_fn_defs.get(&(t, id))
+                                    .or_else(|| if local { None } else { usr_fn_defs.get(&id) });
+                                if let Some(&target) = def {
+                                    targets.insert(target);
+                                }
                             }
-                        });
-                        if let Some(base_def) = base_def_opt.filter(|_| cs.is_indirect != 2) {
-                            targets.insert(base_def);
                         }
                         for &target_fn in &targets {
                             part.indirects.push((call_gid, target_fn));

@@ -59,10 +59,24 @@ impl CallSiteMeta {
         (id != 0).then_some((id, hi & 0x80 != 0))
     }
 
+    /// High nibble of byte 49 describes what Clang saw in this TU.
+    /// A declaration alone does not prove an implementation is external.
+    pub fn callee_origin(&self) -> &'static str {
+        match self._pad[0] >> 4 {
+            1 => "system_header",
+            2 => "implicit_destructor",
+            3 => "definition_in_tu",
+            4 => "declaration_only",
+            5 => "pseudo_destructor",
+            _ if self.is_indirect != 0 => "indirect",
+            _ => "unknown",
+        }
+    }
+
     /// TUSHARD6 byte 49, formerly reserved. Zero from old or fuzzy
     /// producers means unavailable, never a concrete dispatch prediction.
     pub fn dispatch_kind(&self) -> &'static str {
-        match self._pad[0] {
+        match self._pad[0] & 15 {
             1 => "dependent",
             2 => "virtual",
             3 => "parameter",

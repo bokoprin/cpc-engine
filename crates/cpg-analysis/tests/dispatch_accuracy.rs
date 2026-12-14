@@ -34,7 +34,7 @@ fn virtual_targets(name: &str, code: &str) -> Vec<Vec<String>> {
         &AnalysisConfig::default(),
         &solve_andersen_points_to(shards),
     );
-    let mut by_site = BTreeMap::<u32, BTreeSet<String>>::new();
+    let mut by_site = BTreeMap::<(u32, u32), BTreeSet<String>>::new();
     for layer in linked.extra_edges {
         if layer.layer_id != EdgeLayer::IndirectCall.as_u32() {
             continue;
@@ -42,7 +42,7 @@ fn virtual_targets(name: &str, code: &str) -> Vec<Vec<String>> {
         for (site, target) in layer.edges {
             let pos = shard.node_span[site as usize].start_byte;
             by_site
-                .entry(pos)
+                .entry((pos, site))
                 .or_default()
                 .insert(shard.symbol_str(shard.node_sym[target as usize].0).into());
         }
@@ -330,4 +330,92 @@ fn template_instantiations_share_only_their_own_pattern() {
             ],
         ]
     );
+}
+
+#[test]
+fn member_pointer_arguments_follow_forwarding_without_crossing_specializations() {
+    let got = virtual_targets(
+        "member-parameters",
+        r#"
+    struct A {
+        int first(){return 1;}
+        virtual int second(){return 2;}
+        int unused(){return 3;}
+    };
+    struct D:A { int second()override{return 4;} };
+    struct B { int other(){return 5;} };
+    template<class T> int inner(T* p, int (T::*fn)()){return (p->*fn)();}
+    template<class T> int outer(T* p, int (T::*fn)()){return inner(p, fn);}
+    int run(A* a, B* b) {
+        return outer(a,&A::first)+outer(a,&A::second)+outer(b,&B::other);
+    }
+    int separate(A& a, int (A::*p)()){return (a.*p)();}
+    int test(A& a){return separate(a, &A::first);}
+    "#,
+    );
+    // Separate call nodes even when both specializations share one source span.
+    assert_eq!(
+        got,
+        [
+            vec!["A::first", "A::second", "D::second"],
+            vec!["B::other"],
+            vec!["A::first"]
+        ]
+    );
+}
+
+#[test]
+fn scalar_destruction_is_not_a_missing_method() {
+    let s = extract(
+        "destructors",
+        r#"
+    struct X { ~X(){} };
+    struct Wrap { X x; };
+    template<class T> void destroy(T* x) { x->~T(); }
+    void run(int* a, X* b, Wrap* c){ destroy(a); destroy(b); destroy(c); }
+    "#,
+    );
+    let mut origins: Vec<_> = s
+        .call_sites
+        .iter()
+        .filter(|c| matches!(c.template_origin(), Some((_, true))))
+        .map(|c| c.callee_origin())
+        .collect();
+    origins.sort_unstable();
+    assert_eq!(
+        origins,
+        [
+            "definition_in_tu",
+            "implicit_destructor",
+            "pseudo_destructor"
+        ]
+    );
+}
+
+#[test]
+fn reassigned_member_argument_does_not_reuse_original_binding() {
+    let got = virtual_targets(
+        "reassigned-member",
+        r#"
+    struct A { int first(){return 1;} int other(){return 2;} };
+    int invoke(A& a, int (A::*p)()){p = &A::other; return (a.*p)();}
+    int run(A& a){return invoke(a,&A::first);}
+    "#,
+    );
+    assert!(!got.iter().flatten().any(|s| s == "A::first"));
+}
+
+#[test]
+fn uninstantiated_override_is_not_a_concrete_member_pointer_target() {
+    let got = virtual_targets(
+        "dependent-override",
+        r#"
+    struct Base { virtual int value() = 0; };
+    template<class T> struct Unused : Base { int value()override{return T::k;} };
+    struct Actual : Base { int value()override{return 4;} };
+    int invoke(Base* x, int (Base::*p)()) { return (x->*p)(); }
+    int run(Actual* x) { return invoke(x, &Base::value); }
+    "#,
+    );
+    assert_eq!(got, [vec!["Actual::value"]]);
 }
