@@ -14,6 +14,7 @@ namespace fs = std::filesystem;
 static fs::path root;
 static bool contexts = false;
 static bool symbols = false;
+static bool dispatchKinds = false;
 static bool invalid = false;
 struct Visitor : RecursiveASTVisitor<Visitor> {
   SourceManager &sm;
@@ -66,7 +67,7 @@ struct Visitor : RecursiveASTVisitor<Visitor> {
   }
   bool VisitLambdaExpr(LambdaExpr *e) {
     auto *op = e->getCallOperator();
-    if (!symbols && op && op->doesThisDeclarationHaveABody())
+    if (!symbols && !dispatchKinds && op && op->doesThisDeclarationHaveABody())
       return emit(op->getBeginLoc(), "def", op);
     return true;
   }
@@ -79,6 +80,7 @@ struct Visitor : RecursiveASTVisitor<Visitor> {
     return ok;
   }
   bool VisitFunctionDecl(FunctionDecl *f) {
+    if (dispatchKinds) return true;
     if (symbols) {
       if (f->isImplicit() || !f->doesThisDeclarationHaveABody() ||
           f->isDependentContext() || isa<CXXConstructorDecl>(f) ||
@@ -119,7 +121,38 @@ struct Visitor : RecursiveASTVisitor<Visitor> {
   }
   bool TraverseDecltypeTypeLoc(DecltypeTypeLoc){ return true; }
   bool TraverseDecltypeType(DecltypeType*){ return true; }
+  // Describe the expression only. A parameter can receive both local and
+  // external targets. This does not determine its legal target set.
+  static const char *dispatchKind(CallExpr *c) {
+    if (auto *f = c->getDirectCallee()) {
+      auto *m = dyn_cast<CXXMethodDecl>(f);
+      return m && m->isVirtual() ? "virtual" : "direct";
+    }
+    const Expr *e = c->getCallee()->IgnoreParenImpCasts();
+    if (e->isTypeDependent() || c->isTypeDependent() ||
+        isa<OverloadExpr, CXXDependentScopeMemberExpr, DependentScopeDeclRefExpr>(e))
+      return "dependent";
+    if (auto *u = dyn_cast<UnaryOperator>(e); u && u->getOpcode() == UO_Deref)
+      e = u->getSubExpr()->IgnoreParenImpCasts();
+    if (auto *r = dyn_cast<DeclRefExpr>(e)) {
+      if (isa<ParmVarDecl>(r->getDecl())) return "parameter";
+      if (auto *v = dyn_cast<VarDecl>(r->getDecl()))
+        return v->hasGlobalStorage() ? "static_storage" : "local";
+    }
+    if (isa<MemberExpr>(e)) return "member";
+    if (isa<ArraySubscriptExpr>(e)) return "index";
+    return "expression";
+  }
   bool VisitCallExpr(CallExpr *c) {
+    if (dispatchKinds) {
+      auto loc = sm.getExpansionLoc(c->getBeginLoc());
+      if (loc.isInvalid() || sm.isInSystemHeader(loc)) return true;
+      auto file = path(loc);
+      if (file.empty()) return true;
+      std::cout << "kind\t" << file << "\t" << sm.getFileOffset(loc)
+                << "\t" << dispatchKind(c) << '\n';
+      return true;
+    }
     auto f = c->getDirectCallee();
     auto m = dyn_cast_or_null<CXXMethodDecl>(f);
     if (symbols) {
@@ -160,7 +193,8 @@ struct Action : ASTFrontendAction {
 int main(int argc, char **argv) {
   contexts = argc == 3 && std::string(argv[2]) == "--contexts";
   symbols = argc == 3 && std::string(argv[2]) == "--symbols";
-  if (argc != 2 && !contexts && !symbols)
+  dispatchKinds = argc == 3 && std::string(argv[2]) == "--dispatch-kinds";
+  if (argc != 2 && !contexts && !symbols && !dispatchKinds)
     return 2;
   root = fs::canonical(argv[1]);
   std::string err;
