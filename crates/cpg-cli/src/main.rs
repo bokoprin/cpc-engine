@@ -1,3 +1,4 @@
+mod dispatch;
 mod lsp;
 
 use anyhow::{bail, ensure, Context, Result};
@@ -915,13 +916,7 @@ fn main() -> Result<()> {
     drop(linked.extra_nodes);
     drop(linked.extra_edges);
     // Shard-relative call nodes must be remapped before releasing the columns.
-    let mut offset = 0;
-    let mut indirect_sites = Vec::new();
-    for shard in &shards {
-        indirect_sites.extend(shard.call_sites.iter().filter(|c| c.is_indirect != 0)
-            .map(|c| cpg_core::NodeId(offset + c.call_node)));
-        offset += shard.num_nodes() as u32;
-    }
+    let indirect_sites = dispatch::collect(&shards);
     shards.iter_mut().for_each(TuShard::release_merged_columns);
 
     println!(
@@ -1133,10 +1128,8 @@ fn main() -> Result<()> {
         out_dir.display(),
     );
 
-    let indirect = graph.edge_layer(EdgeLayer::IndirectCall);
-    let unresolved = indirect_sites.iter().filter(|&&node| {
-        indirect.as_ref().map_or(true, |layer| layer.neighbors(node).is_empty())
-    }).count();
+    let (unresolved, dispatch_counts) =
+        dispatch::export(&out_dir, &graph, &indirect_sites, &tu_file_names)?;
     if emit_points_to {
         let points: std::collections::BTreeMap<_, _> = andersen.pts.iter().map(|(name, targets)| {
             let mut sorted: Vec<_> = targets.iter().collect();
@@ -1172,6 +1165,7 @@ fn main() -> Result<()> {
         "tus": commands.len(), "clang_tus": clang_units,
         "fuzzy_tus": commands.len() - clang_units,
         "cache_hits": hits, "cache_misses": misses,
+        "dispatch_counts": dispatch_counts,
         "indirect_sites": indirect_sites.len(), "unresolved_indirect": unresolved,
         "extract_ms": extract_dt.as_secs_f64()*1000.0,
         "analysis_ms": deep_dt.as_secs_f64()*1000.0,

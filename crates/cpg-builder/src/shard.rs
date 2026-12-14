@@ -40,6 +40,24 @@ pub struct CallSiteMeta {
     pub _pad: [u8; 7],
 }
 
+impl CallSiteMeta {
+    /// TUSHARD6 byte 49, formerly reserved. Zero from old or fuzzy
+    /// producers means unavailable, never a concrete dispatch prediction.
+    pub fn dispatch_kind(&self) -> &'static str {
+        match self._pad[0] {
+            1 => "dependent",
+            2 => "virtual",
+            3 => "parameter",
+            4 => "static_storage",
+            5 => "local",
+            6 => "member",
+            7 => "index",
+            8 => "expression",
+            _ => "unknown",
+        }
+    }
+}
+
 /// Semantic metadata for every `CaseStmt` inside a `SwitchStmt`.
 /// 24 bytes exact.
 #[repr(C)]

@@ -136,6 +136,31 @@ struct InitBinding {
 };
 static_assert(sizeof(InitBinding) == 48, "InitBinding must be 48 bytes");
 
+// TUSHARD6, byte 49. Keep zero for older producers and direct calls.
+enum DispatchKind : uint8_t {
+    DK_Dependent = 1, DK_Virtual, DK_Parameter, DK_StaticStorage,
+    DK_Local, DK_Member, DK_Index, DK_Expression
+};
+
+static DispatchKind indirect_kind(const CallExpr* call, const CXXMethodDecl* method) {
+    if (method) return DK_Virtual;
+    const Expr* callee = call->getCallee()->IgnoreParenImpCasts();
+    if (call->isTypeDependent() || callee->isTypeDependent() ||
+        isa<OverloadExpr>(callee) || isa<CXXDependentScopeMemberExpr>(callee) ||
+        isa<DependentScopeDeclRefExpr>(callee))
+        return DK_Dependent;
+    if (const auto* op = dyn_cast<UnaryOperator>(callee); op && op->getOpcode() == UO_Deref)
+        callee = op->getSubExpr()->IgnoreParenImpCasts();
+    if (const auto* ref = dyn_cast<DeclRefExpr>(callee)) {
+        if (isa<ParmVarDecl>(ref->getDecl())) return DK_Parameter;
+        if (const auto* var = dyn_cast<VarDecl>(ref->getDecl()))
+            return var->hasGlobalStorage() ? DK_StaticStorage : DK_Local;
+    }
+    if (isa<MemberExpr>(callee)) return DK_Member;
+    if (isa<ArraySubscriptExpr>(callee)) return DK_Index;
+    return DK_Expression;
+}
+
 struct CallSiteMeta {
     int64_t arg0_int;
     int64_t arg1_int;
@@ -147,7 +172,8 @@ struct CallSiteMeta {
     uint32_t arg1_sym;
     uint32_t arg2_sym;
     uint8_t is_indirect;
-    uint8_t _pad[7];
+    uint8_t dispatch_kind;
+    uint8_t _pad[6];
 };
 static_assert(sizeof(CallSiteMeta) == 56, "CallSiteMeta must be 56 bytes");
 
@@ -2981,6 +3007,7 @@ class CpgExtractorVisitor {
             meta.arg1_sym = SYM_NONE;
             meta.arg2_sym = SYM_NONE;
             meta.is_indirect = is_indirect ? 1 : 0;
+            if (is_indirect) meta.dispatch_kind = indirect_kind(ce, method);
             if (exact) meta.is_indirect = 3;
             else if (is_indirect && method && pure_method(method)) meta.is_indirect = 2;
 
@@ -2992,7 +3019,9 @@ class CpgExtractorVisitor {
 
             // Visit receiver / callee sub-expressions so chained calls like `FirstChild()->Value()`
             // or `get_fn()(arg)` emit their inner CallExpr nodes too.
-            if (const Expr* callee_e = ce->getCallee()) {
+            // Indirect calls visit their entire callee once after the arguments.
+            // Visiting the receiver here as well duplicates nested calls.
+            if (const Expr* callee_e = ce->getCallee(); callee_e && !is_indirect) {
                 const Expr* callee_unw = callee_e->IgnoreParenImpCasts();
                 if (const auto* me_c = dyn_cast<MemberExpr>(callee_unw)) {
                     const Expr* base_e = me_c->getBase();
@@ -3142,7 +3171,10 @@ class CpgExtractorVisitor {
                     S.edges_call.emplace_back(nid, dit->second);
                 }
             }
-            if (is_indirect) visit_expr(ce->getCallee(), nid, false);
+            if (is_indirect) {
+                uint32_t callee_nid = visit_expr(ce->getCallee(), nid, false);
+                if (callee_nid != SYM_NONE) S.edges_df.emplace_back(callee_nid, nid);
+            }
             return nid;
         }
 
