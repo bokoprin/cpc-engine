@@ -30,6 +30,22 @@ class ProtocolTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             gate.project_scores(plan, {"unexpected":{}})
 
+    def test_build_dependencies_pin_contents_and_paths(self):
+        header = self.root / "generated.h"
+        other = self.root / "system.h"
+        header.write_text("#define LIMIT 1\n")
+        other.write_bytes(header.read_bytes())
+        paths = [str(header), str(other)]
+        pin = panel.dependency_pin(paths)
+        self.assertEqual(pin, panel.dependency_pin(paths[::-1]))
+        self.assertNotEqual(panel.dependency_pin(paths[:1]), panel.dependency_pin(paths[1:]))
+        header.write_text("#define LIMIT 2\n")
+        self.assertNotEqual(pin, panel.dependency_pin(paths))
+        header.unlink()
+        for bad in (paths, [], paths[1:] * 2, ["system.h"], [str(self.root)]):
+            with self.assertRaises(ValueError):
+                panel.dependency_pin(bad)
+
     def test_missing_suite(self):
         with self.assertRaises(ValueError):
             gate.regression(dict(results={},status="PASS"), TARGETS)

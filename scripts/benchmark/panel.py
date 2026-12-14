@@ -12,7 +12,20 @@ from probes import analyze, read
 from score import graph, metric, units, write
 
 
-def identify(root, extra):
+def dependency_pin(paths):
+    """Hash build inputs separately so headers cannot inflate the TU scale."""
+    if not isinstance(paths, list) or not paths or len(paths) != len(set(paths)):
+        raise ValueError("empty or duplicate dependencies")
+    stamp = hashlib.sha256()
+    for name in sorted(paths):
+        path = Path(name)
+        if not path.is_absolute() or not path.is_file():
+            raise ValueError("expected an absolute dependency file path")
+        stamp.update(json.dumps([name, str(path.resolve(strict=True)), digest(path)]).encode())
+    return dict(count=len(paths), sha256=stamp.hexdigest())
+
+
+def identify(root, extra, dependencies=None):
     def git(*args):
         return subprocess.check_output(["git", "-C", root, *args], text=True, timeout=60).strip()
     if git("status", "--porcelain", "--untracked-files=no"):
@@ -29,8 +42,15 @@ def identify(root, extra):
         data = path.read_bytes()
         stamp.update(json.dumps([name,hashlib.sha256(data).hexdigest()]).encode())
         loc += len(data.splitlines())
-    return dict(commit=git("rev-parse", "HEAD"), lines=loc, tus=len(names),
-                db=digest(root/"compile_commands.json"), sources=stamp.hexdigest())
+    pin = dict(commit=git("rev-parse", "HEAD"), lines=loc, tus=len(names),
+               db=digest(root/"compile_commands.json"), sources=stamp.hexdigest())
+    if dependencies is not None:
+        pin["dependencies"] = dependency_pin(dependencies)
+    return pin
+
+
+def identify_row(row):
+    return identify(Path(row["root"]), row.get("included", []), row.get("dependencies"))
 
 
 def load_list(path):
@@ -54,7 +74,7 @@ def freeze(path, output):
     for row in plan.values():
         root = (path.parent / row["root"]).resolve(strict=True)
         row["root"] = str(root)
-        row["pin"] = identify(root, row.get("included", []))
+        row["pin"] = identify_row(row)
         sha = row["pin"]["commit"]
         if sha in seen:
             raise ValueError("duplicate checkout")
@@ -105,7 +125,7 @@ def reference(path, tus, sources, *, unused_conflicts=None):
 def score_one(opts, row, dest):
     root = Path(row["root"])
     extra = row.get("included", [])
-    if identify(root, extra) != row["pin"]:
+    if identify_row(row) != row["pin"]:
         raise ValueError("input drift")
     dest.mkdir(parents=True)
     ref = dest/"oracle.ref"
@@ -130,7 +150,7 @@ def score_one(opts, row, dest):
     methods = {position(n) for n in nodes.values() if n[1] == "METHOD" and n[13] == "false"}
     found = set(raw)
     write(dest/"differences.json", dict(missing=sorted(expected-found), extra=sorted(found-expected)))
-    if identify(root, extra) != row["pin"]:
+    if identify_row(row) != row["pin"]:
         raise ValueError("input changed during measurement")
     return dict(quality=q, direct=metric(expected,found), duplicates=len(raw)-len(found),
                 headers=metric({d for d in defs if d[0] not in sources},

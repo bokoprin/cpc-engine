@@ -8,7 +8,7 @@ from pathlib import Path
 import subprocess
 
 import scale
-from panel import identify, load_list
+from panel import identify_row, load_list
 
 KINDS = {'direct', 'virtual', 'dependent', 'parameter', 'static_storage',
          'local', 'member', 'index', 'expression'}
@@ -133,7 +133,7 @@ def run(plan, panel, oracle, out):
     report = {}
     for name, spec in projects.items():
         root = Path(spec['root'])
-        if identify(root, spec.get('included', [])) != spec['pin']:
+        if identify_row(spec) != spec['pin']:
             raise ValueError('checkout drift: '+name)
         target = out/name
         target.mkdir()
@@ -141,7 +141,7 @@ def run(plan, panel, oracle, out):
         with ref.open('w') as stream:
             subprocess.run([oracle, root, '--dispatch-kinds'], stdout=stream, check=True, timeout=600)
         result = audit(panel/name/'graph', ref)
-        if identify(root, spec.get('included', [])) != spec['pin']:
+        if identify_row(spec) != spec['pin']:
             raise ValueError('source changed during audit')
         scale.write(target/'sites.json', result.pop('sites'))
         extra = result.pop('reference_only')
