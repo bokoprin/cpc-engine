@@ -171,3 +171,48 @@ fn setter_forwards_local_function_even_when_it_shadows_the_argument() {
         }
     }
 }
+
+#[test]
+fn factory_returned_callbacks_and_unknown_overwrite() {
+    let source = "typedef void (*CB)(void);
+static void first(void){}
+static void second(void){}
+static CB get(void){return first;}
+static CB get2(void){return &second;}
+static CB variable(int x){return x ? first : second;}
+struct Box { CB act; };
+void run(int x){
+ CB fp=get(); fp();
+ fp=get2(); fp();
+ struct Box box;
+ box.act=get(); box.act();
+ box.act=get2(); box.act();
+ fp=variable(x); fp();
+}";
+    let directory = std::env::temp_dir();
+    let file = directory.join(format!("cpc-factory-{}.c", std::process::id()));
+    std::fs::write(&file, source).unwrap();
+    let cmd = CompileCommand {
+        directory,
+        file: file.clone(),
+        arguments: vec!["clang".into(), "-std=c11".into(), file.to_string_lossy().into_owned()],
+    };
+    let shard = ClangNativeExtractor::new(common::clang_bin()).extract(&cmd, 0);
+    std::fs::remove_file(file).unwrap();
+    let shard = shard.unwrap();
+    let shards = std::slice::from_ref(&shard);
+    let linked = link_whole_program(shards, &AnalysisConfig::default(), &solve_andersen_points_to(shards));
+    let mut calls = Vec::new();
+    for layer in &linked.extra_edges {
+        if layer.layer_id == EdgeLayer::IndirectCall.as_u32() {
+            for &(from, to) in &layer.edges {
+                let offset = shard.node_span[from as usize].start_byte as usize;
+                let line = source[..offset].bytes().filter(|&b| b == b'\n').count() + 1;
+                calls.push((line, shard.symbol_str(shard.node_sym[to as usize].0)));
+            }
+        }
+    }
+    calls.sort_unstable();
+    assert_eq!(calls, [(9, "first"), (10, "second"), (12, "first"),
+                       (13, "second"), (14, "first"), (14, "second")]);
+}

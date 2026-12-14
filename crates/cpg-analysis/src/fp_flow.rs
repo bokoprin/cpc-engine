@@ -577,6 +577,21 @@ where
                                 let lhs_raw = s.symbol_str(pc.lhs_sym);
                                 let rhs_raw = s.symbol_str(pc.rhs_sym);
                                 let fld_raw = s.symbol_str(pc.field_sym);
+                                // An opaque callback write invalidates strong updates.
+                                // Leave possible targets to the flow-insensitive fallback.
+                                if pc.kind == 7 {
+                                    let key = norm_fp_key(lhs_raw);
+                                    if fld_raw.is_empty() {
+                                        env.insert(key, ValState::Unknown);
+                                    } else if let Some(objects) = local_ptr_targets.get(&key) {
+                                        for obj in objects {
+                                            env.insert(format!("{obj}.{fld_raw}"), ValState::Unknown);
+                                        }
+                                    } else {
+                                        env.insert(format!("{key}.{fld_raw}"), ValState::Unknown);
+                                    }
+                                    continue;
+                                }
                                 if lhs_raw.is_empty() || rhs_raw.is_empty() {
                                     continue;
                                 }

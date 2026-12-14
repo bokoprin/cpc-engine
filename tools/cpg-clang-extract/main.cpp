@@ -206,7 +206,7 @@ struct PtrConstraint {
     uint32_t lhs_sym;
     uint32_t rhs_sym;
     uint32_t field_sym;
-    uint8_t kind; // 0=AddrOf, 1=Copy, 2=Load, 3=Store, 4=Alloc, 5=Field
+    uint8_t kind; // 0=AddrOf, 1=Copy, 2=Load, 3=Store, 4=Alloc, 5=Field, 6=FieldStore, 7=UnknownCallback
     uint8_t _pad[3];
 };
 static_assert(sizeof(PtrConstraint) == 24, "PtrConstraint must be 24 bytes");
@@ -743,6 +743,27 @@ static bool is_func_ref(const Expr* E, std::string& out_name) {
         }
     }
     return false;
+}
+
+// A C factory with a single literal return cannot select another target.
+// Do not unwrap arbitrary casts, indirect calls, or replace the factory call
+// itself: this fact describes only the value used by the assignment.
+static bool fixed_callback_factory(const Expr* value, std::string& target) {
+    const auto* call = dyn_cast<CallExpr>(value->IgnoreParenImpCasts());
+    if (!call || !call->getType()->isFunctionPointerType()) return false;
+    const auto* factory = call->getDirectCallee();
+    if (!factory || factory->getASTContext().getLangOpts().CPlusPlus ||
+        factory->getFormalLinkage() != Linkage::Internal) return false;
+    const auto* body = dyn_cast_or_null<CompoundStmt>(factory->getBody());
+    if (!body || body->size() != 1) return false;
+    const auto* ret = dyn_cast<ReturnStmt>(*body->body_begin());
+    if (!ret || !ret->getRetValue()) return false;
+    const Expr* expr = ret->getRetValue()->IgnoreParenImpCasts();
+    if (const auto* unary = dyn_cast<UnaryOperator>(expr)) {
+        if (unary->getOpcode() != UO_AddrOf) return false;
+        expr = unary->getSubExpr()->IgnoreParenImpCasts();
+    }
+    return isa<DeclRefExpr>(expr) && is_func_ref(expr, target);
 }
 
 static bool is_noreturn_call_expr(const Expr* ex) {
@@ -3538,7 +3559,9 @@ class CpgExtractorVisitor {
                 }
                 std::string rhs_fn;
                 AllocKind ak = classify_alloc_expr(bo->getRHS());
-                if (is_func_ref(bo->getRHS(), rhs_fn)) {
+                if (is_func_ref(bo->getRHS(), rhs_fn) ||
+                    (bo->getLHS()->getType()->isFunctionPointerType() &&
+                     fixed_callback_factory(bo->getRHS(), rhs_fn))) {
                     if (!canon_lhs.empty()) {
                         GlobalAccessMeta gm{nid, current_fn, S.intern(canon_lhs), S.intern(rhs_fn), 1, 0, {}};
                         S.global_accesses.push_back(gm);
@@ -3597,7 +3620,16 @@ class CpgExtractorVisitor {
                         }
                         bool is_null_rhs = term_rhs && term_rhs->isNullPointerConstant(Ctx, Expr::NPC_ValueDependentIsNull);
                         std::string rs = is_null_rhs ? "__null" : extract_expr_symbol(term_rhs);
-                        if (!is_null_rhs && !rs.empty()) {
+                        // An opaque return value must kill the last definite callback.
+                        if (rs.empty() && bo->getLHS()->getType()->isFunctionPointerType()) {
+                            pc.kind = 7;
+                            if (const auto* member = dyn_cast<MemberExpr>(bo->getLHS()->IgnoreParenImpCasts())) {
+                                pc.lhs_sym = S.intern(extract_expr_symbol(member->getBase()));
+                                pc.field_sym = S.intern(member->getMemberDecl()->getNameAsString());
+                            }
+                            pc.rhs_sym = SYM_NONE;
+                            S.ptr_constraints.push_back(pc);
+                        } else if (!is_null_rhs && !rs.empty()) {
                             pc.kind = 1;
                             pc.rhs_sym = S.intern(rs);
                             S.ptr_constraints.push_back(pc);
@@ -4271,7 +4303,9 @@ class CpgExtractorVisitor {
                     if (init_nid != SYM_NONE) S.edges_df.emplace_back(init_nid, nid);
                 } else {
                     std::string fn_name;
-                    if (is_func_ref(init, fn_name)) {
+                    const bool fixed_factory = vd->getType()->isFunctionPointerType() &&
+                                               fixed_callback_factory(init, fn_name);
+                    if (fixed_factory || is_func_ref(init, fn_name)) {
                         InitBinding b{};
                         b.row_idx = -1;
                         b.col_idx = -1;
@@ -4285,7 +4319,10 @@ class CpgExtractorVisitor {
                     }
                     // Also record Alloc PtrConstraint on `int* p = malloc(...)` / `new T(...)`
                     AllocKind ak = classify_alloc_expr(init);
-                    if (ak != AK_None) {
+                    if (fixed_factory) {
+                        S.ptr_constraints.push_back(PtrConstraint{nid, current_fn, sym,
+                            S.intern(fn_name), SYM_NONE, 0, {}});
+                    } else if (ak != AK_None) {
                         const char* prefix = (ak == AK_CppNew) ? "heap_new@" : (ak == AK_CppNewArr) ? "heap_arr@" : (ak == AK_DynCastPtr) ? "heap@dyncast:" : "heap@";
                         PtrConstraint pc{nid, current_fn, sym,
                             S.intern(std::string(prefix) + std::to_string(S.tu_file_id) + ":" + std::to_string(sp.start_byte)),

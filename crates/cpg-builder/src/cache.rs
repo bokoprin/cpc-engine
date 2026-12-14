@@ -84,7 +84,7 @@ impl TuCache {
         let mut hasher = Hasher::new();
         hasher.update(&SHARD_MAGIC);
         // Invalidate old shards missing member pointer and call origin metadata without changing the shard layout.
-        hasher.update(b"clang-metadata-v14\0");
+        hasher.update(b"clang-metadata-v15\0");
         hasher.update(cmd.directory.to_string_lossy().as_bytes());
         hasher.update(&[0]);
         hasher.update(cmd.file.to_string_lossy().as_bytes());
