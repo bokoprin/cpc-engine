@@ -62,3 +62,18 @@ python3 -B "$b/review_pack.py" --check forms status.json
 2. CPC 出力を提示せずに2名へ同じ問題を別々に配布する。各自が reviewer、evidence と targets を記入する。各対象には file、line、symbol、relation、path_evidence が必要。空集合 [] にも根拠が必要。null は未記入。
 3. ID で照合する。未記入は incomplete、相違は arbitrate、空集合の割当と実際の不整合は check_category。第三者が証拠を確認し、原票と裁定記録を別々に保管する。終了コード0は両票の一致のみを意味する。本人確認、独立性、根拠の正しさ、認定判断は人が別途確認する。
 4. 凍結後に採点し、全問取りこぼし、根拠経路、100経路の監査結果を含めて [impact-2](IMPACT.md) に渡す。開発者が既に閲覧した入力を最終評価に転用しない。
+
+### 分類を伏せた配布と再照合
+
+questions.json は選定担当用。予定分類や連番から空集合を推測できるので、そのまま配布しない。配布時は次の手順を使う。
+
+```bash
+pin=$(python3 -B "$b/blind_review.py" forms/questions.json inputs sealed)
+printf '%s\n' "$pin"
+# 回収後
+python3 -B "$b/blind_review.py" sealed/private.json inputs status.json --check "$pin" left.json right.json
+```
+
+- inputs の直下に revision ごとのディレクトリを用意し、対象ソースと compile_commands.json だけを置く。シンボリックリンクは使えない。file はこのディレクトリからの相対パス（区切りは /）。DB は原本バイト列、ソースは DB 以外の全ファイルについて相対パスから SHA-256 と行数への辞書をキー順に JSON 化したものをハッシュする。未記入のハッシュは準備時に補完する。既に指定した値との相違はエラーになる。
+- 出力した pin は配布前に別途保管する。sealed/packet と対象入力だけを各確認者に渡す。質問は順不同で ID を再発行し、予定分類と元 ID は private.json にだけ残す。condition 本文に答えを含めない。answers.json の記入済みコピーを別々に回収する。
+- 回収後の照合では固定した原票、DB、ソースの変更と、存在しないファイルや範囲外の行を拒否する。行の存在は意味の正しさを保証しない。入力の出所や本人性の確認、自由記述の根拠の確認、第三者裁定は引き続き必要。AI 同士の一致だけでは認定しない。
