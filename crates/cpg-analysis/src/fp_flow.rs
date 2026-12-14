@@ -142,6 +142,55 @@ fn update_env(
     }
 }
 
+/// A local initialized from a function and referenced exactly once can be
+/// forwarded into a setter summary. Reject other uses (including address
+/// escapes), complex initializers and ambiguous names within the TU.
+fn single_use_initializers(s: &TuShard) -> FxHashMap<(u32, u32), u32> {
+    let mut candidates = FxHashMap::default();
+    for pc in &s.ptr_constraints {
+        let i = pc.node_id as usize;
+        if pc.kind != 1 || pc.enclosing_fn == u32::MAX
+            || s.node_kind.get(i) != Some(&NodeKind::VarDecl.as_u8())
+            || s.node_flags[i] & (NodeFlags::IS_GLOBAL | NodeFlags::IS_STATIC) != 0
+            || s.node_sym[i].0 != pc.lhs_sym
+        {
+            continue;
+        }
+        candidates.entry(pc.lhs_sym).and_modify(|entry| *entry = None)
+            .or_insert(Some((pc.node_id, pc.rhs_sym)));
+    }
+    let mut result = FxHashMap::default();
+    if candidates.is_empty() {
+        return result;
+    }
+    let Ok(ast) = s.edges.binary_search_by_key(&cpg_core::EdgeLayer::Ast.as_u32(), |(l, _)| *l)
+    else { return result };
+    let mut init = FxHashSet::default();
+    let mut uses = FxHashMap::default();
+    for &(parent, child) in &s.edges[ast].1 {
+        let child_id = s.node_sym[child as usize].0;
+        let identifier = s.node_kind[child as usize] == NodeKind::Identifier.as_u8();
+        if identifier && s.node_kind[parent as usize] == NodeKind::VarDecl.as_u8() {
+            if let Some(Some((decl, rhs))) = candidates.get(&s.node_sym[parent as usize].0) {
+                if parent == *decl && child_id == *rhs {
+                    init.insert(parent);
+                }
+            }
+        }
+        if identifier && candidates.contains_key(&child_id) {
+            uses.entry(child_id).and_modify(|entry| *entry = None).or_insert(Some(parent));
+        }
+    }
+    for (sym, candidate) in candidates {
+        if let (Some((decl, rhs)), Some(Some(parent))) = (candidate, uses.get(&sym)) {
+            if init.contains(&decl) {
+                result.insert((*parent, sym), rhs);
+            }
+        }
+    }
+    result
+}
+
 /// Compute flow-sensitive indirect-call target sets keyed by `(tu_idx, local_call_node)`.
 /// Only call sites whose callee expression has a definite tracked flow-sensitive state
 /// (including explicit NULL reset) are inserted into the returned map.
@@ -201,6 +250,7 @@ where
     for (t, s) in shards.iter().enumerate() {
         let base = node_bases[t];
         let locals = local_variables(s);
+        let initializers = single_use_initializers(s);
         // Identify which functions have conditional branches via ssa_edges
         let mut fn_has_branch: FxHashSet<u32> = FxHashSet::default();
         for e in &s.ssa_edges {
@@ -228,7 +278,15 @@ where
                 if lhs_raw.is_empty() || rhs_raw.is_empty() {
                     continue;
                 }
-                let rhs_spec = if is_null_token(rhs_raw) {
+                let forwarded = if strong && pc.kind == 1 && locals.contains(&(local_fn, rhs_raw)) {
+                    initializers.get(&(pc.node_id, pc.rhs_sym))
+                        .and_then(|&sym| resolve_fn(t, s.symbol_str(sym), None))
+                } else {
+                    None
+                };
+                let rhs_spec = if let Some(target) = forwarded {
+                    Some(RhsSpec::ConstFn(target))
+                } else if is_null_token(rhs_raw) {
                     Some(RhsSpec::Null)
                 } else if let Some(pidx) = params.iter().position(|p| p == rhs_raw) {
                     Some(RhsSpec::Param(pidx))

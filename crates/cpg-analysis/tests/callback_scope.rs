@@ -120,3 +120,54 @@ fn registrations_follow_the_written_global_and_argument_position() {
     assert_eq!(get_targets(true), BTreeSet::from(["left"]));
     assert_eq!(get_targets(false), BTreeSet::from(["right"]));
 }
+
+#[test]
+fn setter_forwards_local_function_even_when_it_shadows_the_argument() {
+    let extractor = ClangNativeExtractor::new(common::clang_bin());
+    for (body, expected) in [
+        ("{ CB cb = first; active = cb; }", Some("first")),
+        ("CB tmp = first; active = tmp;", Some("first")),
+        ("CB tmp = first; tmp = second; active = tmp;", None),
+        ("CB tmp = first; replace(&tmp); active = tmp;", None),
+    ] {
+        let source = format!(
+            "typedef int (*CB)(void);
+             static CB active;
+             static int first(void) {{ return 1; }}
+             static int second(void) {{ return 2; }}
+             static void replace(CB *p) {{ *p = second; }}
+             static void install(CB cb) {{ {body} }}
+             int main(void) {{ install(second); return active(); }}"
+        );
+        let directory = std::env::temp_dir();
+        let file = directory.join(format!("cpc-alias-{}.c", std::process::id()));
+        std::fs::write(&file, source).unwrap();
+        let cmd = CompileCommand {
+            directory,
+            file: file.clone(),
+            arguments: vec![
+                "clang".into(),
+                "-std=c11".into(),
+                file.to_string_lossy().into_owned(),
+            ],
+        };
+        let result = extractor.extract(&cmd, 0);
+        std::fs::remove_file(file).unwrap();
+        let shard = result.unwrap();
+        let shards = std::slice::from_ref(&shard);
+        let points = solve_andersen_points_to(shards);
+        let linked = link_whole_program(shards, &AnalysisConfig::default(), &points);
+        let targets: Vec<_> = linked
+            .extra_edges
+            .iter()
+            .filter(|e| e.layer_id == EdgeLayer::IndirectCall.as_u32())
+            .flat_map(|e| e.edges.iter())
+            .map(|&(_, to)| shard.symbol_str(shard.node_sym[to as usize].0))
+            .collect();
+        if let Some(target) = expected {
+            assert_eq!(targets, [target], "{body}");
+        } else {
+            assert!(!targets.contains(&"first"), "stale initializer for {body}");
+        }
+    }
+}
