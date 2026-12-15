@@ -3,12 +3,15 @@
 //! Produces Joern-compatible `neo4jcsv` files:
 //! - `nodes_header.csv` + `nodes_data.csv` (Full Joern CPG 1.1 properties: `id:ID`, `:LABEL`,
 //!   `NAME`, `FULL_NAME`, `CODE`, `TYPE_FULL_NAME`, `FILENAME`, `LINE_NUMBER`, `COLUMN_NUMBER`,
-//!   `OFFSET`, `OFFSET_END`, `ORDER`, `ARGUMENT_INDEX`, `IS_EXTERNAL`, `DISPATCH_TYPE`)
+//!   `OFFSET`, `OFFSET_END`, `ORDER`, `ARGUMENT_INDEX`, `IS_EXTERNAL`, `DISPATCH_TYPE`, `SIGNATURE`,
+//!   `METHOD_FULL_NAME`). Operators are `<operator>.*` CALLs and a METHOD's `FULL_NAME` is
+//!   `name:signature` (see `joern_names`).
 //! - `edges_header.csv` + `edges_data.csv` (`AST`, `CFG`, `CDG`, `CALL`, `REACHING_DEF`,
 //!   `POINTS_TO`, `INDIRECT_CALL`, `STATE_TRANSITION`, `MSG_FLOW`, `DOMINATE`)
 //! - `import.sh` (ready-to-run `neo4j-admin database import full` script)
 //! - `joern_queries.cql` (ready-to-run Joern-compatible Cypher audit queries)
 
+use crate::joern_names::{is_call_kind, operator_name, JoernNames};
 use crate::ndjson::write_chunks_parallel;
 use anyhow::Result;
 use cpg_core::{EdgeLayer, MmapGraph, NodeFlags, NodeId, NodeKind};
@@ -216,7 +219,7 @@ pub(crate) fn compute_order_and_arg_idx(graph: &MmapGraph) -> (Vec<i32>, Vec<i32
                 continue;
             }
             let pk = kinds[u as usize];
-            let is_call = pk == NodeKind::CallExpr.as_u8();
+            let is_call = is_call_kind(pk);
             let is_fn = pk == NodeKind::FunctionDecl.as_u8()
                 || pk == NodeKind::MethodDecl.as_u8();
             // A member call's object is its receiver, argument 0; the written arguments count from 1.
@@ -243,7 +246,8 @@ pub(crate) fn compute_order_and_arg_idx(graph: &MmapGraph) -> (Vec<i32>, Vec<i32
     (order, arg_idx)
 }
 
-/// Computes Joern CPG 1.1 `ARGUMENT` edges (`CALL` -> each argument AST child).
+/// Computes Joern CPG 1.1 `ARGUMENT` edges (`CALL` -> each argument AST child), for function calls
+/// and operators alike.
 pub(crate) fn compute_argument_edges(graph: &MmapGraph) -> Vec<(u32, u32)> {
     let Some(ast) = graph.edge_layer_raw(EdgeLayer::Ast.as_u32()) else {
         return Vec::new();
@@ -252,7 +256,7 @@ pub(crate) fn compute_argument_edges(graph: &MmapGraph) -> Vec<(u32, u32)> {
     let kinds = graph.node_kinds();
     let mut out = Vec::new();
     for u in 0..n as u32 {
-        if kinds[u as usize] == NodeKind::CallExpr.as_u8() {
+        if is_call_kind(kinds[u as usize]) {
             for &v in ast.neighbors(NodeId(u)) {
                 if (v.0 as usize) < n {
                     out.push((u, v.0));
@@ -503,7 +507,7 @@ pub fn export_neo4j_csv_joern_parallel_with_root(
     let spans = graph.node_spans();
 
     // 1. Write Joern CPG 1.1 headers, high-parallel-io import script & Cypher audit queries
-    let nodes_header = b"id:ID,:LABEL,NAME:string,FULL_NAME:string,CODE:string,TYPE_FULL_NAME:string,FILENAME:string,LINE_NUMBER:int,COLUMN_NUMBER:int,OFFSET:int,OFFSET_END:int,ORDER:int,ARGUMENT_INDEX:int,IS_EXTERNAL:boolean,DISPATCH_TYPE:string\n";
+    let nodes_header = b"id:ID,:LABEL,NAME:string,FULL_NAME:string,CODE:string,TYPE_FULL_NAME:string,FILENAME:string,LINE_NUMBER:int,COLUMN_NUMBER:int,OFFSET:int,OFFSET_END:int,ORDER:int,ARGUMENT_INDEX:int,IS_EXTERNAL:boolean,DISPATCH_TYPE:string,SIGNATURE:string,METHOD_FULL_NAME:string\n";
     let edges_header = b":START_ID,:END_ID,:TYPE\n";
     fs::write(out_dir.join("nodes_header.csv"), nodes_header)?;
     fs::write(out_dir.join("edges_header.csv"), edges_header)?;
@@ -529,10 +533,11 @@ pub fn export_neo4j_csv_joern_parallel_with_root(
     )?;
 
     // Precompute per-TU line tables, escaped filenames, and AST ORDER / ARGUMENT_INDEX in parallel
-    let (line_tables, (order_arr, arg_idx_arr)) = rayon::join(
+    let (line_tables, ((order_arr, arg_idx_arr), names)) = rayon::join(
         || build_line_tables(tu_files, project_root),
-        || compute_order_and_arg_idx(graph),
+        || rayon::join(|| compute_order_and_arg_idx(graph), || JoernNames::compute(graph)),
     );
+    let ast = graph.edge_layer_raw(EdgeLayer::Ast.as_u32());
 
     let escaped_files: Vec<Vec<u8>> = tu_files
         .iter()
@@ -567,6 +572,9 @@ pub fn export_neo4j_csv_joern_parallel_with_root(
                     let sym_str = graph.symbol_str(syms[i]);
                     let short_name = sym_str.rsplit("::").next().unwrap_or(sym_str);
                     let ty_str = graph.symbol_str(types[i]);
+                    let is_call = is_call_kind(k);
+                    let op = if is_call { operator_name(graph, ast.as_ref(), nid) } else { None };
+                    let method_full = names.method_full_name(nid);
 
                     // id:ID
                     buf.extend_from_slice(ib.format(nid).as_bytes());
@@ -575,10 +583,10 @@ pub fn export_neo4j_csv_joern_parallel_with_root(
                     buf.extend_from_slice(NodeKind::flatgraph_label(k).as_bytes());
                     buf.push(b',');
                     // NAME
-                    write_csv_escaped(&mut buf, short_name);
+                    write_csv_escaped(&mut buf, op.unwrap_or(short_name));
                     buf.push(b',');
                     // FULL_NAME
-                    write_csv_escaped(&mut buf, sym_str);
+                    write_csv_escaped(&mut buf, op.or(method_full).unwrap_or(sym_str));
                     buf.push(b',');
                     // CODE
                     write_csv_escaped(&mut buf, sym_str);
@@ -624,10 +632,18 @@ pub fn export_neo4j_csv_joern_parallel_with_root(
                     // DISPATCH_TYPE
                     let is_dyn = (fl & (NodeFlags::IS_VIRTUAL | NodeFlags::IS_INDIRECT)) != 0;
                     buf.extend_from_slice(if is_dyn {
-                        b"DYNAMIC_DISPATCH\n"
+                        b"DYNAMIC_DISPATCH,"
                     } else {
-                        b"STATIC_DISPATCH\n"
+                        b"STATIC_DISPATCH,"
                     });
+                    // SIGNATURE (a METHOD's, or that of the METHOD a CALL calls)
+                    write_csv_escaped(&mut buf, names.signature(nid).unwrap_or(""));
+                    buf.push(b',');
+                    // METHOD_FULL_NAME (CALL only)
+                    if is_call {
+                        write_csv_escaped(&mut buf, op.or(names.called_full_name(nid)).unwrap_or(sym_str));
+                    }
+                    buf.push(b'\n');
                 }
                 buf
             })

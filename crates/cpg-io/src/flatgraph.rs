@@ -9,6 +9,7 @@
 //!   - `inout`: `0` = Incoming, `1` = Outgoing
 //! - Bytes `M..EOF`: 20 newlines (`\n` * 20) + UTF-8 JSON Manifest (`version: 0`)
 
+use crate::joern_names::{is_call_kind, operator_name, JoernNames};
 use crate::ndjson::write_chunks_parallel;
 use crate::neo4j::{
     build_line_tables, compute_argument_edges, compute_contains_edges_parallel,
@@ -227,6 +228,37 @@ pub fn export_flatgraph_v4_with_files(
             sid as i32
         })
         .collect();
+
+    // Joern names: `<operator>.*` for operator CALLs, `name:signature` for METHODs, and the METHOD a
+    // CALL calls. `NO_OVERRIDE` keeps the symbol-table value.
+    const NO_OVERRIDE: i32 = -2;
+    let joern = JoernNames::compute(graph);
+    let ast = graph.edge_layer_raw(EdgeLayer::Ast.as_u32());
+    let mut name_override = vec![NO_OVERRIDE; n];
+    let mut full_override = vec![NO_OVERRIDE; n];
+    let mut signature_ids = vec![-1i32; n];
+    let mut method_full_ids = vec![-1i32; n];
+    for nid in 0..n {
+        let k = kinds[nid];
+        if is_call_kind(k) {
+            if let Some(op) = operator_name(graph, ast.as_ref(), nid as u32) {
+                let id = intern_str(op);
+                name_override[nid] = id;
+                full_override[nid] = id;
+                method_full_ids[nid] = id;
+            } else if let Some(full) = joern.called_full_name(nid as u32) {
+                method_full_ids[nid] = intern_str(full);
+            } else if syms[nid] != SymbolId::NONE {
+                method_full_ids[nid] = syms[nid].0 as i32;
+            }
+        }
+        if let Some(full) = joern.method_full_name(nid as u32) {
+            full_override[nid] = intern_str(full);
+        }
+        if let Some(sig) = joern.signature(nid as u32) {
+            signature_ids[nid] = intern_str(sig);
+        }
+    }
 
     // Fallback synthetic filenames `tu_<id>` for nodes whose file_id exceeds `tu_files.len()`.
     let mut fallback_file_ids: FxHashMap<u32, i32> = FxHashMap::default();
@@ -460,22 +492,41 @@ pub fn export_flatgraph_v4_with_files(
             .iter()
             .map(|&gnid| {
                 let s = syms[gnid as usize];
-                if s == SymbolId::NONE { -1 } else { sym_short_ids.get(s.0 as usize).copied().unwrap_or(s.0 as i32) }
+                match name_override[gnid as usize] {
+                    NO_OVERRIDE if s == SymbolId::NONE => -1,
+                    NO_OVERRIDE => sym_short_ids.get(s.0 as usize).copied().unwrap_or(s.0 as i32),
+                    id => id,
+                }
             })
             .collect();
         push_prop("NAME", "string", i32_slice_to_le_bytes(&name_vals));
 
         // FULL_NAME & CODE
-        let full_vals: Vec<i32> = members
+        let code_vals: Vec<i32> = members
             .iter()
             .map(|&gnid| {
                 let s = syms[gnid as usize];
                 if s == SymbolId::NONE { -1 } else { s.0 as i32 }
             })
             .collect();
-        let full_bytes = i32_slice_to_le_bytes(&full_vals);
-        push_prop("FULL_NAME", "string", full_bytes.clone());
-        push_prop("CODE", "string", full_bytes);
+        let full_vals: Vec<i32> = members
+            .iter()
+            .zip(&code_vals)
+            .map(|(&gnid, &code)| match full_override[gnid as usize] {
+                NO_OVERRIDE => code,
+                id => id,
+            })
+            .collect();
+        push_prop("FULL_NAME", "string", i32_slice_to_le_bytes(&full_vals));
+        push_prop("CODE", "string", i32_slice_to_le_bytes(&code_vals));
+        if lbl == "METHOD" || lbl == "CALL" {
+            let sig_vals: Vec<i32> = members.iter().map(|&gnid| signature_ids[gnid as usize]).collect();
+            push_prop("SIGNATURE", "string", i32_slice_to_le_bytes(&sig_vals));
+        }
+        if lbl == "CALL" {
+            let mfn_vals: Vec<i32> = members.iter().map(|&gnid| method_full_ids[gnid as usize]).collect();
+            push_prop("METHOD_FULL_NAME", "string", i32_slice_to_le_bytes(&mfn_vals));
+        }
 
         // TYPE_FULL_NAME
         let type_vals: Vec<i32> = members

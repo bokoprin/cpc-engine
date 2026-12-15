@@ -1,5 +1,6 @@
 pub mod columnar;
 pub mod flatgraph;
+mod joern_names;
 pub mod ndjson;
 pub mod neo4j;
 pub mod sarif;

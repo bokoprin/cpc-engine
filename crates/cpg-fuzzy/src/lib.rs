@@ -3,6 +3,7 @@
 //! directly in-process in Rust — zero external compiler, zero subprocess spawns, 100% parallel.
 
 pub mod builtins;
+pub mod overload;
 pub mod preproc;
 pub mod type_resolver;
 pub use preproc::{preprocess_source_for_tu, preprocess_source_for_tu_with_includes, PreprocessedTu, ProjectKnowledge};
@@ -85,7 +86,7 @@ impl FuzzyExtractor {
             .enumerate()
             .map(|(idx, cmd)| -> Result<(TuShard, bool)> {
                 let mut fcmd = cmd.clone();
-                fcmd.arguments.push("__cpg_fuzzy_v20__".to_string());
+                fcmd.arguments.push("__cpg_fuzzy_v22__".to_string());
                 let digest = TuCache::hash_tu(&fcmd)?;
                 if let Some(cached) = cache.load(&digest)? {
                     return Ok((cached, true));
@@ -232,6 +233,12 @@ impl TuExtractor for FuzzyExtractor {
             current_record_bases: Vec::new(),
             active_catch_targets: Vec::new(),
             raii_lock_vars: FxHashMap::default(),
+            records: FxHashMap::default(),
+            user_dtors: FxHashSet::default(),
+            fn_sigs: FxHashMap::default(),
+            fn_keys: FxHashMap::default(),
+            decl_types: FxHashMap::default(),
+            call_args: FxHashMap::default(),
         };
 
         // Emit project-wide record/field layout metadata once per TU for downstream type-aware passes
@@ -294,14 +301,34 @@ impl TuExtractor for FuzzyExtractor {
             ctx.visit_top_level(child, tu_nid);
         }
 
-        // Wire intra-TU direct calls (avoiding false self-loops on overloaded C++ methods)
+        // Wire intra-TU direct calls. Overloads are told apart by their parameter types, from this
+        // TU's declarations and the project's headers; the chosen overload's key lets the linker
+        // find its definition in another TU.
+        let pending = std::mem::take(&mut ctx.pending_calls);
         let mut overloaded_callers: FxHashSet<(u32, String)> = FxHashSet::default();
-        for &(_, caller_fn, ref cname) in &ctx.pending_calls {
+        for &(_, caller_fn, ref cname) in &pending {
             if ctx.func_overloads.get(cname).is_some_and(|v| v.len() > 1) {
                 overloaded_callers.insert((caller_fn, cname.clone()));
             }
         }
-        for &(call_nid, caller_fn, ref cname) in &ctx.pending_calls {
+        for &(call_nid, caller_fn, ref cname) in &pending {
+            if let Some((target, key)) = ctx.choose_overload(call_nid, cname) {
+                if let Some((key, is_static)) = key {
+                    let usr_sym = ctx.b.intern(&key).0;
+                    ctx.b.add_symbol_usr(SymbolUsrMeta {
+                        node_id: call_nid.0,
+                        usr_sym,
+                        scoped_sym: usr_sym,
+                        is_static: is_static as u8,
+                        // A hint: the linker falls back to the name when no definition has this key.
+                        _pad: [0xfa, 0, 0],
+                    });
+                }
+                if let Some(t) = target {
+                    ctx.b.add_edge(EdgeLayer::Call, call_nid, t);
+                }
+                continue;
+            }
             if let Some(ov) = ctx.func_overloads.get(cname) {
                 if ov.len() > 1 {
                     if let Some(&target) = ov
@@ -353,6 +380,121 @@ struct FuzzyLowerCtx<'a> {
     current_record_bases: Vec<String>,
     active_catch_targets: Vec<NodeId>,
     raii_lock_vars: FxHashMap<String, String>,
+    /// Classes defined in this TU: bases and fields (name, full type).
+    records: FxHashMap<String, RecInfo>,
+    /// Classes of this TU with a user-declared destructor.
+    user_dtors: FxHashSet<String>,
+    /// Function node -> its parameter list.
+    fn_sigs: FxHashMap<u32, overload::Sig>,
+    /// Function node -> (the overload key the linker matches calls with, internal linkage,
+    /// whether the node is a definition).
+    fn_keys: FxHashMap<u32, (String, bool, bool)>,
+    /// Variable, parameter and field -> its full declared type (`Widget*`, `const char*`).
+    decl_types: FxHashMap<String, String>,
+    /// Call node -> its argument types, for the overload choice.
+    call_args: FxHashMap<u32, Vec<overload::ArgTy>>,
+}
+
+#[derive(Default, Clone)]
+struct RecInfo {
+    bases: Vec<String>,
+    fields: Vec<(String, String)>,
+}
+
+/// The class hierarchy as the fuzzy front end knows it: this TU's classes, then the project's.
+struct World<'b> {
+    records: &'b FxHashMap<String, RecInfo>,
+    k: &'b ProjectKnowledge,
+}
+
+fn short_type(name: &str) -> &str {
+    let core = name.split('<').next().unwrap_or(name).trim();
+    core.rsplit("::").next().unwrap_or(core)
+}
+
+impl World<'_> {
+    fn bases(&self, c: &str) -> Vec<String> {
+        let c = short_type(c);
+        match self.records.get(c) {
+            Some(r) if !r.bases.is_empty() => r.bases.iter().map(|b| short_type(b).to_string()).collect(),
+            _ => self
+                .k
+                .record_layouts
+                .get(c)
+                .map(|r| r.base_classes.iter().map(|b| short_type(b).to_string()).collect())
+                .unwrap_or_default(),
+        }
+    }
+
+    fn fields(&self, c: &str) -> Vec<(String, String)> {
+        let c = short_type(c);
+        match self.records.get(c) {
+            Some(r) => r.fields.clone(),
+            None => self
+                .k
+                .record_layouts
+                .get(c)
+                .map(|r| r.fields.iter().filter(|f| f.ty != "fn_ptr").map(|f| (f.name.clone(), f.ty.clone())).collect())
+                .unwrap_or_default(),
+        }
+    }
+}
+
+impl overload::ClassWorld for World<'_> {
+    fn is_class(&self, name: &str) -> bool {
+        let c = short_type(name);
+        self.records.contains_key(c) || self.k.record_layouts.contains_key(c)
+    }
+
+    fn derives_from(&self, derived: &str, base: &str) -> bool {
+        let target = short_type(base);
+        let mut todo = vec![short_type(derived).to_string()];
+        let mut seen = FxHashSet::default();
+        while let Some(c) = todo.pop() {
+            if c == target {
+                return true;
+            }
+            if seen.len() > 64 || !seen.insert(c.clone()) {
+                continue;
+            }
+            todo.extend(self.bases(&c));
+        }
+        false
+    }
+}
+
+/// The pointer, reference and array parts a declarator adds to its declaration's type.
+fn declarator_suffix(n: Node<'_>) -> String {
+    match n.kind() {
+        "pointer_declarator" | "abstract_pointer_declarator" => {
+            let inner = n.child_by_field_name("declarator").map(declarator_suffix).unwrap_or_default();
+            format!("*{}", inner)
+        }
+        "reference_declarator" | "abstract_reference_declarator" => {
+            let mut c = n.walk();
+            let inner = n.named_children(&mut c).next().map(declarator_suffix).unwrap_or_default();
+            let amp = if n.child(0).is_some_and(|t| t.kind() == "&&") { "&&" } else { "&" };
+            format!("{}{}", amp, inner)
+        }
+        "array_declarator" | "abstract_array_declarator" => {
+            let inner = n.child_by_field_name("declarator").map(declarator_suffix).unwrap_or_default();
+            format!("{}[]", inner)
+        }
+        "init_declarator" | "parenthesized_declarator" => {
+            let inner = n.child_by_field_name("declarator").or_else(|| n.named_child(0));
+            inner.map(declarator_suffix).unwrap_or_default()
+        }
+        _ => String::new(),
+    }
+}
+
+/// Whether a declarator declares a plain object (no pointer, reference, array or function).
+fn declares_object(n: Node<'_>) -> bool {
+    match n.kind() {
+        "identifier" | "field_identifier" | "qualified_identifier" => true,
+        "init_declarator" => n.child_by_field_name("declarator").is_some_and(declares_object),
+        _ => false,
+    }
 }
 
 impl<'a> FuzzyLowerCtx<'a> {
@@ -383,6 +525,426 @@ impl<'a> FuzzyLowerCtx<'a> {
         for &p in preds {
             self.b.add_edge(EdgeLayer::Cfg, p, dst);
         }
+    }
+
+    /// The overload a call reaches when its name has several parameter lists in reach: the node of
+    /// this TU that declares it (if any) and its key for the linker. `None` when the name has a
+    /// single parameter list or the arguments do not single one out.
+    #[allow(clippy::type_complexity)]
+    fn choose_overload(&self, call: NodeId, name: &str) -> Option<(Option<NodeId>, Option<(String, bool)>)> {
+        let args = self.call_args.get(&call.0)?;
+        // (signature, node of this TU, key, internal linkage)
+        let mut cands: Vec<(&overload::Sig, Option<NodeId>, String, bool)> = Vec::new();
+        for &nid in self.func_overloads.get(name).map(Vec::as_slice).unwrap_or(&[]) {
+            if let (Some(sig), Some((key, st, is_def))) = (self.fn_sigs.get(&nid.0), self.fn_keys.get(&nid.0)) {
+                match cands.iter_mut().find(|c| &c.2 == key) {
+                    // A definition wins over a declaration of the same overload.
+                    Some(c) => {
+                        if *is_def {
+                            c.1 = Some(nid);
+                        }
+                    }
+                    None => cands.push((sig, Some(nid), key.clone(), *st)),
+                }
+            }
+        }
+        for sig in self.knowledge.method_params.get(name).map(Vec::as_slice).unwrap_or(&[]) {
+            let key = overload::overload_key(name, sig, self.knowledge);
+            if !cands.iter().any(|c| c.2 == key) {
+                cands.push((sig, None, key, false));
+            }
+        }
+        if cands.len() < 2 {
+            return None;
+        }
+        let sigs: Vec<&overload::Sig> = cands.iter().map(|c| c.0).collect();
+        let i = overload::choose(&sigs, args, self.knowledge, &self.world())?;
+        let (_, nid, key, st) = &cands[i];
+        Some((*nid, Some((key.clone(), *st))))
+    }
+
+    fn world(&self) -> World<'_> {
+        World { records: &self.records, k: self.knowledge }
+    }
+
+    fn is_class(&self, name: &str) -> bool {
+        use overload::ClassWorld;
+        !name.is_empty() && self.world().is_class(name)
+    }
+
+    /// Whether `name` is a function known to this TU or to the project.
+    fn is_known_function(&self, name: &str) -> bool {
+        self.func_overloads.contains_key(name)
+            || self.func_nodes.contains_key(name)
+            || self.knowledge.method_params.contains_key(name)
+            || self.knowledge.known_funcs.contains(name)
+    }
+
+    /// `Class::method`, found in the class or the nearest base class that declares it.
+    fn find_method(&self, class: &str, method: &str) -> Option<String> {
+        let class = short_type(class);
+        let mut todo = std::collections::VecDeque::from([class.to_string()]);
+        let real = self.knowledge.resolve_typedef(class);
+        if real != class {
+            todo.push_back(short_type(&real).to_string());
+        }
+        let mut seen = FxHashSet::default();
+        while let Some(c) = todo.pop_front() {
+            if !seen.insert(c.clone()) || seen.len() > 64 {
+                continue;
+            }
+            let qual = format!("{}::{}", c, method);
+            if self.is_known_function(&qual) {
+                return Some(qual);
+            }
+            todo.extend(self.world().bases(&c));
+        }
+        None
+    }
+
+    fn has_user_ctor(&self, c: &str) -> bool {
+        let c = short_type(c);
+        self.is_known_function(&format!("{}::{}", c, c))
+    }
+
+    fn has_user_dtor(&self, c: &str) -> bool {
+        let c = short_type(c);
+        self.user_dtors.contains(c)
+            || self.is_known_function(&format!("{}::~{}", c, c))
+            || self.knowledge.record_layouts.get(c).is_some_and(|r| r.has_dtor)
+    }
+
+    /// The class a declared type names when it declares an object (not a pointer or reference).
+    fn object_class(&self, ty: &str) -> Option<String> {
+        if ty.contains('*') || ty.contains('&') || ty.contains('[') {
+            return None;
+        }
+        let clean = clean_type_name(ty);
+        let c = short_type(&clean);
+        (self.is_class(c) && classify_raii_kind(ty) == 0).then(|| c.to_string())
+    }
+
+    /// The constructors that constructing a `c` runs: its own, or, when it has none, those its
+    /// implicit constructor runs for its bases and members.
+    fn ctor_effects(&self, c: &str, depth: u32, out: &mut Vec<String>) {
+        let c = short_type(c);
+        if depth > 8 {
+            return;
+        }
+        if self.has_user_ctor(c) {
+            out.push(format!("{}::{}", c, c));
+            return;
+        }
+        let w = self.world();
+        for b in w.bases(c) {
+            self.ctor_effects(&b, depth + 1, out);
+        }
+        for (_, fty) in w.fields(c) {
+            if let Some(fc) = self.object_class(&fty) {
+                self.ctor_effects(&fc, depth + 1, out);
+            }
+        }
+    }
+
+    /// The destructors that destroying a `c` runs: its own, or, when it has none, its members' and
+    /// bases' (in reverse order).
+    fn dtor_effects(&self, c: &str, depth: u32, out: &mut Vec<String>) {
+        let c = short_type(c);
+        if depth > 8 {
+            return;
+        }
+        if self.has_user_dtor(c) {
+            out.push(format!("{}::~{}", c, c));
+            return;
+        }
+        self.member_dtor_effects(c, depth, out);
+    }
+
+    /// The destructors a destructor of `c` runs after its body: members', then bases', in reverse.
+    fn member_dtor_effects(&self, c: &str, depth: u32, out: &mut Vec<String>) {
+        let w = self.world();
+        for (_, fty) in w.fields(c).iter().rev() {
+            if let Some(fc) = self.object_class(fty) {
+                self.dtor_effects(&fc, depth + 1, out);
+            }
+        }
+        for b in w.bases(c).iter().rev() {
+            self.dtor_effects(b, depth + 1, out);
+        }
+    }
+
+    /// A call node for `name` (a constructor, destructor or other function the code does not
+    /// spell as a call), linked like any direct call.
+    fn emit_named_call(&mut self, name: &str, parent: NodeId, span: Span, flags: u8) -> NodeId {
+        let csym = self.b.intern(name);
+        let nid = self.b.add_node(NodeKind::CallExpr, flags, csym, SymbolId::NONE, span);
+        self.b.add_edge(EdgeLayer::Ast, parent, nid);
+        self.b.add_call_site(CallSiteMeta {
+            arg0_int: NO_INT_VAL,
+            arg1_int: NO_INT_VAL,
+            arg2_int: NO_INT_VAL,
+            call_node: nid.0,
+            enclosing_fn: self.current_fn,
+            callee_sym: csym.0,
+            arg0_sym: u32::MAX,
+            arg1_sym: u32::MAX,
+            arg2_sym: u32::MAX,
+            is_indirect: 0,
+            _pad: [0; 7],
+        });
+        self.pending_calls.push((nid, self.current_fn, name.to_string()));
+        self.call_args.insert(nid.0, Vec::new());
+        nid
+    }
+
+    /// Visits `args` as the arguments of `call`, recording their types for the overload choice.
+    fn visit_call_args(&mut self, call: NodeId, args: &[Node<'_>]) {
+        let mut tys = Vec::with_capacity(args.len());
+        for (idx, &a) in args.iter().enumerate() {
+            tys.push(self.arg_type(a));
+            let atxt = self.text(a).trim().trim_start_matches('&').trim();
+            let asym = if atxt.is_empty() { u32::MAX } else { self.b.intern(atxt).0 };
+            let aint = self.knowledge.eval_const(atxt).unwrap_or(NO_INT_VAL);
+            let anid = if a.kind() == "parameter_declaration" {
+                // `T v(x);` parsed as a function declaration: its "parameters" are the arguments.
+                let sym = self.b.intern(atxt);
+                let n = self.b.add_node(NodeKind::Identifier, NodeFlags::NONE, sym, SymbolId::NONE, self.span(a));
+                self.b.add_edge(EdgeLayer::Ast, call, n);
+                if let Some(&dn) = self.local_decls.get(atxt) {
+                    self.b.add_edge(EdgeLayer::DataFlow, dn, n);
+                }
+                Some(n)
+            } else {
+                self.visit_expr(a, call, false)
+            };
+            self.b.add_call_arg(CallArgMeta {
+                arg_int: aint,
+                call_node: call.0,
+                arg_node: anid.map(|x| x.0).unwrap_or(call.0),
+                arg_sym: asym,
+                arg_index: idx as u16,
+                _pad: [0; 2],
+            });
+            if let Some(anid) = anid {
+                self.b.add_edge(EdgeLayer::DataFlow, anid, call);
+            }
+        }
+        self.call_args.insert(call.0, tys);
+    }
+
+    /// Constructs a `c` from `args`: its constructor, or what its implicit constructor runs.
+    /// Returns the call nodes, outermost first.
+    fn emit_construction(&mut self, c: &str, args: &[Node<'_>], parent: NodeId, span: Span) -> Vec<NodeId> {
+        let c = short_type(c).to_string();
+        if self.has_user_ctor(&c) {
+            let nid = self.emit_named_call(&format!("{}::{}", c, c), parent, span, NodeFlags::NONE);
+            self.visit_call_args(nid, args);
+            return vec![nid];
+        }
+        // Aggregate initialization and implicit constructors: no call for the object itself.
+        for &a in args {
+            self.visit_expr(a, parent, false);
+        }
+        if !args.is_empty() {
+            return Vec::new();
+        }
+        let mut effects = Vec::new();
+        self.ctor_effects(&c, 0, &mut effects);
+        effects
+            .iter()
+            .map(|e| self.emit_named_call(e, parent, span, NodeFlags::IS_IMPLICIT))
+            .collect()
+    }
+
+    /// Destroys a `c` after `prev` in the CFG; returns the new CFG tail.
+    fn emit_destruction(&mut self, c: &str, parent: NodeId, prev: &[NodeId], span: Span) -> Vec<NodeId> {
+        let mut effects = Vec::new();
+        self.dtor_effects(c, 0, &mut effects);
+        let mut cur = prev.to_vec();
+        for e in effects {
+            let dnid = self.emit_named_call(&e, parent, span, NodeFlags::IS_IMPLICIT);
+            self.connect_cfg(&cur, dnid);
+            cur = vec![dnid];
+        }
+        cur
+    }
+
+    fn arg_type(&self, n: Node<'_>) -> overload::ArgTy {
+        use overload::ArgTy;
+        let t = self.text(n).trim();
+        match n.kind() {
+            "number_literal" if t == "0" => ArgTy::Null,
+            "nullptr" | "null" => ArgTy::Null,
+            "identifier" if t == "NULL" => ArgTy::Null,
+            "parenthesized_expression" => n.named_child(0).map(|c| self.arg_type(c)).unwrap_or(ArgTy::Unknown),
+            _ => match self.expr_type(n) {
+                Some(ty) => ArgTy::Type(ty),
+                None if n.kind() == "identifier" && self.knowledge.int_consts.contains_key(t) => ArgTy::Type("int".into()),
+                None => ArgTy::Unknown,
+            },
+        }
+    }
+
+    /// The type of a literal, as C++ gives it.
+    fn literal_type(&self, n: Node<'_>) -> Option<&'static str> {
+        let t = self.text(n).trim();
+        Some(match n.kind() {
+            "number_literal" => {
+                let lower = t.to_ascii_lowercase();
+                let is_hex = lower.starts_with("0x");
+                if !is_hex && (lower.contains('.') || lower.contains('e')) {
+                    if lower.ends_with('f') {
+                        "float"
+                    } else {
+                        "double"
+                    }
+                } else if lower.ends_with("ull") || lower.ends_with("llu") {
+                    "unsigned long long"
+                } else if lower.ends_with("ul") || lower.ends_with("lu") {
+                    "unsigned long"
+                } else if lower.ends_with("ll") {
+                    "long long"
+                } else if lower.ends_with('u') {
+                    "unsigned int"
+                } else if lower.ends_with('l') {
+                    "long"
+                } else {
+                    "int"
+                }
+            }
+            "string_literal" | "concatenated_string" | "raw_string_literal" => "const char*",
+            "char_literal" => "char",
+            "true" | "false" => "bool",
+            _ => return None,
+        })
+    }
+
+    /// The type of an expression, as far as declarations in reach tell it.
+    fn expr_type(&self, n: Node<'_>) -> Option<String> {
+        if let Some(lt) = self.literal_type(n) {
+            return Some(lt.to_string());
+        }
+        let t = self.text(n).trim();
+        let from_text = || {
+            type_resolver::resolve_expr_ctype(t, &self.decl_types, self.knowledge)
+                .filter(|ct| !ct.base.is_empty())
+                .map(|ct| format!("{}{}", ct.base, "*".repeat(ct.ptr_depth as usize)))
+        };
+        match n.kind() {
+            "identifier" => self.decl_types.get(t).cloned().or_else(|| self.var_types.get(t).cloned()),
+            "this" => self.decl_types.get("this").cloned(),
+            "parenthesized_expression" => n.named_child(0).and_then(|c| self.expr_type(c)),
+            "cast_expression" => n.child_by_field_name("type").map(|ty| overload::pretty_type(self.text(ty))),
+            "new_expression" => n.child_by_field_name("type").map(|ty| format!("{}*", overload::pretty_type(self.text(ty)))),
+            "pointer_expression" => {
+                let op = n.child_by_field_name("operator").map(|o| self.text(o).trim()).unwrap_or("");
+                let inner = self.expr_type(n.child_by_field_name("argument")?)?;
+                match op {
+                    "&" => Some(format!("{}*", inner)),
+                    _ => inner.strip_suffix('*').map(str::to_string),
+                }
+            }
+            "field_expression" => {
+                let owner = self.expr_type(n.child_by_field_name("argument")?)?;
+                let field = self.text(n.child_by_field_name("field")?).trim();
+                let mut todo = vec![short_type(&clean_type_name(&owner)).to_string()];
+                let mut seen = FxHashSet::default();
+                while let Some(c) = todo.pop() {
+                    if !seen.insert(c.clone()) || seen.len() > 64 {
+                        continue;
+                    }
+                    let w = self.world();
+                    if let Some((_, fty)) = w.fields(&c).into_iter().find(|(f, _)| f == field) {
+                        return Some(fty);
+                    }
+                    todo.extend(w.bases(&c));
+                }
+                from_text()
+            }
+            "call_expression" => {
+                let f = n.child_by_field_name("function")?;
+                let ft = self.text(f).trim();
+                if matches!(f.kind(), "identifier" | "qualified_identifier" | "template_type" | "type_identifier")
+                    && self.is_class(short_type(ft))
+                    && !self.is_known_function(ft)
+                {
+                    return Some(short_type(ft).to_string());
+                }
+                let callee = if f.kind() == "field_expression" {
+                    let obj = self.expr_type(f.child_by_field_name("argument")?)?;
+                    let m = self.text(f.child_by_field_name("field")?).trim();
+                    self.find_method(&clean_type_name(&obj), m)?
+                } else {
+                    ft.to_string()
+                };
+                self.knowledge
+                    .func_return_types
+                    .get(&callee)
+                    .or_else(|| self.knowledge.func_return_types.get(callee.rsplit("::").next().unwrap_or(&callee)))
+                    .cloned()
+            }
+            _ => from_text(),
+        }
+    }
+
+    /// The full declared type of a declarator: `Widget` with `*p` is `Widget*`.
+    fn declarator_type(&self, ty: &str, declarator: Option<Node<'_>>) -> String {
+        let suffix = declarator.map(declarator_suffix).unwrap_or_default();
+        overload::pretty_type(&format!("{}{}", ty.trim(), suffix))
+    }
+
+    /// Emits the parameters of a function declarator as `ParamDecl` children of `fn_nid` and
+    /// returns its signature.
+    fn param_list_sig(&mut self, plist: Option<Node<'_>>) -> overload::Sig {
+        let mut sig = overload::Sig { params: Vec::new(), required: 0 };
+        let Some(pl) = plist else { return sig };
+        let mut c = pl.walk();
+        for p in pl.named_children(&mut c) {
+            if !matches!(p.kind(), "parameter_declaration" | "optional_parameter_declaration") {
+                continue;
+            }
+            let ty = p.child_by_field_name("type").map(|t| self.text(t)).unwrap_or("");
+            let full = self.declarator_type(ty, p.child_by_field_name("declarator"));
+            if full == "void" {
+                continue;
+            }
+            if p.kind() == "parameter_declaration" {
+                sig.required = sig.params.len() + 1;
+            }
+            sig.params.push(full);
+        }
+        sig
+    }
+
+    /// Emits a declaration's parameters as `ParamDecl` children of `fn_nid`; returns its signature.
+    fn emit_decl_params(&mut self, fn_nid: NodeId, plist: Option<Node<'_>>) -> overload::Sig {
+        let sig = self.param_list_sig(plist);
+        if let Some(pl) = plist {
+            let mut c = pl.walk();
+            for p in pl.named_children(&mut c) {
+                if !matches!(p.kind(), "parameter_declaration" | "optional_parameter_declaration") {
+                    continue;
+                }
+                let ty = p.child_by_field_name("type").map(|t| self.text(t)).unwrap_or("");
+                let full = self.declarator_type(ty, p.child_by_field_name("declarator"));
+                if full == "void" {
+                    continue;
+                }
+                let pname = p.child_by_field_name("declarator").map(|d| extract_declarator_name(d, self.src)).unwrap_or_default();
+                let psym = if pname.is_empty() { SymbolId::NONE } else { self.b.intern(&pname) };
+                let tsym = self.b.intern(&full);
+                let pnid = self.b.add_node(NodeKind::ParamDecl, NodeFlags::NONE, psym, tsym, self.span(p));
+                self.b.add_edge(EdgeLayer::Ast, fn_nid, pnid);
+            }
+        }
+        sig
+    }
+
+    /// Records the overload key of a function node; `name` is its name for the linker.
+    fn register_overload(&mut self, nid: NodeId, name: &str, sig: overload::Sig, is_static: bool, is_def: bool) {
+        let key = overload::overload_key(name, &sig, self.knowledge);
+        self.fn_keys.insert(nid.0, (key, is_static, is_def));
+        self.fn_sigs.insert(nid.0, sig);
     }
 
     fn visit_top_level(&mut self, n: Node<'_>, parent: NodeId) {
@@ -468,6 +1030,14 @@ impl<'a> FuzzyLowerCtx<'a> {
             }
         }
 
+        if !name.is_empty() {
+            let info = self.record_info(body, &bases);
+            if info.1 {
+                self.user_dtors.insert(short_type(name).to_string());
+            }
+            self.records.insert(short_type(name).to_string(), info.0);
+        }
+
         let saved_rec = self.current_record.replace(name.to_string());
         let saved_bases = std::mem::replace(&mut self.current_record_bases, bases);
 
@@ -478,6 +1048,119 @@ impl<'a> FuzzyLowerCtx<'a> {
 
         self.current_record = saved_rec;
         self.current_record_bases = saved_bases;
+    }
+
+    /// The base and member construction a constructor of `cls` runs before its body, chained in the
+    /// CFG after `prev`; returns the new CFG tail.
+    fn emit_member_construction(&mut self, def: Node<'_>, cls: &str, fn_nid: NodeId, prev: Vec<NodeId>) -> Vec<NodeId> {
+        let mut written: Vec<(String, Node<'_>)> = Vec::new();
+        if let Some(list) = find_child_kind(def, "field_initializer_list") {
+            let mut c = list.walk();
+            for init in list.named_children(&mut c) {
+                if init.kind() != "field_initializer" {
+                    continue;
+                }
+                if let Some(target) = init.named_child(0) {
+                    written.push((short_type(self.text(target).trim()).to_string(), init));
+                }
+            }
+        }
+        let w = self.world();
+        let bases = w.bases(cls);
+        let fields = w.fields(cls);
+        let mut cur = prev;
+        // Bases, then members, in declaration order.
+        let mut parts: Vec<(String, Option<String>)> = bases.into_iter().map(|b| (b.clone(), Some(b))).collect();
+        parts.extend(fields.into_iter().map(|(f, ty)| (f, self.object_class(&ty))));
+        for (name, class) in parts {
+            let init = written.iter().find(|(n, _)| *n == name).map(|(_, i)| *i);
+            let span = init.map(|i| self.span(i)).unwrap_or_else(|| self.span(def));
+            let nodes = match (init, class) {
+                (Some(i), Some(class)) => {
+                    let args: Vec<Node<'_>> = i
+                        .named_child(1)
+                        .map(|a| {
+                            let mut ac = a.walk();
+                            a.named_children(&mut ac).collect()
+                        })
+                        .unwrap_or_default();
+                    self.emit_construction(&class, &args, fn_nid, span)
+                }
+                (None, Some(class)) => self.emit_construction(&class, &[], fn_nid, span),
+                (Some(i), None) => {
+                    // A scalar member's initializer: its argument expressions still run.
+                    if let Some(a) = i.named_child(1) {
+                        let mut ac = a.walk();
+                        let args: Vec<Node<'_>> = a.named_children(&mut ac).collect();
+                        for arg in args {
+                            self.visit_expr(arg, fn_nid, false);
+                        }
+                    }
+                    Vec::new()
+                }
+                (None, None) => Vec::new(),
+            };
+            for nid in nodes {
+                self.connect_cfg(&cur, nid);
+                cur = vec![nid];
+            }
+        }
+        cur
+    }
+
+    /// The arguments of `T v(a, b);` when tree-sitter read it as a function declaration: every
+    /// "parameter" is a bare name of a variable in scope.
+    fn ctor_decl_args<'t>(&self, fd: Node<'t>) -> Option<Vec<Node<'t>>> {
+        let pl = fd.child_by_field_name("parameters")?;
+        let mut c = pl.walk();
+        let params: Vec<Node<'t>> = pl.named_children(&mut c).collect();
+        let all_vars = !params.is_empty()
+            && params.iter().all(|p| {
+                p.kind() == "parameter_declaration"
+                    && p.child_by_field_name("declarator").is_none()
+                    && {
+                        let t = self.text(*p).trim();
+                        self.local_decls.contains_key(t) || self.decl_types.contains_key(t)
+                    }
+            });
+        all_vars.then_some(params)
+    }
+
+    /// A class body's fields (with their full types) and whether it declares a destructor.
+    fn record_info(&self, body: Node<'_>, bases: &[String]) -> (RecInfo, bool) {
+        let mut info = RecInfo { bases: bases.to_vec(), fields: Vec::new() };
+        let mut has_dtor = false;
+        let mut todo = vec![body];
+        while let Some(list) = todo.pop() {
+            let mut c = list.walk();
+            for m in list.named_children(&mut c) {
+                match m.kind() {
+                    "function_definition" | "field_declaration" | "declaration" => {
+                        if let Some(fd) = find_child_kind(m, "function_declarator").or_else(|| find_child_kind_or_self(m, "function_declarator")) {
+                            if extract_declarator_name(fd, self.src).starts_with('~') {
+                                has_dtor = true;
+                            }
+                            continue;
+                        }
+                        if m.kind() == "function_definition" || self.text(m).trim_start().starts_with("static ") {
+                            continue;
+                        }
+                        let ty = m.child_by_field_name("type").map(|t| self.text(t)).unwrap_or("");
+                        let mut dc = m.walk();
+                        for d in m.children_by_field_name("declarator", &mut dc) {
+                            let fname = extract_declarator_name(d, self.src);
+                            if !fname.is_empty() {
+                                info.fields.push((fname, self.declarator_type(ty, Some(d))));
+                            }
+                        }
+                    }
+                    "access_specifier" => {}
+                    "preproc_ifdef" | "preproc_if" | "preproc_else" | "preproc_elif" | "declaration_list" => todo.push(m),
+                    _ => {}
+                }
+            }
+        }
+        (info, has_dtor)
     }
 
     fn visit_record_member(&mut self, ch: Node<'_>, rec_nid: NodeId, rec_name: &str) {
@@ -517,6 +1200,9 @@ impl<'a> FuzzyLowerCtx<'a> {
                             self.span(ch),
                         );
                         self.b.add_edge(EdgeLayer::Ast, rec_nid, mnid);
+                        let plist = find_child_kind(ch, "function_declarator").and_then(|f| f.child_by_field_name("parameters"));
+                        let sig = self.emit_decl_params(mnid, plist);
+                        self.register_overload(mnid, &qual, sig, false, false);
                         self.func_nodes.entry(qual.clone()).or_insert(mnid); self.func_overloads.entry(qual.clone()).or_default().push(mnid);
                         if is_virtual {
                             self.emit_vtable_bindings(rec_name, &mname, &qual, mnid.0);
@@ -656,7 +1342,17 @@ impl<'a> FuzzyLowerCtx<'a> {
         if !fn_name.is_empty() {
             self.func_nodes.entry(fn_name.clone()).or_insert(fn_nid); self.func_overloads.entry(fn_name.clone()).or_default().push(fn_nid);
             let scoped_sym = self.b.intern(&scoped_fn).0;
-            let usr_sym = self.b.intern(&format!("{}#{}", scoped_fn, param_arity)).0;
+            // The USR names the overload: `Class::method(int,Widget*)`.
+            let sig = self.param_list_sig(find_child_kind(decl, "parameter_list"));
+            let usr_name = if is_static_fn || fn_name == "main" {
+                format!("{}::{}", self.tu_name, fn_name)
+            } else {
+                fn_name.clone()
+            };
+            self.register_overload(fn_nid, &usr_name, sig, is_static_fn, true);
+            let usr_key = self.fn_keys[&fn_nid.0].0.clone();
+            let usr_sym = self.b.intern(&usr_key).0;
+            let _ = param_arity;
             self.b.add_symbol_usr(SymbolUsrMeta {
                 node_id: fn_nid.0,
                 usr_sym,
@@ -690,23 +1386,50 @@ impl<'a> FuzzyLowerCtx<'a> {
                 self.var_types.insert("this".to_string(), cls.clone());
             }
         }
+        // Inside a method, the class's fields (and its bases') are in scope by their bare names.
+        let method_class = fn_name.rsplit_once("::").map(|(c, _)| short_type(c).to_string());
+        let saved_decl_types = self.decl_types.clone();
+        if let Some(cls) = method_class.as_deref().filter(|c| self.is_class(c)) {
+            self.decl_types.insert("this".to_string(), format!("{}*", cls));
+            let mut chain = vec![cls.to_string()];
+            let mut seen = FxHashSet::default();
+            let mut fields = Vec::new();
+            while let Some(c) = chain.pop() {
+                if !seen.insert(c.clone()) || seen.len() > 64 {
+                    continue;
+                }
+                let w = self.world();
+                fields.extend(w.fields(&c));
+                chain.extend(w.bases(&c));
+            }
+            // The class's own fields win over its bases'.
+            for (fname, fty) in fields.into_iter().rev() {
+                self.var_types.insert(fname.clone(), clean_type_name(&fty));
+                self.decl_types.insert(fname, fty);
+            }
+        }
 
         // Extract parameters
         if let Some(params) = find_child_kind(decl, "parameter_list") {
             let mut c = params.walk();
             for p in params.named_children(&mut c) {
-                if p.kind() == "parameter_declaration" {
-                    let pname = extract_declarator_name(p, self.src);
+                if matches!(p.kind(), "parameter_declaration" | "optional_parameter_declaration") {
+                    let pname = p
+                        .child_by_field_name("declarator")
+                        .map(|d| extract_declarator_name(d, self.src))
+                        .unwrap_or_default();
                     let pty = p
                         .child_by_field_name("type")
                         .map(|t| self.text(t))
                         .unwrap_or("");
+                    let full_pty = self.declarator_type(pty, p.child_by_field_name("declarator"));
                     if !pname.is_empty() {
+                        self.decl_types.insert(pname.clone(), full_pty.clone());
                         let psym = self.b.intern(&pname);
-                        let ptysym = if pty.is_empty() {
+                        let ptysym = if full_pty.is_empty() {
                             SymbolId::NONE
                         } else {
-                            self.b.intern(pty)
+                            self.b.intern(&full_pty)
                         };
                         let pnid = self.b.add_node(
                             NodeKind::ParamDecl,
@@ -735,9 +1458,37 @@ impl<'a> FuzzyLowerCtx<'a> {
             }
         }
 
-        if let Some(body) = n.child_by_field_name("body") {
-            self.visit_stmt(body, fn_nid, &[fn_nid], None);
+        // A constructor first constructs its bases and members, written in its initializer list or
+        // not; a destructor destroys them after its body.
+        let structor = method_class.as_deref().and_then(|cls| {
+            let short = fn_name.rsplit("::").next().unwrap_or("");
+            if short == cls {
+                Some((cls.to_string(), true))
+            } else if short.strip_prefix('~') == Some(cls) {
+                Some((cls.to_string(), false))
+            } else {
+                None
+            }
+        });
+        let mut entry = vec![fn_nid];
+        if let Some((cls, true)) = &structor {
+            entry = self.emit_member_construction(n, cls, fn_nid, entry);
         }
+        if let Some(body) = n.child_by_field_name("body") {
+            let exits = self.visit_stmt(body, fn_nid, &entry, None);
+            if let Some((cls, false)) = &structor {
+                let mut effects = Vec::new();
+                self.member_dtor_effects(cls, 0, &mut effects);
+                let end = Span { start_byte: self.span(body).start_byte + self.span(body).len.saturating_sub(1), len: 1, ..self.span(body) };
+                let mut cur = exits;
+                for e in effects {
+                    let dnid = self.emit_named_call(&e, fn_nid, end, NodeFlags::IS_IMPLICIT);
+                    self.connect_cfg(&cur, dnid);
+                    cur = vec![dnid];
+                }
+            }
+        }
+        self.decl_types = saved_decl_types;
 
         self.current_fn = saved_fn;
         self.current_fn_name = saved_fn_name;
@@ -784,7 +1535,8 @@ impl<'a> FuzzyLowerCtx<'a> {
                             .knowledge
                             .record_layouts
                             .get(&clean_ty)
-                            .is_some_and(|r| r.has_dtor));
+                            .is_some_and(|r| r.has_dtor)
+                        || (self.object_class(ty_str).is_some() && self.ctor_decl_args(ch).is_some()));
                 if ch.kind() == "function_declarator" && !is_cpp_ctor_decl {
                     let fname = extract_declarator_name(ch, self.src);
                     if !fname.is_empty() {
@@ -802,6 +1554,10 @@ impl<'a> FuzzyLowerCtx<'a> {
                             self.span(ch),
                         );
                         self.b.add_edge(EdgeLayer::Ast, parent, fnid);
+                        let sig = self.emit_decl_params(fnid, ch.child_by_field_name("parameters"));
+                        let is_static_decl = (flags & NodeFlags::IS_STATIC) != 0;
+                        let usr_name = if is_static_decl { format!("{}::{}", self.tu_name, fname) } else { fname.clone() };
+                        self.register_overload(fnid, &usr_name, sig, is_static_decl, false);
                         self.func_overloads.entry(fname.clone()).or_default().push(fnid); self.func_nodes.entry(fname).or_insert(fnid);
                         last_nid = Some(fnid);
                     }
@@ -825,6 +1581,40 @@ impl<'a> FuzzyLowerCtx<'a> {
                     .b
                     .add_node(NodeKind::VarDecl, flags, vsym, tysym, self.span(ch));
                 self.b.add_edge(EdgeLayer::Ast, parent, vnid);
+                // A local object is constructed where it is declared.
+                let full_ty = self.declarator_type(ty_str, Some(ch));
+                self.decl_types.insert(vname.clone(), full_ty);
+                let obj_class = if !is_global
+                    && self.current_fn != u32::MAX
+                    && !raw.contains("extern ")
+                    && (declares_object(ch) || is_cpp_ctor_decl)
+                {
+                    self.object_class(ty_str)
+                } else {
+                    None
+                };
+                let mut ctor_handled = false;
+                if let Some(cls) = obj_class.clone() {
+                    let value = ch.child_by_field_name("value");
+                    let args: Option<Vec<Node<'_>>> = match (ch.kind(), value) {
+                        ("identifier", _) => Some(Vec::new()),
+                        ("function_declarator", _) => self.ctor_decl_args(ch),
+                        ("init_declarator", Some(v)) if v.kind() == "argument_list" => {
+                            let mut vc = v.walk();
+                            Some(v.named_children(&mut vc).collect())
+                        }
+                        ("init_declarator", Some(v)) if v.kind() == "initializer_list" && self.has_user_ctor(&cls) => {
+                            let mut vc = v.walk();
+                            Some(v.named_children(&mut vc).collect())
+                        }
+                        _ => None,
+                    };
+                    if let Some(args) = args {
+                        let span = self.span(ch);
+                        self.emit_construction(&cls, &args, vnid, span);
+                        ctor_handled = true;
+                    }
+                }
                 if is_global && (flags & NodeFlags::IS_CONST) == 0 {
                     self.global_vars.insert(vname.clone());
                 } else {
@@ -848,12 +1638,15 @@ impl<'a> FuzzyLowerCtx<'a> {
                 });
                 if !is_global && !self.raii_scopes.is_empty() {
                     let rk = classify_raii_kind(ty_str);
-                    let has_dtor = rk != 0
-                        || self
-                            .knowledge
-                            .record_layouts
-                            .get(&clean_ty)
-                            .is_some_and(|r| r.has_dtor);
+                    // A local object (not a pointer or reference) is destroyed where its scope ends.
+                    let obj_dtor = rk == 0
+                        && !raw.contains("static ")
+                        && obj_class.as_ref().is_some_and(|c| {
+                            let mut e = Vec::new();
+                            self.dtor_effects(c, 0, &mut e);
+                            !e.is_empty()
+                        });
+                    let has_dtor = rk != 0 || obj_dtor;
                     if has_dtor {
                         let mut lock_sym_opt: Option<u32> = None;
                         if rk == 2 {
@@ -902,8 +1695,9 @@ impl<'a> FuzzyLowerCtx<'a> {
                                 }
                             }
                         }
+                        let scope_ty = if rk == 0 { obj_class.clone().unwrap_or_default() } else { clean_ty.clone() };
                         if let Some(scope) = self.raii_scopes.last_mut() {
-                            scope.push((vsym.0, tysym.0, rk, clean_ty.clone(), lock_sym_opt));
+                            scope.push((vsym.0, tysym.0, rk, scope_ty, lock_sym_opt));
                         }
                     }
                 }
@@ -1014,7 +1808,7 @@ impl<'a> FuzzyLowerCtx<'a> {
                     }
                 }
                 if ch.kind() == "init_declarator" {
-                    if let Some(val) = ch.child_by_field_name("value") {
+                    if let Some(val) = ch.child_by_field_name("value").filter(|_| !ctor_handled) {
                         if val.kind() == "initializer_list" {
                             self.extract_init_list(vsym.0, vnid.0, &clean_ty, val, -1, -1, 0);
                         } else {
@@ -1646,19 +2440,8 @@ impl<'a> FuzzyLowerCtx<'a> {
                                     });
                                 }
                             } else if rk == 0 && !cty.is_empty() {
-                                let dtor_name = format!("{}::~{}", cty, cty);
-                                let dsym = self.b.intern(&dtor_name);
-                                let dnid = self.b.add_node(
-                                    NodeKind::CallExpr,
-                                    NodeFlags::NONE,
-                                    dsym,
-                                    SymbolId::NONE,
-                                    exit_span,
-                                );
-                                self.b.add_edge(EdgeLayer::Ast, nid, dnid);
-                                self.connect_cfg(&cur, dnid);
-                                self.pending_calls.push((dnid, self.current_fn, dtor_name));
-                                cur = vec![dnid];
+                                let end = Span { start_byte: exit_span.start_byte + exit_span.len.saturating_sub(1), len: 1, ..exit_span };
+                                cur = self.emit_destruction(&cty, nid, &cur, end);
                             }
                         }
                     }
@@ -2187,6 +2970,13 @@ impl<'a> FuzzyLowerCtx<'a> {
                             });
                         }
                     }
+                    if rk == 0 {
+                        let span = self.span(st);
+                        if let Some(&last) = self.emit_destruction(&cty, nid, &[cur_prev], span).last() {
+                            cur_prev = last;
+                        }
+                        continue;
+                    }
                     let dtor_sym = self.b.intern(&format!("~{}", cty));
                     let dnid = self.b.add_node(
                         NodeKind::CallExpr,
@@ -2318,19 +3108,10 @@ impl<'a> FuzzyLowerCtx<'a> {
                             });
                         }
                     } else if rk == 0 && !cty.is_empty() {
-                        let dtor_name = format!("{}::~{}", cty, cty);
-                        let dsym = self.b.intern(&dtor_name);
-                        let dnid = self.b.add_node(
-                            NodeKind::CallExpr,
-                            NodeFlags::NONE,
-                            dsym,
-                            SymbolId::NONE,
-                            self.span(st),
-                        );
-                        self.b.add_edge(EdgeLayer::Ast, nid, dnid);
-                        self.b.add_edge(EdgeLayer::Cfg, ret_prev, dnid);
-                        self.pending_calls.push((dnid, self.current_fn, dtor_name));
-                        ret_prev = dnid;
+                        let span = self.span(st);
+                        if let Some(&last) = self.emit_destruction(&cty, nid, &[ret_prev], span).last() {
+                            ret_prev = last;
+                        }
                     }
                 }
                 Vec::new() // Terminates CFG!
@@ -3111,19 +3892,51 @@ impl<'a> FuzzyLowerCtx<'a> {
             "call_expression" => {
                 let func_node = e.child_by_field_name("function")?;
                 let raw_callee = self.text(func_node).trim();
+                // `Widget(7)` makes a temporary object: a constructor call.
+                if matches!(func_node.kind(), "identifier" | "qualified_identifier" | "template_type" | "type_identifier") {
+                    let cls = short_type(raw_callee).to_string();
+                    if self.is_class(&cls)
+                        && !self.func_overloads.contains_key(raw_callee)
+                        && !self.local_decls.contains_key(raw_callee)
+                        && !self.decl_types.contains_key(raw_callee)
+                    {
+                        let args: Vec<Node<'_>> = e
+                            .child_by_field_name("arguments")
+                            .map(|a| {
+                                let mut ac = a.walk();
+                                a.named_children(&mut ac).collect()
+                            })
+                            .unwrap_or_default();
+                        let span = self.span(e);
+                        return self.emit_construction(&cls, &args, parent, span).first().copied();
+                    }
+                }
+                // A member call's object: its class names the method, and it is the call's receiver.
+                let member_obj = (func_node.kind() == "field_expression")
+                    .then(|| func_node.child_by_field_name("argument"))
+                    .flatten();
+                let member_method = member_obj.and_then(|obj| {
+                    let m = self.text(func_node.child_by_field_name("field")?).trim();
+                    let cls = clean_type_name(&self.expr_type(obj)?);
+                    let cls = short_type(&cls);
+                    self.is_class(cls).then(|| self.find_method(cls, m).unwrap_or_else(|| format!("{}::{}", cls, m)))
+                });
                 let is_indirect = raw_callee.contains("->")
                     || raw_callee.contains('.')
                     || raw_callee.contains('[')
                     || raw_callee.starts_with("(*");
                 let norm_callee = Self::strip_fn_ptr_deref(raw_callee);
-                let mut callee_clean = canonical_callee_name(norm_callee, &self.var_types, self.knowledge);
+                let mut callee_clean = match &member_method {
+                    Some(m) => m.clone(),
+                    None => canonical_callee_name(norm_callee, &self.var_types, self.knowledge),
+                };
                 let is_indirect = if is_indirect
                     && callee_clean.contains("::")
                     && (raw_callee.contains("const_cast")
                         || raw_callee.contains("static_cast")
                         || raw_callee.starts_with("this->")
                         || self.func_nodes.contains_key(&callee_clean)
-                        || self.knowledge.known_funcs.contains(&callee_clean))
+                        || self.is_known_function(&callee_clean))
                 {
                     false
                 } else {
@@ -3136,16 +3949,18 @@ impl<'a> FuzzyLowerCtx<'a> {
                     && !self.func_nodes.contains_key(&callee_clean);
                 let is_indirect = is_indirect || is_local_var_callee;
                 if !is_indirect && !callee_clean.contains("::") {
-                    if let Some(ref rec) = self.current_record {
-                        let qual = format!("{}::{}", rec, callee_clean);
-                        if self.func_nodes.contains_key(&qual) || self.knowledge.known_funcs.contains(&qual) {
-                            callee_clean = qual;
-                        }
-                    } else if let Some((cls, _)) = self.current_fn_name.rsplit_once("::") {
-                        let qual = format!("{}::{}", cls, callee_clean);
-                        if self.func_nodes.contains_key(&qual) || self.knowledge.known_funcs.contains(&qual) {
-                            callee_clean = qual;
-                        }
+                    // An unqualified call inside a method may name a method of its class or a base.
+                    let cls = match self.current_record.as_deref().filter(|r| !r.is_empty()) {
+                        Some(rec) => Some(rec.to_string()),
+                        None => self
+                            .current_fn_name
+                            .split('#')
+                            .next()
+                            .and_then(|f| f.rsplit_once("::"))
+                            .map(|(c, _)| c.to_string()),
+                    };
+                    if let Some(qual) = cls.and_then(|c| self.find_method(&c, &callee_clean)) {
+                        callee_clean = qual;
                     }
                 }
                 let csym = self.b.intern(&callee_clean);
@@ -3158,6 +3973,12 @@ impl<'a> FuzzyLowerCtx<'a> {
                     .b
                     .add_node(NodeKind::CallExpr, flags, csym, SymbolId::NONE, self.span(e));
                 self.b.add_edge(EdgeLayer::Ast, parent, nid);
+                if let Some(obj) = member_obj {
+                    if let Some(onid) = self.visit_expr(obj, nid, false) {
+                        self.b.add_edge(EdgeLayer::Receiver, nid, onid);
+                    }
+                }
+                let mut arg_tys: Vec<overload::ArgTy> = Vec::new();
 
                 let mut meta = CallSiteMeta {
                     arg0_int: NO_INT_VAL,
@@ -3233,6 +4054,7 @@ impl<'a> FuzzyLowerCtx<'a> {
                                 meta.arg2_int = aint;
                             }
                         }
+                        arg_tys.push(self.arg_type(a));
                         let anid_opt = self.visit_expr(a, nid, false);
                         self.b.add_call_arg(CallArgMeta {
                             arg_int: aint,
@@ -3290,6 +4112,7 @@ impl<'a> FuzzyLowerCtx<'a> {
                     }
                 }
                 self.b.add_call_site(meta);
+                self.call_args.insert(nid.0, arg_tys);
 
                 if !is_indirect {
                     self.pending_calls.push((nid, self.current_fn, callee_clean.clone()));
@@ -3621,7 +4444,8 @@ impl<'a> FuzzyLowerCtx<'a> {
                 Some(nid)
             }
             "assignment_expression" => {
-                let op_sym = self.b.intern("=");
+                let op_txt = e.child_by_field_name("operator").map(|o| self.text(o).trim()).unwrap_or("=");
+                let op_sym = self.b.intern(if op_txt.is_empty() { "=" } else { op_txt });
                 let nid = self.b.add_node(
                     NodeKind::BinaryOp,
                     NodeFlags::NONE,
@@ -4026,7 +4850,8 @@ impl<'a> FuzzyLowerCtx<'a> {
                 Some(nid)
             }
             "update_expression" => {
-                let op_sym = self.b.intern("++");
+                let op_txt = e.child_by_field_name("operator").map(|o| self.text(o).trim()).unwrap_or("++");
+                let op_sym = self.b.intern(if op_txt == "--" { "--" } else { "++" });
                 let nid = self.b.add_node(
                     NodeKind::UnaryOp,
                     NodeFlags::NONE,
@@ -4224,13 +5049,29 @@ impl<'a> FuzzyLowerCtx<'a> {
                 );
                 self.b.add_edge(EdgeLayer::Ast, parent, nid);
                 let mut target_txt = String::new();
+                let mut deleted_class = None;
                 let mut c = e.walk();
                 for ch in e.named_children(&mut c) {
                     let t = self.text(ch).trim();
                     if !t.is_empty() {
                         target_txt = t.trim_matches(|ch| ch == '(' || ch == ')').trim().to_string();
                     }
+                    if let Some(ty) = self.expr_type(ch) {
+                        let cls = short_type(&clean_type_name(&ty)).to_string();
+                        if ty.ends_with('*') && self.is_class(&cls) {
+                            deleted_class = Some(cls);
+                        }
+                    }
                     self.visit_expr(ch, nid, false);
+                }
+                // `delete p` destroys `*p` first: its destructor, by the static type.
+                if let Some(cls) = deleted_class {
+                    let span = self.span(e);
+                    let mut effects = Vec::new();
+                    self.dtor_effects(&cls, 0, &mut effects);
+                    for d in effects {
+                        self.emit_named_call(&d, parent, span, NodeFlags::IS_IMPLICIT);
+                    }
                 }
                 if !target_txt.is_empty() {
                     let vsym = self.b.intern(&target_txt).0;
@@ -4248,11 +5089,74 @@ impl<'a> FuzzyLowerCtx<'a> {
                 Some(nid)
             }
             "cast_expression" => {
-                if let Some(v) = e.child_by_field_name("value") {
-                    self.visit_expr(v, parent, is_write)
-                } else {
-                    None
+                let v = e.child_by_field_name("value")?;
+                // `(T*)malloc(n)`: a casted call stays where the call is, so the passes that read
+                // what a call's result is assigned to still find it.
+                if v.kind() == "call_expression" {
+                    return self.visit_expr(v, parent, is_write);
                 }
+                let ty = e.child_by_field_name("type").map(|t| overload::pretty_type(self.text(t))).unwrap_or_default();
+                let tsym = if ty.is_empty() { SymbolId::NONE } else { self.b.intern(&ty) };
+                let nid = self.b.add_node(NodeKind::CastExpr, NodeFlags::NONE, tsym, tsym, self.span(e));
+                self.b.add_edge(EdgeLayer::Ast, parent, nid);
+                // The cast is in the AST; the value flows on as before the cast was a node, so the
+                // value-flow passes still see the casted expression itself.
+                let vn = self.visit_expr(v, nid, is_write);
+                if let Some(vn) = vn {
+                    self.b.add_edge(EdgeLayer::DataFlow, vn, nid);
+                }
+                vn.or(Some(nid))
+            }
+            "subscript_expression" => {
+                let sym = self.b.intern(self.text(e).trim());
+                let nid = self.b.add_node(NodeKind::ArraySubscript, NodeFlags::NONE, sym, SymbolId::NONE, self.span(e));
+                self.b.add_edge(EdgeLayer::Ast, parent, nid);
+                if let Some(arr) = e.child_by_field_name("argument") {
+                    if let Some(an) = self.visit_expr(arr, nid, is_write) {
+                        self.b.add_edge(EdgeLayer::DataFlow, an, nid);
+                    }
+                }
+                if let Some(idx) = e.child_by_field_name("indices").or_else(|| e.child_by_field_name("index")) {
+                    let mut ic = idx.walk();
+                    let indices: Vec<Node<'_>> = if idx.kind() == "subscript_argument_list" {
+                        idx.named_children(&mut ic).collect()
+                    } else {
+                        vec![idx]
+                    };
+                    for i in indices {
+                        self.visit_expr(i, nid, false);
+                    }
+                }
+                Some(nid)
+            }
+            "new_expression" if e.child_by_field_name("declarator").is_none() => {
+                let ty = e.child_by_field_name("type").map(|t| self.text(t)).unwrap_or("");
+                let cls = short_type(&clean_type_name(ty)).to_string();
+                if !self.is_class(&cls) {
+                    let mut c = e.walk();
+                    let mut last = None;
+                    for ch in e.named_children(&mut c) {
+                        if let Some(n) = self.visit_expr(ch, parent, false) {
+                            last = Some(n);
+                        }
+                    }
+                    return last;
+                }
+                if let Some(pl) = e.child_by_field_name("placement") {
+                    let mut pc = pl.walk();
+                    for ch in pl.named_children(&mut pc) {
+                        self.visit_expr(ch, parent, false);
+                    }
+                }
+                let args: Vec<Node<'_>> = e
+                    .child_by_field_name("arguments")
+                    .map(|a| {
+                        let mut ac = a.walk();
+                        a.named_children(&mut ac).collect()
+                    })
+                    .unwrap_or_default();
+                let span = self.span(e);
+                self.emit_construction(&cls, &args, parent, span).first().copied()
             }
             "unary_expression" => {
                 let raw_u = self.text(e).trim();
@@ -4310,11 +5214,15 @@ impl<'a> FuzzyLowerCtx<'a> {
                 } else {
                     SymbolId::NONE
                 };
+                let lty = match self.literal_type(e) {
+                    Some(t) => self.b.intern(t),
+                    None => SymbolId::NONE,
+                };
                 let nid = self.b.add_node(
                     NodeKind::Literal,
                     NodeFlags::NONE,
                     sym,
-                    SymbolId::NONE,
+                    lty,
                     self.span(e),
                 );
                 self.b.add_edge(EdgeLayer::Ast, parent, nid);
@@ -4540,7 +5448,7 @@ fn find_child_kind_or_self<'a>(n: Node<'a>, target: &str) -> Option<Node<'a>> {
 }
 
 fn extract_declarator_name(n: Node<'_>, src: &[u8]) -> String {
-    if matches!(n.kind(), "identifier" | "field_identifier" | "qualified_identifier") {
+    if matches!(n.kind(), "identifier" | "field_identifier" | "qualified_identifier" | "destructor_name" | "operator_name") {
         return std::str::from_utf8(&src[n.start_byte()..n.end_byte()])
             .unwrap_or("")
             .to_string();
@@ -4558,7 +5466,10 @@ fn extract_declarator_name(n: Node<'_>, src: &[u8]) -> String {
             "identifier"
                 | "field_identifier"
                 | "qualified_identifier"
+                | "destructor_name"
+                | "operator_name"
                 | "pointer_declarator"
+                | "reference_declarator"
                 | "array_declarator"
                 | "function_declarator"
                 | "parenthesized_declarator"

@@ -55,6 +55,8 @@ pub struct ProjectKnowledge {
     pub func_param_names: FxHashMap<String, Vec<String>>,
     /// Known function names across project headers/sources (for distinguishing fn-ptr initializers)
     pub known_funcs: rustc_hash::FxHashSet<String>,
+    /// `Class::method` (and qualified free functions) -> each declared parameter list, for overloads
+    pub method_params: FxHashMap<String, Vec<crate::overload::Sig>>,
     pub nonzero_const_arrays: rustc_hash::FxHashSet<String>,
 }
 
@@ -94,6 +96,14 @@ impl ProjectKnowledge {
             merged.func_return_types.extend(part.func_return_types);
             merged.func_param_names.extend(part.func_param_names);
             merged.known_funcs.extend(part.known_funcs);
+            for (name, sigs) in part.method_params {
+                let all = merged.method_params.entry(name).or_default();
+                for sig in sigs {
+                    if !all.contains(&sig) {
+                        all.push(sig);
+                    }
+                }
+            }
             merged.nonzero_const_arrays.extend(part.nonzero_const_arrays);
         }
         // Second pass: resolve multi-hop macro constants using full merged table
@@ -482,6 +492,16 @@ fn scan_text(text: &str) -> ProjectKnowledge {
             }
         }
 
+        // 1c. C++ alias `using NEW = OLD;`
+        if let Some(body) = line.strip_prefix("using ").and_then(|b| b.strip_suffix(';')) {
+            if let Some((alias, orig)) = body.split_once('=') {
+                let (alias, orig) = (alias.trim(), orig.trim().replace("struct ", "").replace("class ", ""));
+                if is_ident(alias) && !orig.is_empty() && !orig.contains('(') {
+                    pk.typedef_map.insert(alias.to_string(), orig.trim().to_string());
+                }
+            }
+        }
+
         // 2. Enum value tracking (`enum { ST_IDLE = 0, ST_ACTIVE, ... };`)
         if line.contains("enum ") || line.starts_with("enum{") || line.starts_with("typedef enum") {
             if line.contains('{') {
@@ -527,14 +547,28 @@ fn scan_text(text: &str) -> ProjectKnowledge {
     let mut base_class: Option<String> = None;
     let mut has_dtor = false;
     let mut is_union = false;
+    // `class X : public Y` whose `{` opens on the next line.
+    let mut pending_header: Option<String> = None;
+    let mut base_list: Vec<String> = Vec::new();
 
     for raw_line in text.lines() {
-        let line = raw_line.trim();
+        let joined_header: String;
+        let mut line = raw_line.trim();
+        if let Some(h) = pending_header.take() {
+            if line.starts_with('{') && !in_struct {
+                joined_header = format!("{} {}", h, line);
+                line = joined_header.as_str();
+            }
+        }
         let starts_rec = line.starts_with("typedef struct")
             || line.starts_with("struct ")
             || line.starts_with("class ")
             || line.starts_with("typedef union")
             || line.starts_with("union ");
+        if starts_rec && !in_struct && !line.contains('{') && !line.contains(';') && !line.contains('(') {
+            pending_header = Some(line.to_string());
+            continue;
+        }
         if starts_rec && line.contains('{') && !line.contains('}') {
             in_struct = true;
             cur_fields.clear();
@@ -544,17 +578,20 @@ fn scan_text(text: &str) -> ProjectKnowledge {
             has_dtor = false;
             is_union = line.contains("union");
             base_class = None;
+            base_list.clear();
             let header = line.split('{').next().unwrap_or(line);
-            if let Some((_, base_part)) = header.split_once(':') {
-                let bname = base_part
-                    .replace("public", "")
-                    .replace("protected", "")
-                    .replace("private", "")
-                    .trim()
-                    .to_string();
-                if !bname.is_empty() {
-                    base_class = Some(bname);
+            if let Some((_, base_part)) = header.split_once(" : ").or_else(|| header.split_once(':').filter(|(_, r)| !r.starts_with(':'))) {
+                for part in crate::overload::split_top_level(base_part) {
+                    let bname = part
+                        .split_whitespace()
+                        .filter(|w| !matches!(*w, "public" | "protected" | "private" | "virtual"))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    if !bname.is_empty() {
+                        base_list.push(bname);
+                    }
                 }
+                base_class = base_list.first().cloned();
             }
             let clean_hdr = header.split(':').next().unwrap_or(header);
             let parts: Vec<&str> = clean_hdr.split_whitespace().collect();
@@ -594,7 +631,7 @@ fn scan_text(text: &str) -> ProjectKnowledge {
                     let info = RecordInfo {
                         name: record_name.clone(),
                         base_class: base_class.clone(),
-                        base_classes: base_class.clone().into_iter().collect(),
+                        base_classes: base_list.clone(),
                         size_bytes: total_size,
                         align_bytes: max_align,
                         has_dtor,
@@ -610,7 +647,17 @@ fn scan_text(text: &str) -> ProjectKnowledge {
                 continue;
             }
             let clean = line.split("//").next().unwrap_or("").split("/*").next().unwrap_or("").trim();
-            if clean.starts_with('~') {
+            if let Some((mname, sig)) = crate::overload::parse_decl_line(clean) {
+                if mname.starts_with('~') {
+                    has_dtor = true;
+                }
+                if !named_struct.is_empty() && !mname.contains("::") {
+                    let all = pk.method_params.entry(format!("{}::{}", named_struct, mname)).or_default();
+                    if !all.contains(&sig) {
+                        all.push(sig);
+                    }
+                }
+            } else if clean.starts_with('~') {
                 has_dtor = true;
             }
             if let Some(before_semi) = clean.strip_suffix(';') {
@@ -682,6 +729,16 @@ fn scan_text(text: &str) -> ProjectKnowledge {
                         && fname.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == ':')
                     {
                         pk.known_funcs.insert(fname.to_string());
+                        if fname.contains("::") {
+                            if let Some((qname, sig)) = crate::overload::parse_decl_line(line) {
+                                if qname == fname {
+                                    let all = pk.method_params.entry(qname).or_default();
+                                    if !all.contains(&sig) {
+                                        all.push(sig);
+                                    }
+                                }
+                            }
+                        }
                         let ret_ty = before[..before.len().saturating_sub(raw_name.len())]
                             .replace("static ", "")
                             .replace("inline ", "")
@@ -1830,8 +1887,15 @@ fn should_expand_func_macro(ident: &str, fm: &FuncMacro, env: &MacroEnv<'_>) -> 
         // `incr_len`) and balanced `{ ... }` unroll/block macros (e.g. `repeat16_incr(x)`).
         let balanced_braces = t.bytes().filter(|&b| b == b'{').count()
             == t.bytes().filter(|&b| b == b'}').count();
+        // A guarded statement `if (c) { f(x); }` the TU defines.
+        let guarded_block = (t.starts_with("if (") || t.starts_with("if("))
+            && t.ends_with('}')
+            && t.len() <= 300
+            && !t.contains("return")
+            && !t.contains("goto ");
         if balanced_braces
-            && ((t.starts_with('{') && t.ends_with('}') && t.len() <= 300)
+            && (guarded_block
+                || (t.starts_with('{') && t.ends_with('}') && t.len() <= 300)
                 || ((t.starts_with("do") || t.starts_with('{'))
                     && (calls_std_sink_any
                         || t.contains("return ")

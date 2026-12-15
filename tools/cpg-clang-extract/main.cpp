@@ -907,6 +907,9 @@ class CpgExtractorVisitor {
     std::unordered_set<const Decl*> visited_decls;
     std::unordered_set<const Expr*> active_defaults;
     std::unordered_map<const Stmt*, uint32_t> stmt_to_nid;
+    /// Calls an expression makes without writing them (the destructors `delete` runs, the
+    /// constructors an implicit constructor runs), in the order they run after the expression.
+    std::unordered_map<const Stmt*, std::vector<uint32_t>> stmt_extra_nids;
     std::unordered_map<const Stmt*, uint32_t> expr_to_nid;
     std::unordered_map<std::string, uint32_t> func_nodes;
     uint32_t current_fn = SYM_NONE;
@@ -2354,7 +2357,21 @@ class CpgExtractorVisitor {
             return SYM_NONE;
         };
 
-        // 2. Map each reachable CFGBlock to its ordered CPG node IDs.
+        // 2. Map each reachable CFGBlock to its ordered CPG node IDs, with the calls each statement
+        //    makes without writing them, and the implicit destructor calls at scope and destructor ends.
+        auto push_stmt = [&](std::vector<uint32_t>& nids, const Stmt* st) {
+            uint32_t nid = lookup_stmt(st);
+            if (nid != SYM_NONE && (nids.empty() || nids.back() != nid)) nids.push_back(nid);
+            if (const auto* ewc = dyn_cast_or_null<ExprWithCleanups>(st)) st = ewc->getSubExpr();
+            if (!st) return;
+            auto extra = stmt_extra_nids.find(st);
+            if (extra != stmt_extra_nids.end()) {
+                for (uint32_t x : extra->second) {
+                    if (std::find(nids.begin(), nids.end(), x) == nids.end()) nids.push_back(x);
+                }
+            }
+        };
+        const Span body_end = get_span(SourceRange(body->getEndLoc(), body->getEndLoc()));
         std::unordered_map<const CFGBlock*, std::vector<uint32_t>> blk_nids;
         std::vector<std::pair<uint32_t, uint32_t>> new_edges;
         std::unordered_set<uint64_t> seen_edges;
@@ -2375,10 +2392,19 @@ class CpgExtractorVisitor {
             }
             for (const CFGElement& elem : *b) {
                 if (auto cs = elem.getAs<CFGStmt>()) {
-                    uint32_t nid = lookup_stmt(cs->getStmt());
-                    if (nid != SYM_NONE && (nids.empty() || nids.back() != nid)) {
-                        nids.push_back(nid);
-                    }
+                    push_stmt(nids, cs->getStmt());
+                } else if (auto init = elem.getAs<CFGInitializer>()) {
+                    push_stmt(nids, init->getInitializer()->getInit());
+                } else if (auto local = elem.getAs<CFGAutomaticObjDtor>()) {
+                    // A local object is destroyed where its scope ends.
+                    const Stmt* trigger = local->getTriggerStmt();
+                    const Span at = trigger ? get_span(SourceRange(trigger->getEndLoc(), trigger->getEndLoc()))
+                                            : get_span(local->getVarDecl()->getSourceRange());
+                    dtor_effects(local->getVarDecl()->getType(), fn_nid, at, nids);
+                } else if (auto member = elem.getAs<CFGMemberDtor>()) {
+                    dtor_effects(member->getFieldDecl()->getType(), fn_nid, body_end, nids);
+                } else if (auto base = elem.getAs<CFGBaseDtor>()) {
+                    dtor_effects(base->getBaseSpecifier()->getType(), fn_nid, body_end, nids);
                 }
             }
             if (const Stmt* term = b->getTerminatorStmt()) {
@@ -3161,13 +3187,83 @@ class CpgExtractorVisitor {
         if (dit != decl_nodes.end()) S.edges_call.emplace_back(nid, dit->second);
     }
 
+    /// A call the program makes without writing it (a destructor at the end of a scope, the
+    /// constructors and destructors another one runs), as an implicit CallExpr node of `fn`.
+    uint32_t implicit_call(const FunctionDecl* fn, uint32_t parent_ast, Span sp) {
+        const std::string name = fn->getQualifiedNameAsString();
+        const uint32_t csym = S.intern(name);
+        const uint32_t nid = S.add_node(NK_CallExpr, NF_IS_IMPLICIT, csym, SYM_NONE, sp);
+        S.edges_ast.emplace_back(parent_ast, nid);
+        S.call_sites.push_back(direct_call_site(nid, csym, fn, name));
+        link_direct_call(nid, fn);
+        return nid;
+    }
+
+    /// The constructors that constructing with `ctor` runs, appended to `out`: `ctor` when its body
+    /// is written, else (an implicit or defaulted constructor, which has no body of its own) those
+    /// that its base and member initializers run.
+    void ctor_effects(const CXXConstructorDecl* ctor, uint32_t parent_ast, Span sp, std::vector<uint32_t>& out,
+                      int depth = 0) {
+        if (!ctor || depth > 16) return;
+        if (ctor->isUserProvided()) {
+            out.push_back(implicit_call(ctor, parent_ast, sp));
+            return;
+        }
+        const auto* def = dyn_cast_or_null<CXXConstructorDecl>(ctor->getDefinition());
+        if (!def) return;
+        for (const CXXCtorInitializer* ci : def->inits()) {
+            const Expr* init = ci ? ci->getInit() : nullptr;
+            if (const auto* sub = init ? dyn_cast<CXXConstructExpr>(init->IgnoreImplicit()) : nullptr) {
+                ctor_effects(sub->getConstructor(), parent_ast, sp, out, depth + 1);
+            }
+        }
+    }
+
+    /// The destructors that destroying an object of type `ty` runs, appended to `out`: its class's
+    /// destructor when its body is written, else (an implicit or defaulted one) those of its members
+    /// and bases.
+    void dtor_effects(QualType ty, uint32_t parent_ast, Span sp, std::vector<uint32_t>& out, int depth = 0) {
+        if (ty.isNull() || depth > 16) return;
+        ty = Ctx.getBaseElementType(ty.getNonReferenceType());
+        if (ty->isDependentType()) return;
+        const CXXRecordDecl* rd = ty->getAsCXXRecordDecl();
+        if (!rd || !(rd = rd->getDefinition())) return;
+        const CXXDestructorDecl* dtor = rd->getDestructor();
+        if (!dtor || dtor->isTrivial()) return;
+        if (dtor->isUserProvided()) {
+            out.push_back(implicit_call(dtor, parent_ast, sp));
+            return;
+        }
+        implicit_dtor_parts(rd, parent_ast, sp, out, depth + 1);
+    }
+
+    /// What a destructor of `rd` runs after its body: the destructors of its members, then of its
+    /// bases, in reverse order of construction.
+    void implicit_dtor_parts(const CXXRecordDecl* rd, uint32_t parent_ast, Span sp, std::vector<uint32_t>& out,
+                             int depth = 0) {
+        std::vector<QualType> parts;
+        for (const FieldDecl* f : rd->fields()) parts.push_back(f->getType());
+        for (const CXXBaseSpecifier& b : rd->bases()) {
+            if (!b.isVirtual()) parts.push_back(b.getType());
+        }
+        for (const CXXBaseSpecifier& b : rd->vbases()) parts.push_back(b.getType());
+        for (auto it = parts.rbegin(); it != parts.rend(); ++it) dtor_effects(*it, parent_ast, sp, out, depth);
+    }
+
     /// A constructor call (`T v(a)`, `new T(a)`, `T(a)`, `: Base(a)`) as a CallExpr node of the
-    /// constructor. Implicit and defaulted constructors have no body of their own and an elidable
-    /// copy does not run: those stay plain expressions (SYM_NONE) and their operands are visited
-    /// by the caller.
+    /// constructor. An elidable copy does not run. An implicit or defaulted constructor has no body
+    /// of its own: the constructors it runs become implicit calls after the expression, which stays
+    /// a plain expression (SYM_NONE) whose operands the caller visits.
     uint32_t visit_construct(const CXXConstructExpr* cce, uint32_t parent_ast, uint8_t flags, Span sp, uint32_t ty_sym) {
         const CXXConstructorDecl* ctor = cce->getConstructor();
-        if (!ctor || !ctor->isUserProvided() || cce->isElidable()) return SYM_NONE;
+        if (!ctor || cce->isElidable()) return SYM_NONE;
+        if (!ctor->isUserProvided()) {
+            std::vector<uint32_t> run;
+            ctor_effects(ctor, parent_ast, sp, run);
+            auto& extra = stmt_extra_nids[cce];
+            extra.insert(extra.end(), run.begin(), run.end());
+            return SYM_NONE;
+        }
         const std::string name = ctor->getQualifiedNameAsString();
         const uint32_t csym = S.intern(name);
         const uint32_t nid = S.add_node(NK_CallExpr, flags, csym, ty_sym, sp);
@@ -3209,21 +3305,16 @@ class CpgExtractorVisitor {
         return nid;
     }
 
-    /// The destructor that `delete` runs on the object, as a CallExpr node beside the `delete`.
-    /// A virtual destructor is linked to the static type's: it runs in every case, directly or
-    /// from the dynamic type's destructor.
-    void visit_delete_destructor(const CXXDeleteExpr* de, uint32_t parent_ast, uint8_t flags, Span sp) {
+    /// The destructors that `delete` runs on the object, as calls beside the `delete`. A virtual
+    /// destructor is linked to the static type's: it runs in every case, directly or from the dynamic
+    /// type's destructor.
+    void visit_delete_destructor(const CXXDeleteExpr* de, uint32_t parent_ast, Span sp) {
         const QualType destroyed = de->getDestroyedType();
         if (destroyed.isNull() || destroyed->isDependentType()) return;
-        const auto* rd = destroyed->getAsCXXRecordDecl();
-        const CXXDestructorDecl* dtor = rd && rd->hasDefinition() ? rd->getDestructor() : nullptr;
-        if (!dtor || !dtor->isUserProvided()) return;
-        const std::string name = dtor->getQualifiedNameAsString();
-        const uint32_t csym = S.intern(name);
-        const uint32_t nid = S.add_node(NK_CallExpr, flags, csym, SYM_NONE, sp);
-        S.edges_ast.emplace_back(parent_ast, nid);
-        S.call_sites.push_back(direct_call_site(nid, csym, dtor, name));
-        link_direct_call(nid, dtor);
+        std::vector<uint32_t> run;
+        dtor_effects(destroyed, parent_ast, sp, run);
+        auto& extra = stmt_extra_nids[de];
+        extra.insert(extra.end(), run.begin(), run.end());
     }
 
     uint32_t visit_expr(const Expr* E, uint32_t parent_ast, bool is_write_ctx) {
@@ -3835,7 +3926,7 @@ class CpgExtractorVisitor {
             uint32_t nid = S.add_node(NK_CallExpr, flags, del_sym, SYM_NONE, sp);
             S.edges_ast.emplace_back(parent_ast, nid);
             stmt_to_nid[E] = nid;
-            visit_delete_destructor(de, parent_ast, flags, sp);
+            visit_delete_destructor(de, parent_ast, sp);
             if (de->getArgument()) {
                 visit_expr(de->getArgument(), nid, false);
                 std::string vs = extract_expr_symbol(de->getArgument());
@@ -4273,9 +4364,15 @@ class CpgExtractorVisitor {
             nonzero_const_vars.clear();
             maybe_zero_vars.clear();
 
+            auto saved_stmt_map = std::move(stmt_to_nid);
+            auto saved_extra_map = std::move(stmt_extra_nids);
+            stmt_to_nid.clear();
+            stmt_extra_nids.clear();
             if (const auto* ctor = dyn_cast<CXXConstructorDecl>(fd)) {
+                // Base and member constructors run whether or not their initializers are written.
                 for (const CXXCtorInitializer* ci : ctor->inits()) {
-                    if (ci && ci->isWritten() && ci->getInit()) {
+                    if (ci && ci->getInit() &&
+                        (ci->isWritten() || isa<CXXConstructExpr>(ci->getInit()->IgnoreImplicit()))) {
                         visit_expr(ci->getInit(), nid, false);
                     }
                 }
@@ -4314,14 +4411,13 @@ class CpgExtractorVisitor {
                 if (!p->getNameAsString().empty()) fn_local_name_count[p->getNameAsString()]++;
                 emit_usr(pnid, p, scoped_fn + "::" + p->getNameAsString(), false);
             }
-            auto saved_stmt_map = std::move(stmt_to_nid);
-            stmt_to_nid.clear();
             if (fd->doesThisDeclarationHaveABody()) {
                 size_t cfg_edge_start = S.edges_cfg.size();
                 visit_stmt(fd->getBody(), nid, {nid}, SYM_NONE);
                 build_clang_cfg(fd, nid, cfg_edge_start);
             }
             stmt_to_nid = std::move(saved_stmt_map);
+            stmt_extra_nids = std::move(saved_extra_map);
             active_origin = saved_origin;
             active_function = saved_function;
             unstable_pointers.erase(fd);

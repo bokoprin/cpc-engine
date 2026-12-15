@@ -258,7 +258,8 @@ int entry(int a) {
     let nh = std::fs::read_to_string(neo_dir.join("nodes_header.csv")).unwrap();
     assert!(nh.starts_with("id:ID,:LABEL,NAME:string,FULL_NAME:string,CODE:string,TYPE_FULL_NAME:string,FILENAME:string,LINE_NUMBER:int,COLUMN_NUMBER:int,OFFSET:int,OFFSET_END:int,ORDER:int,ARGUMENT_INDEX:int,IS_EXTERNAL:boolean,DISPATCH_TYPE:string"));
     let nd = std::fs::read_to_string(neo_dir.join("nodes_data.csv")).unwrap();
-    assert!(nd.contains(",METHOD,entry,entry,"));
+    // A METHOD's FULL_NAME carries its signature.
+    assert!(nd.contains(",METHOD,entry,entry:int (int),"));
     assert!(nd.contains(",sample.cpp,"));
     let ed = std::fs::read_to_string(neo_dir.join("edges_data.csv")).unwrap();
     assert!(ed.contains(",AST\n") && ed.contains(",CFG\n"));

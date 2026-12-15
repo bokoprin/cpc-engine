@@ -861,8 +861,9 @@ fn joern_cpg11_flatgraph_v4_and_neo4j_full_parity() {
     let rep = verify_flatgraph_v4(&fg_path).expect("fg verify");
     assert_eq!(rep.total_nodes, fg_stats.total_nodes);
     assert!(rep.total_nodes >= 10);
-    // Every node kind exports all 13 Joern CPG 1.1 properties
-    assert_eq!(rep.property_blocks_verified, rep.node_kinds * 13);
+    // Every node kind exports all 13 Joern CPG 1.1 properties; METHOD and CALL add SIGNATURE, and
+    // CALL adds METHOD_FULL_NAME.
+    assert_eq!(rep.property_blocks_verified, rep.node_kinds * 13 + 3);
 
     let fg_raw = std::fs::read(&fg_path).expect("read fg");
     let moff = u64::from_le_bytes(fg_raw[8..16].try_into().unwrap()) as usize;
@@ -888,6 +889,8 @@ fn joern_cpg11_flatgraph_v4_and_neo4j_full_parity() {
         "ARGUMENT_INDEX",
         "IS_EXTERNAL",
         "DISPATCH_TYPE",
+        "SIGNATURE",
+        "METHOD_FULL_NAME",
     ] {
         assert!(
             manifest_json.contains(prop_lbl),
@@ -912,6 +915,7 @@ fn joern_cpg11_flatgraph_v4_and_neo4j_full_parity() {
     let nodes_hdr = std::fs::read_to_string(neo_dir.join("nodes_header.csv")).expect("read hdr");
     assert!(nodes_hdr.contains("DISPATCH_TYPE:string"));
     assert!(nodes_hdr.contains("ARGUMENT_INDEX:int"));
+    assert!(nodes_hdr.contains("SIGNATURE:string,METHOD_FULL_NAME:string"));
 
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -440,6 +440,9 @@ pub fn link_whole_program(
     // These records describe possible bindings, not one exact callee.
     let mut member_refs: FxHashMap<_, Vec<(&str, bool, bool)>> = FxHashMap::default();
     let mut call_node_usr: FxHashMap<(usize, u32), (String, bool)> = FxHashMap::default();
+    // Calls whose USR is only a hint (the fuzzy front end's overload choice): when no definition
+    // has it, the call is resolved by name as if it had none.
+    let mut hint_usr_calls: FxHashSet<(usize, u32)> = FxHashSet::default();
     for (t, s) in shards.iter().enumerate() {
         for um in &s.symbol_usrs {
             let lid = um.node_id as usize;
@@ -453,6 +456,9 @@ pub fn link_whole_program(
                         member_refs.entry((t, um.node_id)).or_default()
                             .push((ustr, um.is_static != 0, um._pad[0] == 0xfe));
                         continue;
+                    }
+                    if um._pad[0] == 0xfa {
+                        hint_usr_calls.insert((t, um.node_id));
                     }
                     call_node_usr.insert((t, um.node_id), (ustr.to_string(), um.is_static != 0));
                 }
@@ -1317,11 +1323,8 @@ pub fn link_whole_program(
                             && (s.node_flags[ilid] & NodeFlags::IS_DEFINITION) != 0
                     });
                     let call_usr_opt = call_node_usr.get(&(t, cs.call_node));
-                    let resolved_target = if intra_target_is_def {
-                        // Locally resolved to an in-TU definition: never add candidates from other TUs.
-                        intra_target_opt
-                    } else if let Some((custr, is_internal_call)) = call_usr_opt {
-                        let tf_opt = sym_pool.get(custr.as_str()).and_then(|cuid| {
+                    let usr_target = call_usr_opt.and_then(|(custr, is_internal_call)| {
+                        sym_pool.get(custr.as_str()).and_then(|cuid| {
                             if *is_internal_call {
                                 static_usr_fn_defs.get(&(t, cuid)).copied()
                             } else {
@@ -1330,15 +1333,19 @@ pub fn link_whole_program(
                                     .copied()
                                     .or_else(|| usr_fn_defs.get(&cuid).copied())
                             }
-                        });
-                        if let Some(tf) = tf_opt {
-                            if intra_target_opt != Some(tf) {
-                                part.calls.push((call_gid, tf));
-                            }
-                            Some(tf)
-                        } else {
-                            intra_target_opt
+                        })
+                    });
+                    let usr_is_hint = hint_usr_calls.contains(&(t, cs.call_node));
+                    let resolved_target = if intra_target_is_def {
+                        // Locally resolved to an in-TU definition: never add candidates from other TUs.
+                        intra_target_opt
+                    } else if let Some(tf) = usr_target {
+                        if intra_target_opt != Some(tf) {
+                            part.calls.push((call_gid, tf));
                         }
+                        Some(tf)
+                    } else if call_usr_opt.is_some() && !usr_is_hint {
+                        intra_target_opt
                     } else if let Some(intra_t) = intra_target_opt.filter(|_| callee_name.contains("::")) {
                         Some(intra_t)
                     } else {

@@ -84,7 +84,7 @@ impl TuCache {
         let mut hasher = Hasher::new();
         hasher.update(&SHARD_MAGIC);
         // Invalidate old shards missing constructor/destructor calls and receivers without changing the shard layout.
-        hasher.update(b"clang-metadata-v16\0");
+        hasher.update(b"clang-metadata-v17\0");
         hasher.update(cmd.directory.to_string_lossy().as_bytes());
         hasher.update(&[0]);
         hasher.update(cmd.file.to_string_lossy().as_bytes());
