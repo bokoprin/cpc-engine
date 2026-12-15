@@ -46,6 +46,7 @@ jobs:
       - name: Verify commercial benchmark scoring and structural probes
         run: |
           python3 -B -m unittest discover -s scripts/benchmark
+          python3 -B scripts/benchmark/check_const_calls.py --cli target/release/cpg-cli --extractor tools/cpg-clang-extract/cpg-clang-extract
           python3 -B scripts/benchmark/main.py --suite smoke --repeat 1 \
             --cli target/release/cpg-cli \
             --extractor tools/cpg-clang-extract/cpg-clang-extract \

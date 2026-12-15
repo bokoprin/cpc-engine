@@ -10,6 +10,7 @@
 #include <clang/AST/ASTConsumer.h>
 #include <clang/Analysis/CFG.h>
 #include <clang/AST/ASTContext.h>
+#include <clang/AST/Attr.h>
 #include <clang/AST/DeclFriend.h>
 #include <clang/AST/Expr.h>
 #include <clang/AST/ExprCXX.h>
@@ -3049,6 +3050,45 @@ class CpgExtractorVisitor {
 #endif
     }
 
+    // Lookup can leave an overload set in an uninstantiated class template
+    // even when the implicit const receiver excludes every other member.
+    // Preserve the dependent site and bind only a unique ordinary method.
+    const CXXMethodDecl* const_receiver_target(const CallExpr* call) const {
+        if (call->getNumArgs() != 0 || !call->isTypeDependent()) return nullptr;
+        const auto* access = dyn_cast<UnresolvedMemberExpr>(
+            call->getCallee()->IgnoreParenImpCasts());
+        const auto* caller = dyn_cast_or_null<CXXMethodDecl>(active_function);
+        if (!access || !caller || !caller->isConst() || caller->isVolatile() ||
+            !access->isImplicitAccess() || access->hasExplicitTemplateArgs() ||
+            access->getQualifier() || access->hasUnresolvedUsing()) return nullptr;
+        if (caller->getParent()->hasAnyDependentBases()) return nullptr;
+        QualType receiver = access->getBaseType();
+        if (!receiver.isNull() && receiver->isPointerType())
+            receiver = receiver->getPointeeType();
+        if (receiver.isNull() || receiver.getCVRQualifiers() != Qualifiers::Const)
+            return nullptr;
+
+        const CXXMethodDecl* candidate = nullptr;
+        for (const auto* decl : access->decls()) {
+            const auto* templ = dyn_cast<FunctionTemplateDecl>(decl);
+            const auto* method = dyn_cast<CXXMethodDecl>(
+                templ ? templ->getTemplatedDecl() : decl);
+            if (!method || method->getParent() != caller->getParent() ||
+                method->isStatic()) return nullptr;
+#if CLANG_VERSION_MAJOR >= 18
+            if (method->isExplicitObjectMemberFunction()) return nullptr;
+#endif
+            if (!method->isConst()) continue;
+            if (candidate || templ || method->isVirtual() || method->isDeleted() ||
+                method->hasAttr<EnableIfAttr>() ||
+                method->isVolatile() || method->getNumParams() || method->isVariadic() ||
+                method->getRefQualifier() != RQ_None || method->getTrailingRequiresClause())
+                return nullptr;
+            candidate = method;
+        }
+        return candidate;
+    }
+
     // Keep the indirect edge kind, but do not expand a proven target again.
     const CXXMethodDecl* exact_dispatch(const CallExpr* call, const CXXMethodDecl* method) {
         if (!method || !method->isVirtual() || call->isTypeDependent()) return nullptr;
@@ -3078,7 +3118,7 @@ class CpgExtractorVisitor {
 
     uint32_t visit_expr(const Expr* E, uint32_t parent_ast, bool is_write_ctx) {
         if (!E) return SYM_NONE;
-        if (isa<UnaryExprOrTypeTraitExpr>(E->IgnoreParenImpCasts())) return SYM_NONE;
+        if (isa<UnaryExprOrTypeTraitExpr, CXXNoexceptExpr>(E->IgnoreParenImpCasts())) return SYM_NONE;
         E = E->IgnoreParens();
         // Clang shares the declaration expression across omitted arguments.
         // Expand per use, not per declaration, and stop only active recursion.
@@ -3119,9 +3159,13 @@ class CpgExtractorVisitor {
             }
             if (is_indirect) flags |= NF_IS_INDIRECT;
 
+            const auto* dependent_target = !direct && active_function && Ctx.getLangOpts().CPlusPlus
+                ? const_receiver_target(ce) : nullptr;
             std::string callee_name;
             if (direct) {
                 callee_name = direct->getQualifiedNameAsString();
+            } else if (dependent_target) {
+                callee_name = dependent_target->getQualifiedNameAsString();
             } else {
                 const Expr* raw_callee = strip_expr(ce->getCallee());
                 if (const auto* me = dyn_cast_or_null<MemberExpr>(raw_callee)) {
@@ -3136,6 +3180,7 @@ class CpgExtractorVisitor {
             stmt_to_nid[E] = nid;
             const auto* method = dyn_cast_or_null<CXXMethodDecl>(direct);
             const auto* exact = is_indirect ? exact_dispatch(ce, method) : nullptr;
+            if (dependent_target) exact = dependent_target;
             const FunctionDecl* target = exact ? exact : direct;
             if (target) {
                 emit_usr(nid, target->getCanonicalDecl(), target == direct ? callee_name : target->getQualifiedNameAsString(),
