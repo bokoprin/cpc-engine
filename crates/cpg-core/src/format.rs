@@ -151,10 +151,12 @@ pub enum EdgeLayer {
     StateTransition = 6,
     MsgFlow = 7,
     Cdg = 8,
+    /// CALL -> the object a member function is called on (Joern `RECEIVER`, argument 0).
+    Receiver = 9,
 }
 
 impl EdgeLayer {
-    pub const ALL: [EdgeLayer; 9] = [
+    pub const ALL: [EdgeLayer; 10] = [
         EdgeLayer::Ast,
         EdgeLayer::Cfg,
         EdgeLayer::Call,
@@ -164,6 +166,7 @@ impl EdgeLayer {
         EdgeLayer::StateTransition,
         EdgeLayer::MsgFlow,
         EdgeLayer::Cdg,
+        EdgeLayer::Receiver,
     ];
 
     #[inline(always)]
@@ -182,6 +185,7 @@ impl EdgeLayer {
             6 => "STATE_TRANSITION",
             7 => "MSG_FLOW",
             8 => "CDG",
+            9 => "RECEIVER",
             _ => "UNKNOWN_EDGE",
         }
     }

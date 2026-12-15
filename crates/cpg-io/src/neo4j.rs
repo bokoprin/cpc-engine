@@ -207,6 +207,8 @@ pub(crate) fn compute_order_and_arg_idx(graph: &MmapGraph) -> (Vec<i32>, Vec<i32
     let kinds = graph.node_kinds();
     let mut order = vec![0i32; n];
     let mut arg_idx = vec![-1i32; n];
+    let receiver = graph.edge_layer_raw(EdgeLayer::Receiver.as_u32());
+    let receiver = receiver.as_ref();
     if let Some(ast) = graph.edge_layer_raw(EdgeLayer::Ast.as_u32()) {
         for u in 0..n as u32 {
             let nbrs = ast.neighbors(NodeId(u));
@@ -217,13 +219,19 @@ pub(crate) fn compute_order_and_arg_idx(graph: &MmapGraph) -> (Vec<i32>, Vec<i32
             let is_call = pk == NodeKind::CallExpr.as_u8();
             let is_fn = pk == NodeKind::FunctionDecl.as_u8()
                 || pk == NodeKind::MethodDecl.as_u8();
+            // A member call's object is its receiver, argument 0; the written arguments count from 1.
+            let receivers = receiver.map(|r| r.neighbors(NodeId(u))).unwrap_or(&[]);
             let mut p_ord = 1i32;
+            let mut a_ord = 1i32;
             for (ci, &v) in nbrs.iter().enumerate() {
                 let vi = v.0 as usize;
                 if vi < n {
                     order[vi] = (ci as i32) + 1;
-                    if is_call {
-                        arg_idx[vi] = (ci as i32) + 1;
+                    if is_call && receivers.contains(&v) {
+                        arg_idx[vi] = 0;
+                    } else if is_call {
+                        arg_idx[vi] = a_ord;
+                        a_ord += 1;
                     } else if is_fn && kinds[vi] == NodeKind::ParamDecl.as_u8() {
                         arg_idx[vi] = p_ord;
                         p_ord += 1;

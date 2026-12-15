@@ -83,8 +83,8 @@ impl TuCache {
     pub fn hash_tu(cmd: &CompileCommand) -> Result<[u8; 32]> {
         let mut hasher = Hasher::new();
         hasher.update(&SHARD_MAGIC);
-        // Invalidate old shards missing member pointer and call origin metadata without changing the shard layout.
-        hasher.update(b"clang-metadata-v15\0");
+        // Invalidate old shards missing constructor/destructor calls and receivers without changing the shard layout.
+        hasher.update(b"clang-metadata-v16\0");
         hasher.update(cmd.directory.to_string_lossy().as_bytes());
         hasher.update(&[0]);
         hasher.update(cmd.file.to_string_lossy().as_bytes());

@@ -117,6 +117,7 @@ enum EdgeLayer : uint32_t {
     EL_StateTransition = 6,
     EL_MsgFlow = 7,
     EL_Cdg = 8,
+    EL_Receiver = 9,
 };
 
 struct Span {
@@ -409,6 +410,8 @@ struct ShardData {
     std::vector<std::pair<uint32_t, uint32_t>> edges_call;
     std::vector<std::pair<uint32_t, uint32_t>> edges_df;
     std::vector<std::pair<uint32_t, uint32_t>> edges_cdg;
+    // CALL -> the object a member function is called on (Joern RECEIVER, argument 0).
+    std::vector<std::pair<uint32_t, uint32_t>> edges_receiver;
 
     std::vector<InitBinding> init_bindings;
     std::vector<CallSiteMeta> call_sites;
@@ -3116,6 +3119,113 @@ class CpgExtractorVisitor {
         return target && !pure_method(target) ? target : nullptr;
     }
 
+    /// Visits the object a member function is called on. It is the call's RECEIVER when it is
+    /// a direct AST child of the call.
+    void visit_receiver(const Expr* base, uint32_t call_nid) {
+        const size_t first = S.edges_ast.size();
+        const uint32_t base_nid = visit_expr(base, call_nid, false);
+        if (base_nid == SYM_NONE) return;
+        S.edges_df.emplace_back(base_nid, call_nid);
+        for (size_t i = first; i < S.edges_ast.size(); ++i) {
+            if (S.edges_ast[i] == std::make_pair(call_nid, base_nid)) {
+                S.edges_receiver.emplace_back(call_nid, base_nid);
+                return;
+            }
+        }
+    }
+
+    /// The call site of a direct call of `fn` at the CallExpr node `nid`, with the identity the
+    /// linker resolves across translation units.
+    CallSiteMeta direct_call_site(uint32_t nid, uint32_t csym, const FunctionDecl* fn, const std::string& name) {
+        emit_usr(nid, fn->getCanonicalDecl(), name, !fn->isExternallyVisible());
+        CallSiteMeta meta{};
+        for (unsigned i = 0; i < 3; ++i)
+            meta.template_origin[i] = static_cast<uint8_t>(active_origin >> (8 * i));
+        meta.arg0_int = meta.arg1_int = meta.arg2_int = NO_INT_VAL;
+        meta.call_node = nid;
+        meta.enclosing_fn = current_fn;
+        meta.callee_sym = csym;
+        meta.arg0_sym = meta.arg1_sym = meta.arg2_sym = SYM_NONE;
+        const FunctionDecl* def = fn->getDefinition();
+        auto loc = SM.getExpansionLoc((def ? def : fn)->getLocation());
+        if (loc.isValid() && SM.isInSystemHeader(loc)) meta.dispatch_kind = 0x10;
+        else meta.dispatch_kind = def ? 0x30 : 0x40;
+        return meta;
+    }
+
+    /// Links the CallExpr node `nid` to `fn`'s definition (or declaration) in this translation unit.
+    void link_direct_call(uint32_t nid, const FunctionDecl* fn) {
+        const FunctionDecl* def = fn->getDefinition();
+        const Decl* key = def ? static_cast<const Decl*>(def) : static_cast<const Decl*>(fn->getCanonicalDecl());
+        auto dit = decl_nodes.find(key);
+        if (dit != decl_nodes.end()) S.edges_call.emplace_back(nid, dit->second);
+    }
+
+    /// A constructor call (`T v(a)`, `new T(a)`, `T(a)`, `: Base(a)`) as a CallExpr node of the
+    /// constructor. Implicit and defaulted constructors have no body of their own and an elidable
+    /// copy does not run: those stay plain expressions (SYM_NONE) and their operands are visited
+    /// by the caller.
+    uint32_t visit_construct(const CXXConstructExpr* cce, uint32_t parent_ast, uint8_t flags, Span sp, uint32_t ty_sym) {
+        const CXXConstructorDecl* ctor = cce->getConstructor();
+        if (!ctor || !ctor->isUserProvided() || cce->isElidable()) return SYM_NONE;
+        const std::string name = ctor->getQualifiedNameAsString();
+        const uint32_t csym = S.intern(name);
+        const uint32_t nid = S.add_node(NK_CallExpr, flags, csym, ty_sym, sp);
+        S.edges_ast.emplace_back(parent_ast, nid);
+        stmt_to_nid[cce] = nid;
+        CallSiteMeta meta = direct_call_site(nid, csym, ctor, name);
+        for (unsigned a = 0; a < cce->getNumArgs(); ++a) {
+            const Expr* arg = cce->getArg(a);
+            if (!arg) continue;
+            std::string fn_arg;
+            const bool fn_ref = is_func_ref(arg, fn_arg);
+            const std::string asym_s = fn_ref ? fn_arg : extract_arg_symbol(arg);
+            const uint32_t asym = S.intern(asym_s);
+            const int64_t aint = fn_ref ? NO_INT_VAL : eval_const_int(arg, Ctx);
+            if (a == 0) { meta.arg0_sym = asym; meta.arg0_int = aint; }
+            else if (a == 1) { meta.arg1_sym = asym; meta.arg1_int = aint; }
+            else if (a == 2) { meta.arg2_sym = asym; meta.arg2_int = aint; }
+            // Pointer and callback arguments bind the constructor's parameters, as for any call.
+            if (a < ctor->getNumParams() && !asym_s.empty()) {
+                std::string pname = ctor->getParamDecl(a)->getNameAsString();
+                if (!pname.empty() && (fn_ref || arg->getType()->isPointerType())) {
+                    PtrConstraint pc{nid, current_fn, S.intern(name + "::" + pname), asym, SYM_NONE,
+                                     static_cast<uint8_t>(fn_ref ? 0 : 1), {}};
+                    S.ptr_constraints.push_back(pc);
+                }
+            }
+            const uint32_t arg_nid = visit_expr(arg, nid, false);
+            CallArgMeta cam{};
+            cam.arg_int = aint;
+            cam.call_node = nid;
+            cam.arg_node = (arg_nid != SYM_NONE) ? arg_nid : nid;
+            cam.arg_sym = asym;
+            cam.arg_index = static_cast<uint16_t>(a);
+            S.call_args.push_back(cam);
+            if (arg_nid != SYM_NONE) S.edges_df.emplace_back(arg_nid, nid);
+        }
+        S.call_sites.push_back(meta);
+        link_direct_call(nid, ctor);
+        return nid;
+    }
+
+    /// The destructor that `delete` runs on the object, as a CallExpr node beside the `delete`.
+    /// A virtual destructor is linked to the static type's: it runs in every case, directly or
+    /// from the dynamic type's destructor.
+    void visit_delete_destructor(const CXXDeleteExpr* de, uint32_t parent_ast, uint8_t flags, Span sp) {
+        const QualType destroyed = de->getDestroyedType();
+        if (destroyed.isNull() || destroyed->isDependentType()) return;
+        const auto* rd = destroyed->getAsCXXRecordDecl();
+        const CXXDestructorDecl* dtor = rd && rd->hasDefinition() ? rd->getDestructor() : nullptr;
+        if (!dtor || !dtor->isUserProvided()) return;
+        const std::string name = dtor->getQualifiedNameAsString();
+        const uint32_t csym = S.intern(name);
+        const uint32_t nid = S.add_node(NK_CallExpr, flags, csym, SYM_NONE, sp);
+        S.edges_ast.emplace_back(parent_ast, nid);
+        S.call_sites.push_back(direct_call_site(nid, csym, dtor, name));
+        link_direct_call(nid, dtor);
+    }
+
     uint32_t visit_expr(const Expr* E, uint32_t parent_ast, bool is_write_ctx) {
         if (!E) return SYM_NONE;
         if (isa<UnaryExprOrTypeTraitExpr, CXXNoexceptExpr>(E->IgnoreParenImpCasts())) return SYM_NONE;
@@ -3230,13 +3340,28 @@ class CpgExtractorVisitor {
             // or `get_fn()(arg)` emit their inner CallExpr nodes too.
             // Indirect calls visit their entire callee once after the arguments.
             // Visiting the receiver here as well duplicates nested calls.
+            // The object of a member function call is its receiver: the first AST child, so it is
+            // argument 0 ahead of the written arguments. A virtual call takes its receiver here too,
+            // in place of visiting its whole callee after the arguments.
+            const auto* member_callee = dyn_cast<MemberExpr>(ce->getCallee()->IgnoreParenImpCasts());
+            const Expr* receiver_e = member_callee && isa<CXXMemberCallExpr>(ce) && !member_callee->getBase()->isImplicitCXXThis()
+                ? member_callee->getBase() : nullptr;
+            if (receiver_e && is_indirect && method) {
+                visit_receiver(receiver_e, nid);
+            } else {
+                receiver_e = nullptr;
+            }
             if (const Expr* callee_e = ce->getCallee(); callee_e && !is_indirect) {
                 const Expr* callee_unw = callee_e->IgnoreParenImpCasts();
                 if (const auto* me_c = dyn_cast<MemberExpr>(callee_unw)) {
                     const Expr* base_e = me_c->getBase();
                     if (base_e && !base_e->isImplicitCXXThis()) {
-                        uint32_t base_nid = visit_expr(base_e, nid, false);
-                        if (base_nid != SYM_NONE) S.edges_df.emplace_back(base_nid, nid);
+                        if (isa<CXXMemberCallExpr>(ce)) {
+                            visit_receiver(base_e, nid);
+                        } else {
+                            uint32_t base_nid = visit_expr(base_e, nid, false);
+                            if (base_nid != SYM_NONE) S.edges_df.emplace_back(base_nid, nid);
+                        }
                     }
                 } else if (!isa<DeclRefExpr>(callee_unw)) {
                     uint32_t callee_nid = visit_expr(callee_unw, nid, false);
@@ -3380,11 +3505,15 @@ class CpgExtractorVisitor {
                     S.edges_call.emplace_back(nid, dit->second);
                 }
             }
-            if (is_indirect) {
+            if (is_indirect && !receiver_e) {
                 uint32_t callee_nid = visit_expr(ce->getCallee(), nid, false);
                 if (callee_nid != SYM_NONE) S.edges_df.emplace_back(callee_nid, nid);
             }
             return nid;
+        }
+
+        if (const auto* cce = dyn_cast<CXXConstructExpr>(E)) {
+            if (uint32_t nid = visit_construct(cce, parent_ast, flags, sp, ty_sym); nid != SYM_NONE) return nid;
         }
 
         if (const auto* bo = dyn_cast<BinaryOperator>(E)) {
@@ -3706,6 +3835,7 @@ class CpgExtractorVisitor {
             uint32_t nid = S.add_node(NK_CallExpr, flags, del_sym, SYM_NONE, sp);
             S.edges_ast.emplace_back(parent_ast, nid);
             stmt_to_nid[E] = nid;
+            visit_delete_destructor(de, parent_ast, flags, sp);
             if (de->getArgument()) {
                 visit_expr(de->getArgument(), nid, false);
                 std::string vs = extract_expr_symbol(de->getArgument());
@@ -4512,6 +4642,7 @@ static bool write_tushard_file(const std::string& out_path, const ShardData& S) 
         if (!S.edges_call.empty()) layers.push_back({EL_Call, &S.edges_call});
         if (!S.edges_df.empty()) layers.push_back({EL_DataFlow, &S.edges_df});
         if (!S.edges_cdg.empty()) layers.push_back({EL_Cdg, &S.edges_cdg});
+        if (!S.edges_receiver.empty()) layers.push_back({EL_Receiver, &S.edges_receiver});
 
         if (!write_u32(out, static_cast<uint32_t>(layers.size()))) {
             std::remove(tmp_path.c_str());
