@@ -62,6 +62,7 @@ int overloads() { return over(1) + over(2.0) + twice(3) + (int)twice(4.0); }
 using WidgetAlias = Widget;
 #define GUARDED_INIT(w) if ((w).v_ != 0) { (w).init(); }
 int through_alias(WidgetAlias& a) { GUARDED_INIT(a); return a.get(1, 2); }
+long casted_call() { return (long)helper(5); }
 int operators(int a, int* q, Widget* w) { int s = a + 1; s += q[0]; s = -s; s++; ++s; return s + w->v_ + (int)2.5; }
 "#;
 
@@ -224,6 +225,8 @@ fn constructors_and_destructors(front: Front) {
         triple("on_heap", "Widget::Widget", "Widget::Widget"),
         triple("on_heap", "Widget::~Widget", "Widget::~Widget"),
         triple("temporary", "Widget::Widget", "Widget::Widget"),
+        // A temporary is destroyed where its full expression ends.
+        triple("temporary", "Widget::~Widget", "Widget::~Widget"),
         triple("Gadget::Gadget", "Widget::Widget", "Widget::Widget"),
         triple("derived", "Gadget::Gadget", "Gadget::Gadget"),
         triple("Widget::Widget", "Widget::init", "Widget::init"),
@@ -249,6 +252,7 @@ fn constructors_and_destructors(front: Front) {
     assert_eq!(csv.call_nodes("on_heap", "Widget::Widget").len(), 1, "{front:?}");
     assert_eq!(csv.call_nodes("on_stack", "Widget::~Widget").len(), 1, "{front:?}");
     assert_eq!(csv.call_nodes("on_heap", "Widget::~Widget").len(), 1, "{front:?}");
+    assert_eq!(csv.call_nodes("temporary", "Widget::~Widget").len(), 1, "{front:?}");
 }
 
 #[test]
@@ -289,12 +293,8 @@ fn receivers(front: Front) {
     let through_field = csv.call_nodes("Owner::use", "Widget::get");
     assert_eq!(through_field.len(), 2, "{front:?}");
     let objects: BTreeSet<String> = through_field.iter().flat_map(|c| csv.shape(c).0).collect();
-    // Clang spells the implicit `this->wp` out; the fuzzy front end keeps the bare field name.
-    let expected: &[&str] = match front {
-        Front::Clang => &["<operator>.indirectFieldAccess"],
-        Front::Fuzzy => &["<operator>.indirectFieldAccess", "wp"],
-    };
-    assert_eq!(objects, expected.iter().map(|s| s.to_string()).collect(), "{front:?}");
+    // The implicit `this->wp` is the same field access as the written one.
+    assert_eq!(objects, BTreeSet::from(["<operator>.indirectFieldAccess".to_string()]), "{front:?}");
 }
 
 #[test]
@@ -353,6 +353,14 @@ fn operators(front: Front) {
             && csv.method_of(&n[0]) == "on_stack"
             && csv.arguments(&n[0]).get(&1).map(String::as_str) == Some("w")
     }), "{front:?}");
+    // A cast of a call is a cast like any other: the call is its argument.
+    let casts: Vec<&Vec<String>> = csv
+        .nodes
+        .values()
+        .filter(|n| n[Csv::NAME] == "<operator>.cast" && csv.method_of(&n[0]) == "casted_call")
+        .collect();
+    assert_eq!(casts.len(), 1, "{front:?}");
+    assert!(csv.arguments(&casts[0][0]).values().any(|a| a == "helper"), "{front:?}: {:?}", csv.arguments(&casts[0][0]));
     // No CALL is named after a field or left without a name.
     for n in csv.nodes.values().filter(|n| n[Csv::LABEL] == "CALL") {
         assert!(!n[Csv::NAME].is_empty() && n[Csv::NAME] != "v_" && n[Csv::NAME] != "x", "{front:?}: {n:?}");

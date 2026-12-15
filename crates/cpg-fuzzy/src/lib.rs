@@ -86,7 +86,7 @@ impl FuzzyExtractor {
             .enumerate()
             .map(|(idx, cmd)| -> Result<(TuShard, bool)> {
                 let mut fcmd = cmd.clone();
-                fcmd.arguments.push("__cpg_fuzzy_v22__".to_string());
+                fcmd.arguments.push("__cpg_fuzzy_v23__".to_string());
                 let digest = TuCache::hash_tu(&fcmd)?;
                 if let Some(cached) = cache.load(&digest)? {
                     return Ok((cached, true));
@@ -228,6 +228,8 @@ impl TuExtractor for FuzzyExtractor {
             active_bounds_guards: FxHashSet::default(),
             active_mul_factors: FxHashMap::default(),
             pending_calls: Vec::new(),
+            pending_temps: Vec::new(),
+            method_fields: FxHashSet::default(),
             raii_scopes: Vec::new(),
             current_record: None,
             current_record_bases: Vec::new(),
@@ -375,6 +377,11 @@ struct FuzzyLowerCtx<'a> {
     active_bounds_guards: FxHashSet<String>,
     active_mul_factors: FxHashMap<String, Vec<String>>,
     pending_calls: Vec<(NodeId, u32, String)>,
+    /// Temporary objects the current full expression makes: class, span, and the bytes of the
+    /// expression that makes them. They are destroyed where the statement ends.
+    pending_temps: Vec<(String, Span, (usize, usize))>,
+    /// Inside a method, the fields its class (and bases) have: a bare use is `this->field`.
+    method_fields: FxHashSet<String>,
     raii_scopes: Vec<Vec<(u32, u32, u8, String, Option<u32>)>>,
     current_record: Option<String>,
     current_record_bases: Vec<String>,
@@ -765,6 +772,33 @@ impl<'a> FuzzyLowerCtx<'a> {
             let dnid = self.emit_named_call(&e, parent, span, NodeFlags::IS_IMPLICIT);
             self.connect_cfg(&cur, dnid);
             cur = vec![dnid];
+        }
+        cur
+    }
+
+    /// Destroys, after `prev`, the temporaries made since `mark`, last made first. A temporary that
+    /// initializes an object or is returned (`elided`) is that object: it is not destroyed here.
+    fn destroy_temporaries(&mut self, mark: usize, elided: &[Node<'_>], parent: NodeId, prev: &[NodeId]) -> Vec<NodeId> {
+        let made: Vec<_> = self.pending_temps.drain(mark.min(self.pending_temps.len())..).collect();
+        let elided: Vec<(usize, usize)> = elided
+            .iter()
+            .map(|&n| {
+                let mut n = n;
+                while n.kind() == "parenthesized_expression" {
+                    match n.named_child(0) {
+                        Some(c) => n = c,
+                        None => break,
+                    }
+                }
+                (n.start_byte(), n.end_byte())
+            })
+            .collect();
+        let mut cur = prev.to_vec();
+        for (cls, span, bytes) in made.into_iter().rev() {
+            if elided.contains(&bytes) {
+                continue;
+            }
+            cur = self.emit_destruction(&cls, parent, &cur, span);
         }
         cur
     }
@@ -1389,6 +1423,7 @@ impl<'a> FuzzyLowerCtx<'a> {
         // Inside a method, the class's fields (and its bases') are in scope by their bare names.
         let method_class = fn_name.rsplit_once("::").map(|(c, _)| short_type(c).to_string());
         let saved_decl_types = self.decl_types.clone();
+        let saved_method_fields = std::mem::take(&mut self.method_fields);
         if let Some(cls) = method_class.as_deref().filter(|c| self.is_class(c)) {
             self.decl_types.insert("this".to_string(), format!("{}*", cls));
             let mut chain = vec![cls.to_string()];
@@ -1404,6 +1439,7 @@ impl<'a> FuzzyLowerCtx<'a> {
             }
             // The class's own fields win over its bases'.
             for (fname, fty) in fields.into_iter().rev() {
+                self.method_fields.insert(fname.clone());
                 self.var_types.insert(fname.clone(), clean_type_name(&fty));
                 self.decl_types.insert(fname, fty);
             }
@@ -1489,6 +1525,7 @@ impl<'a> FuzzyLowerCtx<'a> {
             }
         }
         self.decl_types = saved_decl_types;
+        self.method_fields = saved_method_fields;
 
         self.current_fn = saved_fn;
         self.current_fn_name = saved_fn_name;
@@ -3008,6 +3045,7 @@ impl<'a> FuzzyLowerCtx<'a> {
                 if let Some(c) = cdg_ctrl {
                     self.b.add_edge(EdgeLayer::Cdg, c, nid);
                 }
+                let temps = self.pending_temps.len();
                 let mut c = st.walk();
                 for ch in st.named_children(&mut c) {
                     if ch.kind() == "lambda_expression" && self.current_fn != u32::MAX {
@@ -3083,7 +3121,15 @@ impl<'a> FuzzyLowerCtx<'a> {
                     .rev()
                     .flat_map(|sv| sv.iter().rev().cloned())
                     .collect();
+                // A returned temporary is the caller's object; the others die before the locals.
+                let returned: Vec<Node<'_>> = {
+                    let mut rc = st.walk();
+                    st.named_children(&mut rc).collect()
+                };
                 let mut ret_prev = nid;
+                if let Some(&last) = self.destroy_temporaries(temps, &returned, nid, &[nid]).last() {
+                    ret_prev = last;
+                }
                 for (vsym, tysym, rk, cty, lock_sym_opt) in ret_raii {
                     self.b.add_raii_dtor(RaiiDtorMeta {
                         node_id: nid.0,
@@ -3138,7 +3184,8 @@ impl<'a> FuzzyLowerCtx<'a> {
                 Vec::new()
             }
             "declaration" => {
-                if let Some(nid) = self.visit_declaration(st, parent, false) {
+                let temps = self.pending_temps.len();
+                let out = if let Some(nid) = self.visit_declaration(st, parent, false) {
                     self.connect_cfg(prev_cfg, nid);
                     if let Some(c) = cdg_ctrl {
                         self.b.add_edge(EdgeLayer::Cdg, c, nid);
@@ -3146,12 +3193,22 @@ impl<'a> FuzzyLowerCtx<'a> {
                     vec![nid]
                 } else {
                     prev_cfg.to_vec()
+                };
+                // `Widget w = Widget(3);` makes no temporary: the object is the one constructed.
+                let mut values = Vec::new();
+                let mut dc = st.walk();
+                for d in st.children_by_field_name("declarator", &mut dc) {
+                    if let Some(v) = d.child_by_field_name("value") {
+                        values.push(v);
+                    }
                 }
+                self.destroy_temporaries(temps, &values, parent, &out)
             }
             "expression_statement" => {
                 let mut c = st.walk();
                 let mut cur = prev_cfg.to_vec();
                 let mut is_noreturn = false;
+                let temps = self.pending_temps.len();
                 for ch in st.named_children(&mut c) {
                     if is_noreturn_call_stmt(ch, self.src) {
                         is_noreturn = true;
@@ -3164,6 +3221,7 @@ impl<'a> FuzzyLowerCtx<'a> {
                         cur = vec![nid];
                     }
                 }
+                cur = self.destroy_temporaries(temps, &[], parent, &cur);
                 if is_noreturn {
                     Vec::new()
                 } else {
@@ -3908,7 +3966,13 @@ impl<'a> FuzzyLowerCtx<'a> {
                             })
                             .unwrap_or_default();
                         let span = self.span(e);
-                        return self.emit_construction(&cls, &args, parent, span).first().copied();
+                        let made = self.emit_construction(&cls, &args, parent, span).first().copied();
+                        let mut effects = Vec::new();
+                        self.dtor_effects(&cls, 0, &mut effects);
+                        if !effects.is_empty() {
+                            self.pending_temps.push((cls, span, (e.start_byte(), e.end_byte())));
+                        }
+                        return made;
                     }
                 }
                 // A member call's object: its class names the method, and it is the call's receiver.
@@ -4962,8 +5026,14 @@ impl<'a> FuzzyLowerCtx<'a> {
             "identifier" => {
                 let name = self.text(e);
                 let sym = self.b.intern(name);
+                // A field named bare inside a method is `this->field`, a member access as Clang has it.
+                let kind = if self.method_fields.contains(name) && !self.local_decls.contains_key(name) {
+                    NodeKind::MemberExpr
+                } else {
+                    NodeKind::Identifier
+                };
                 let nid = self.b.add_node(
-                    NodeKind::Identifier,
+                    kind,
                     NodeFlags::NONE,
                     sym,
                     SymbolId::NONE,
@@ -5090,11 +5160,6 @@ impl<'a> FuzzyLowerCtx<'a> {
             }
             "cast_expression" => {
                 let v = e.child_by_field_name("value")?;
-                // `(T*)malloc(n)`: a casted call stays where the call is, so the passes that read
-                // what a call's result is assigned to still find it.
-                if v.kind() == "call_expression" {
-                    return self.visit_expr(v, parent, is_write);
-                }
                 let ty = e.child_by_field_name("type").map(|t| overload::pretty_type(self.text(t))).unwrap_or_default();
                 let tsym = if ty.is_empty() { SymbolId::NONE } else { self.b.intern(&ty) };
                 let nid = self.b.add_node(NodeKind::CastExpr, NodeFlags::NONE, tsym, tsym, self.span(e));

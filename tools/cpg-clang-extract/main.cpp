@@ -910,6 +910,7 @@ class CpgExtractorVisitor {
     /// Calls an expression makes without writing them (the destructors `delete` runs, the
     /// constructors an implicit constructor runs), in the order they run after the expression.
     std::unordered_map<const Stmt*, std::vector<uint32_t>> stmt_extra_nids;
+    std::unordered_set<const ExprWithCleanups*> handled_cleanups;
     std::unordered_map<const Stmt*, uint32_t> expr_to_nid;
     std::unordered_map<std::string, uint32_t> func_nodes;
     uint32_t current_fn = SYM_NONE;
@@ -3317,8 +3318,34 @@ class CpgExtractorVisitor {
         extra.insert(extra.end(), run.begin(), run.end());
     }
 
+    /// The temporaries a full expression makes, appended to `out` in the order they are made. A
+    /// temporary bound to a reference lives as long as the reference: its scope destroys it.
+    static void collect_temporaries(const Stmt* st, std::vector<const CXXBindTemporaryExpr*>& out) {
+        if (!st || isa<LambdaExpr, BlockExpr>(st)) return;
+        if (const auto* mte = dyn_cast<MaterializeTemporaryExpr>(st)) {
+            if (mte->getExtendingDecl()) return;
+        }
+        for (const Stmt* child : st->children()) collect_temporaries(child, out);
+        if (const auto* bte = dyn_cast<CXXBindTemporaryExpr>(st)) out.push_back(bte);
+    }
+
+    /// The destructors of a full expression's temporaries, run where it ends, last made first.
+    void temporary_destructors(const ExprWithCleanups* ewc, uint32_t parent_ast) {
+        if (!handled_cleanups.insert(ewc).second) return;
+        std::vector<const CXXBindTemporaryExpr*> temps;
+        collect_temporaries(ewc->getSubExpr(), temps);
+        if (temps.empty()) return;
+        const Span at = get_span(SourceRange(ewc->getEndLoc(), ewc->getEndLoc()));
+        std::vector<uint32_t> run;
+        for (auto it = temps.rbegin(); it != temps.rend(); ++it) dtor_effects((*it)->getType(), parent_ast, at, run);
+        if (run.empty()) return;
+        auto& extra = stmt_extra_nids[ewc->getSubExpr()];
+        extra.insert(extra.end(), run.begin(), run.end());
+    }
+
     uint32_t visit_expr(const Expr* E, uint32_t parent_ast, bool is_write_ctx) {
         if (!E) return SYM_NONE;
+        if (const auto* ewc = dyn_cast<ExprWithCleanups>(E)) temporary_destructors(ewc, parent_ast);
         if (isa<UnaryExprOrTypeTraitExpr, CXXNoexceptExpr>(E->IgnoreParenImpCasts())) return SYM_NONE;
         E = E->IgnoreParens();
         // Clang shares the declaration expression across omitted arguments.

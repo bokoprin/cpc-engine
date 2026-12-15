@@ -109,6 +109,24 @@ fn analyze_tu_path_sensitive(
             }
         }
     }
+    // Where a value goes, past the casts around it: `int *p = (int *)malloc(n)`.
+    let value_parent = |node: u32| -> u32 {
+        let mut p = ast_parent[node as usize];
+        while p != u32::MAX && s.node_kind[p as usize] == NodeKind::CastExpr.as_u8() {
+            p = ast_parent[p as usize];
+        }
+        p
+    };
+    // An assignment's target when it is a variable: not `*p = ...` (the pointee) nor `a[i] = ...`
+    // (an element).
+    let assigned_variable = |lhs: u32| -> Option<&str> {
+        let k = s.node_kind[lhs as usize];
+        let sym = s.symbol_str(s.node_sym[lhs as usize].0);
+        if k == NodeKind::ArraySubscript.as_u8() || (k == NodeKind::UnaryOp.as_u8() && sym == "*") {
+            return None;
+        }
+        Some(sym).filter(|v| !v.is_empty())
+    };
 
     let mut cfg_adj: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
     let mut is_cfg_node: FxHashSet<u32> = FxHashSet::default();
@@ -638,23 +656,18 @@ fn analyze_tu_path_sensitive(
                             .get(&fn_id)
                             .is_some_and(|ps| ps.contains(&name))
                     };
-                    let parent = ast_parent[cs.call_node as usize];
+                    let parent = value_parent(cs.call_node);
                     if parent != u32::MAX {
                         let pk = s.node_kind[parent as usize];
                         let psym = s.symbol_str(s.node_sym[parent as usize].0);
                         let target_var = if pk == NodeKind::VarDecl.as_u8() && !psym.is_empty() {
                             Some(psym)
                         } else if psym == "=" {
+                            // `*outp = alloc()` assigns to the pointee, NOT to `outp` itself!
                             ast_children
                                 .get(&parent)
                                 .and_then(|ch| ch.first())
-                                .filter(|&&lhs_nid| {
-                                    // `*outp = alloc()` assigns to the pointee, NOT to `outp` itself!
-                                    !(s.node_kind[lhs_nid as usize] == NodeKind::UnaryOp.as_u8()
-                                        && s.symbol_str(s.node_sym[lhs_nid as usize].0) == "*")
-                                })
-                                .map(|&lhs_nid| s.symbol_str(s.node_sym[lhs_nid as usize].0))
-                                .filter(|s| !s.is_empty())
+                                .and_then(|&lhs_nid| assigned_variable(lhs_nid))
                         } else {
                             None
                         };
