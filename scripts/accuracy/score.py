@@ -101,6 +101,14 @@ def graph(folder):
     return nodes, edges
 
 
+def method_name(row):
+    """Compare qualified names only for fixtures labelled by name, never by basename."""
+    full = row[3]
+    if len(row) > 15 and row[15]:
+        return full.removesuffix(":" + row[15])
+    return full
+
+
 def targets(edges, file, line):
     return [b for a, b, k in edges if k == "INDIRECT_CALL" and a[6] == file and int(a[7]) == line]
 

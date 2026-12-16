@@ -3,7 +3,7 @@
 import subprocess
 
 from inputs import database
-from score import analyze, graph, targets, write
+from score import method_name, analyze, graph, targets, write
 
 
 def order(opts, dest):
@@ -67,7 +67,7 @@ int main(void) {
         raise ValueError("unexpected callback driver trace")
     analyze(opts, src, dest / "graph")
     edges = graph(dest / "graph")[1]
-    actual = [sorted({b[3] for b in targets(edges, "cb.c", line)}) for line in (8, 10, 12)]
+    actual = [sorted({method_name(b) for b in targets(edges, "cb.c", line)}) for line in (8, 10, 12)]
     return dict(expected=trace, actual=actual, passed=actual == [[x] for x in trace])
 
 
@@ -116,7 +116,7 @@ def cache(opts, dest):
         )
         out = dest / label
         analyze(opts, root, out, cache=shared, fuzzy=fuzzy)
-        calls = sorted({b[3] for a, b, k in graph(out)[1] if k == "CALL"})
+        calls = sorted({method_name(b) for a, b, k in graph(out)[1] if k == "CALL"})
         hit_ok = f"cache hits: {hits}, misses: {1 - hits})" in (out / "cli.log").read_text()
         runs[label] = dict(
             calls=calls, cache_ok=hit_ok, passed=hit_ok and (fuzzy or calls == [expected])
@@ -140,6 +140,6 @@ def cache(opts, dest):
 
 
 def zlib_branch(out):
-    actual = sorted({b[3] for b in targets(graph(out)[1], "deflate.c", 1185)})
+    actual = sorted({method_name(b) for b in targets(graph(out)[1], "deflate.c", 1185)})
     expected = ["deflate_fast", "deflate_slow"]
     return dict(actual=actual, expected=expected, passed=actual == expected)

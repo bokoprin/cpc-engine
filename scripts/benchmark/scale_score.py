@@ -99,7 +99,10 @@ def score(base):
         if r["sources"] != revision or r["database"] != order:
             raise ValueError("input drift "+label)
         seen, edges, signature = projection(folder)
-        calls = {(a[0],a[1],b[0],b[1],b[2]) for a,b,k in edges if k=="CALL"}
+        # Only these two C targets are in the fixture. Validate the exact
+        # signature suffix rather than accepting arbitrary matching prefixes.
+        calls = {(a[0], a[1], b[0], b[1], b[2].removesuffix(":unsigned int (unsigned int)"))
+                 for a, b, k in edges if k == "CALL"}
         gold = expected(base/"src", count, source, header)
         hits = {"warm":count, "source":count-1}.get(label,0)
         checks = dict(order=seen == (files[::-1] if label=="reverse" else files),

@@ -5,14 +5,14 @@ import shutil
 import statistics
 
 from inputs import HERE, prepare
-from score import analyze, evaluate, graph, score, targets, units, write
+from score import method_name, analyze, evaluate, graph, score, targets, units, write
 
 
 def dispatch(edges, requests):
     rows = []
     for file, line, expected in requests:
         nodes = targets(edges, file, line)
-        actual = sorted({b[6] + ":" + b[7] if ":" in expected else b[3] for b in nodes})
+        actual = sorted({b[6] + ":" + b[7] if ":" in expected else method_name(b) for b in nodes})
         rows.append(
             dict(
                 file=file, line=line, expected=expected, actual=actual, captured=expected in actual
