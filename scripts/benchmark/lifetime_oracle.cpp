@@ -8,9 +8,23 @@
 #include <filesystem>
 #include <iostream>
 #include <set>
+#include <map>
+#include <vector>
+#include "clang/Index/USRGeneration.h"
 using namespace clang;
 namespace fs = std::filesystem;
 static fs::path root;
+using Position = std::pair<std::string, unsigned>;
+static std::map<std::string, std::set<Position>> definitions;
+struct Pending { Position from; std::string usr, kind; };
+static std::vector<Pending> pending;
+
+static std::string externalKey(const FunctionDecl *f) {
+    if (!f->isExternallyVisible()) return {};
+    llvm::SmallString<128> usr;
+    if (index::generateUSRForDecl(f, usr)) return {};
+    return usr.str().str();
+}
 
 struct Lifetime : RecursiveASTVisitor<Lifetime> {
     ASTContext &ctx;
@@ -24,8 +38,15 @@ struct Lifetime : RecursiveASTVisitor<Lifetime> {
         return rel.generic_string();
     }
     void edge(SourceLocation loc, const FunctionDecl *callee, const char *kind) {
-        if (!callee || !callee->getDefinition()) return;
+        if (!callee) return;
         auto from = sm.getExpansionLoc(loc);
+        if (!callee->getDefinition()) {
+            auto key = externalKey(callee);
+            auto file = path(from);
+            if (!key.empty() && !file.empty())
+                pending.push_back({{file, sm.getFileOffset(from)}, key, kind});
+            return;
+        }
         auto to = sm.getExpansionLoc(callee->getDefinition()->getBeginLoc());
         auto a = path(from), b = path(to);
         if (!a.empty() && !b.empty())
@@ -65,6 +86,13 @@ struct Lifetime : RecursiveASTVisitor<Lifetime> {
         return true;
     }
     bool VisitFunctionDecl(FunctionDecl *f) {
+        if (f->isThisDeclarationADefinition() && (isa<CXXConstructorDecl>(f) || isa<CXXDestructorDecl>(f))) {
+            auto loc = sm.getExpansionLoc(f->getBeginLoc());
+            auto file = path(loc);
+            auto key = externalKey(f);
+            if (!key.empty() && !file.empty())
+                definitions[key].emplace(file, sm.getFileOffset(loc));
+        }
         if (!f->doesThisDeclarationHaveABody() || f->isDependentContext() || f->isInvalidDecl()
             || path(sm.getExpansionLoc(f->getLocation())).empty()) return true;
         CFG::BuildOptions opts;
@@ -118,5 +146,15 @@ int main(int argc, char **argv) {
     auto db = tooling::CompilationDatabase::loadFromDirectory(root.string(), err);
     if (!db || db->getAllFiles().empty()) { std::cerr << err; return 1; }
     tooling::ClangTool t(*db, db->getAllFiles());
-    return t.run(tooling::newFrontendActionFactory<Action>().get());
+    int status = t.run(tooling::newFrontendActionFactory<Action>().get());
+    if (status) return status;
+    // Cross-TU references need a unique external definition, never a basename match.
+    for (const auto &p : pending) {
+        auto it = definitions.find(p.usr);
+        if (it == definitions.end() || it->second.size() != 1) continue;
+        const auto &to = *it->second.begin();
+        std::cout << p.from.first << '\t' << p.from.second << '\t' << to.first
+                  << '\t' << to.second << '\t' << p.kind << "-external\n";
+    }
+    return 0;
 }
