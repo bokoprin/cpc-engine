@@ -86,7 +86,7 @@ impl FuzzyExtractor {
             .enumerate()
             .map(|(idx, cmd)| -> Result<(TuShard, bool)> {
                 let mut fcmd = cmd.clone();
-                fcmd.arguments.push("__cpg_fuzzy_v24__".to_string());
+                fcmd.arguments.push("__cpg_fuzzy_v25__".to_string());
                 let digest = TuCache::hash_tu(&fcmd)?;
                 if let Some(cached) = cache.load(&digest)? {
                     return Ok((cached, true));
@@ -650,6 +650,25 @@ impl<'a> FuzzyLowerCtx<'a> {
             pending.extend(self.world().bases(&c));
         }
         false
+    }
+
+    /// A direct temporary initializer extends the complete object's lifetime.
+    /// An lvalue or a function returning a reference does not transfer ownership.
+    fn bound_temporary(&self, decl: Node<'_>) -> Option<String> {
+        let mut value = decl.child_by_field_name("value")?;
+        while value.kind() == "parenthesized_expression" {
+            value = value.named_child(0)?;
+        }
+        let ty = match value.kind() {
+            "compound_literal_expression" => value.child_by_field_name("type")?,
+            "call_expression" => value.child_by_field_name("function")?,
+            _ => return None,
+        };
+        let name = self.text(ty).trim();
+        let cls = short_type(name);
+        (self.is_class(cls) && !self.func_overloads.contains_key(name)
+            && !self.local_decls.contains_key(name) && !self.decl_types.contains_key(name))
+            .then(|| cls.to_owned())
     }
 
     fn has_user_dtor(&self, c: &str) -> bool {
@@ -1784,10 +1803,10 @@ impl<'a> FuzzyLowerCtx<'a> {
                 });
                 if !is_global && !self.raii_scopes.is_empty() {
                     let rk = classify_raii_kind(ty_str);
-                    // A local object (not a pointer or reference) is destroyed where its scope ends.
+                    let owned = if is_ref_decl { self.bound_temporary(ch) } else { obj_class };
                     let obj_dtor = rk == 0
                         && !raw.contains("static ")
-                        && obj_class.as_ref().is_some_and(|c| {
+                        && owned.as_ref().is_some_and(|c| {
                             let mut e = Vec::new();
                             self.dtor_effects(c, 0, &mut e);
                             !e.is_empty()
@@ -1841,7 +1860,7 @@ impl<'a> FuzzyLowerCtx<'a> {
                                 }
                             }
                         }
-                        let scope_ty = if rk == 0 { obj_class.clone().unwrap_or_default() } else { clean_ty.clone() };
+                        let scope_ty = if rk == 0 { owned.unwrap_or_default() } else { clean_ty.clone() };
                         if let Some(scope) = self.raii_scopes.last_mut() {
                             scope.push((vsym.0, tysym.0, rk, scope_ty, lock_sym_opt));
                         }

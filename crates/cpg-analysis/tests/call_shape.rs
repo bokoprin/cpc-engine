@@ -33,6 +33,7 @@ void dispose_leaf(Ancestor* p) { delete p; }
 void array_leaf(Ancestor* p) { delete[] p; }
 struct Implicit : Parent { Last last; };
 void use_implicit() { Parent* p = new Implicit; delete p; }
+void non_owner(Child& c) { const Parent& alias = c; }
 void extended_child() { const Parent& ref = Child{}; }
 struct Shared { ~Shared() {} };
 struct Left : virtual Shared { First a; };
@@ -486,10 +487,6 @@ fn fuzzy_member_calls_through_aliases_and_statement_macros_are_linked() {
 #[test]
 fn clang_destruction_follows_cpp_lifetime_and_order() {
     let g = export(Front::Clang, "lifetime");
-    assert!(g.call_nodes("borrowed", "First::~First").is_empty());
-    assert_eq!(g.call_nodes("borrowed", "Last::~Last").len(), 1);
-    assert_eq!(g.call_nodes("extended", "First::~First").len(), 1);
-    assert_eq!(g.call_nodes("extended_child", "Child::~Child").len(), 1);
     let chain = ["Last::~Last", "First::~First", "Root::~Root"].map(|name| {
         let nodes = g.call_nodes("ordered", name);
         assert_eq!(nodes.len(), 1, "{name}");
@@ -502,6 +499,12 @@ fn clang_destruction_follows_cpp_lifetime_and_order() {
 
 fn virtual_destruction(front: Front) {
     let g = export(front, "virtual-dtor");
+    assert!(g.call_nodes("borrowed", "First::~First").is_empty());
+    assert_eq!(g.call_nodes("borrowed", "Last::~Last").len(), 1);
+    assert_eq!(g.call_nodes("extended", "First::~First").len(), 1);
+    assert_eq!(g.call_nodes("extended_child", "Child::~Child").len(), 1);
+    assert!(g.call_nodes("non_owner", "Child::~Child").is_empty());
+    assert!(g.call_nodes("non_owner", "Parent::~Parent").is_empty());
     assert_eq!(g.call_nodes("header_diamond", "SharedHeader::~SharedHeader").len(), 1);
     assert_eq!(g.call_nodes("diamond", "Shared::~Shared").len(), 1);
     assert_eq!(g.call_nodes("Implicit::~Implicit", "Last::~Last").len(), 1);
