@@ -404,6 +404,7 @@ struct FuzzyLowerCtx<'a> {
 
 #[derive(Default, Clone)]
 struct RecInfo {
+    virtual_dtor: bool,
     bases: Vec<String>,
     fields: Vec<(String, String)>,
 }
@@ -614,6 +615,21 @@ impl<'a> FuzzyLowerCtx<'a> {
         self.is_known_function(&format!("{}::{}", c, c))
     }
 
+    fn has_virtual_dtor(&self, class: &str) -> bool {
+        let mut pending = vec![short_type(class).to_owned()];
+        let mut seen = FxHashSet::default();
+        while let Some(c) = pending.pop() {
+            if !seen.insert(c.clone()) {
+                continue;
+            }
+            if self.records.get(&c).is_some_and(|r| r.virtual_dtor) {
+                return true;
+            }
+            pending.extend(self.world().bases(&c));
+        }
+        false
+    }
+
     fn has_user_dtor(&self, c: &str) -> bool {
         let c = short_type(c);
         self.user_dtors.contains(c)
@@ -696,10 +712,12 @@ impl<'a> FuzzyLowerCtx<'a> {
             arg0_sym: u32::MAX,
             arg1_sym: u32::MAX,
             arg2_sym: u32::MAX,
-            is_indirect: 0,
+            is_indirect: u8::from(flags & NodeFlags::IS_INDIRECT != 0),
             _pad: [0; 7],
         });
-        self.pending_calls.push((nid, self.current_fn, name.to_string()));
+        if flags & NodeFlags::IS_INDIRECT == 0 {
+            self.pending_calls.push((nid, self.current_fn, name.to_string()));
+        }
         self.call_args.insert(nid.0, Vec::new());
         nid
     }
@@ -1162,7 +1180,7 @@ impl<'a> FuzzyLowerCtx<'a> {
 
     /// A class body's fields (with their full types) and whether it declares a destructor.
     fn record_info(&self, body: Node<'_>, bases: &[String]) -> (RecInfo, bool) {
-        let mut info = RecInfo { bases: bases.to_vec(), fields: Vec::new() };
+        let mut info = RecInfo { bases: bases.to_vec(), ..RecInfo::default() };
         let mut has_dtor = false;
         let mut todo = vec![body];
         while let Some(list) = todo.pop() {
@@ -1173,6 +1191,7 @@ impl<'a> FuzzyLowerCtx<'a> {
                         if let Some(fd) = find_child_kind(m, "function_declarator").or_else(|| find_child_kind_or_self(m, "function_declarator")) {
                             if extract_declarator_name(fd, self.src).starts_with('~') {
                                 has_dtor = true;
+                                info.virtual_dtor = self.text(m).split_whitespace().any(|t| t == "virtual");
                             }
                             continue;
                         }
@@ -1300,7 +1319,14 @@ impl<'a> FuzzyLowerCtx<'a> {
             if base.is_empty() || base == rec_name || !seen.insert(base.clone()) {
                 continue;
             }
-            let base_key = self.b.intern(&format!("{}::{}", base, short_method)).0;
+            let base_key = if short_method.starts_with('~') {
+                if !self.has_virtual_dtor(&base) {
+                    continue;
+                }
+                self.b.intern(&format!("{}::~{}", base, short_type(&base))).0
+            } else {
+                self.b.intern(&format!("{}::{}", base, short_method)).0
+            };
             self.b.add_init_binding(InitBinding {
                 row_idx: 0,
                 col_idx: -1,
@@ -1312,13 +1338,7 @@ impl<'a> FuzzyLowerCtx<'a> {
                 is_func_ptr: 1,
                 _pad: [0; 7],
             });
-            if let Some(binfo) = self.knowledge.record_layouts.get(&base) {
-                for gb in &binfo.base_classes {
-                    if !seen.contains(gb) {
-                        bases_to_visit.push(gb.clone());
-                    }
-                }
-            }
+            bases_to_visit.extend(self.world().bases(&base));
         }
     }
 
@@ -1399,7 +1419,12 @@ impl<'a> FuzzyLowerCtx<'a> {
                 let is_virt_or_override = raw_text.contains("virtual ") || raw_text.contains("override");
                 let has_base = !self.current_record_bases.is_empty()
                     || self.knowledge.record_layouts.get(cls).is_some_and(|r| !r.base_classes.is_empty());
-                if !mth.starts_with('~') && mth != cls && (is_virt_or_override || has_base) {
+                let bind = if mth.starts_with('~') {
+                    self.has_virtual_dtor(cls)
+                } else {
+                    mth != cls && (is_virt_or_override || has_base)
+                };
+                if bind {
                     self.emit_vtable_bindings(cls, mth, &fn_name, fn_nid.0);
                 }
             }
@@ -5134,13 +5159,17 @@ impl<'a> FuzzyLowerCtx<'a> {
                     }
                     self.visit_expr(ch, nid, false);
                 }
-                // `delete p` destroys `*p` first: its destructor, by the static type.
                 if let Some(cls) = deleted_class {
                     let span = self.span(e);
-                    let mut effects = Vec::new();
-                    self.dtor_effects(&cls, 0, &mut effects);
-                    for d in effects {
-                        self.emit_named_call(&d, parent, span, NodeFlags::IS_IMPLICIT);
+                    if !is_arr_del && self.has_virtual_dtor(&cls) {
+                        let name = format!("{}::~{}", cls, cls);
+                        self.emit_named_call(&name, parent, span, NodeFlags::IS_IMPLICIT | NodeFlags::IS_INDIRECT);
+                    } else {
+                        let mut effects = Vec::new();
+                        self.dtor_effects(&cls, 0, &mut effects);
+                        for d in effects {
+                            self.emit_named_call(&d, parent, span, NodeFlags::IS_IMPLICIT);
+                        }
                     }
                 }
                 if !target_txt.is_empty() {

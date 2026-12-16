@@ -2401,11 +2401,28 @@ class CpgExtractorVisitor {
                     const Stmt* trigger = local->getTriggerStmt();
                     const Span at = trigger ? get_span(SourceRange(trigger->getEndLoc(), trigger->getEndLoc()))
                                             : get_span(local->getVarDecl()->getSourceRange());
-                    dtor_effects(local->getVarDecl()->getType(), fn_nid, at, nids);
+                    QualType type = local->getVarDecl()->getType();
+                    // Binding a derived temporary to a base reference extends the
+                    // lifetime of the complete object, not just its base.
+                    if (type->isReferenceType()) {
+                        const Expr* init = local->getVarDecl()->getInit();
+                        if (const auto* clean = dyn_cast_or_null<ExprWithCleanups>(init)) init = clean->getSubExpr();
+                        // IgnoreParenImpCasts also unwraps materialization.
+                        while (init) {
+                            init = init->IgnoreParens();
+                            const auto* cast = dyn_cast<ImplicitCastExpr>(init);
+                            if (!cast) break;
+                            init = cast->getSubExpr();
+                        }
+                        if (const auto* tmp = dyn_cast_or_null<MaterializeTemporaryExpr>(init))
+                            type = tmp->getType();
+                    }
+                    dtor_effects(type, fn_nid, at, nids);
                 } else if (auto member = elem.getAs<CFGMemberDtor>()) {
-                    dtor_effects(member->getFieldDecl()->getType(), fn_nid, body_end, nids);
+                    const auto type = member->getFieldDecl()->getType();
+                    if (!type->isReferenceType()) dtor_effects(type, fn_nid, body_end, nids);
                 } else if (auto base = elem.getAs<CFGBaseDtor>()) {
-                    dtor_effects(base->getBaseSpecifier()->getType(), fn_nid, body_end, nids);
+                    dtor_effects(base->getBaseSpecifier()->getType(), fn_nid, body_end, nids, 0, false);
                 }
             }
             if (const Stmt* term = b->getTerminatorStmt()) {
@@ -3190,13 +3207,19 @@ class CpgExtractorVisitor {
 
     /// A call the program makes without writing it (a destructor at the end of a scope, the
     /// constructors and destructors another one runs), as an implicit CallExpr node of `fn`.
-    uint32_t implicit_call(const FunctionDecl* fn, uint32_t parent_ast, Span sp) {
+    uint32_t implicit_call(const FunctionDecl* fn, uint32_t parent_ast, Span sp, bool dynamic = false) {
         const std::string name = fn->getQualifiedNameAsString();
         const uint32_t csym = S.intern(name);
-        const uint32_t nid = S.add_node(NK_CallExpr, NF_IS_IMPLICIT, csym, SYM_NONE, sp);
+        const uint32_t nid = S.add_node(NK_CallExpr, NF_IS_IMPLICIT | (dynamic ? NF_IS_INDIRECT : 0), csym, SYM_NONE, sp);
         S.edges_ast.emplace_back(parent_ast, nid);
-        S.call_sites.push_back(direct_call_site(nid, csym, fn, name));
-        link_direct_call(nid, fn);
+        auto site = direct_call_site(nid, csym, fn, name);
+        if (dynamic) {
+            site.is_indirect = pure_method(cast<CXXMethodDecl>(fn)) ? 2 : 1;
+            site.dispatch_kind = DK_Virtual;
+        } else {
+            link_direct_call(nid, fn);
+        }
+        S.call_sites.push_back(site);
         return nid;
     }
 
@@ -3223,7 +3246,7 @@ class CpgExtractorVisitor {
     /// The destructors that destroying an object of type `ty` runs, appended to `out`: its class's
     /// destructor when its body is written, else (an implicit or defaulted one) those of its members
     /// and bases.
-    void dtor_effects(QualType ty, uint32_t parent_ast, Span sp, std::vector<uint32_t>& out, int depth = 0) {
+    void dtor_effects(QualType ty, uint32_t parent_ast, Span sp, std::vector<uint32_t>& out, int depth = 0, bool complete = true) {
         if (ty.isNull() || depth > 16) return;
         ty = Ctx.getBaseElementType(ty.getNonReferenceType());
         if (ty->isDependentType()) return;
@@ -3235,20 +3258,29 @@ class CpgExtractorVisitor {
             out.push_back(implicit_call(dtor, parent_ast, sp));
             return;
         }
-        implicit_dtor_parts(rd, parent_ast, sp, out, depth + 1);
+        implicit_dtor_parts(rd, parent_ast, sp, out, depth + 1, complete);
     }
 
     /// What a destructor of `rd` runs after its body: the destructors of its members, then of its
     /// bases, in reverse order of construction.
     void implicit_dtor_parts(const CXXRecordDecl* rd, uint32_t parent_ast, Span sp, std::vector<uint32_t>& out,
-                             int depth = 0) {
-        std::vector<QualType> parts;
-        for (const FieldDecl* f : rd->fields()) parts.push_back(f->getType());
-        for (const CXXBaseSpecifier& b : rd->bases()) {
-            if (!b.isVirtual()) parts.push_back(b.getType());
+                             int depth = 0, bool complete = true) {
+        // A reference field owns no subobject. Only the most derived object
+        // destroys shared virtual bases, once, after all non-virtual bases.
+        std::vector<QualType> members;
+        for (const FieldDecl* f : rd->fields()) {
+            if (!f->getType()->isReferenceType()) members.push_back(f->getType());
         }
-        for (const CXXBaseSpecifier& b : rd->vbases()) parts.push_back(b.getType());
-        for (auto it = parts.rbegin(); it != parts.rend(); ++it) dtor_effects(*it, parent_ast, sp, out, depth);
+        for (auto it = members.rbegin(); it != members.rend(); ++it)
+            dtor_effects(*it, parent_ast, sp, out, depth);
+        for (auto it = rd->bases_end(); it != rd->bases_begin();) {
+            --it;
+            if (!it->isVirtual()) dtor_effects(it->getType(), parent_ast, sp, out, depth, false);
+        }
+        if (complete) {
+            for (auto it = rd->vbases_end(); it != rd->vbases_begin();)
+                dtor_effects((--it)->getType(), parent_ast, sp, out, depth, false);
+        }
     }
 
     /// A constructor call (`T v(a)`, `new T(a)`, `T(a)`, `: Base(a)`) as a CallExpr node of the
@@ -3306,14 +3338,20 @@ class CpgExtractorVisitor {
         return nid;
     }
 
-    /// The destructors that `delete` runs on the object, as calls beside the `delete`. A virtual
-    /// destructor is linked to the static type's: it runs in every case, directly or from the dynamic
-    /// type's destructor.
+    /// Only scalar delete dispatches virtually. Even a defaulted virtual destructor
+    /// carries the USR needed to reach overriding destructors in other TUs.
     void visit_delete_destructor(const CXXDeleteExpr* de, uint32_t parent_ast, Span sp) {
         const QualType destroyed = de->getDestroyedType();
         if (destroyed.isNull() || destroyed->isDependentType()) return;
         std::vector<uint32_t> run;
-        dtor_effects(destroyed, parent_ast, sp, run);
+        const auto* rd = destroyed->getAsCXXRecordDecl();
+        const auto* def = rd ? rd->getDefinition() : nullptr;
+        const auto* dtor = def ? def->getDestructor() : nullptr;
+        if (!de->isArrayForm() && dtor && dtor->isVirtual()) {
+            run.push_back(implicit_call(dtor, parent_ast, sp, true));
+        } else {
+            dtor_effects(destroyed, parent_ast, sp, run);
+        }
         auto& extra = stmt_extra_nids[de];
         extra.insert(extra.end(), run.begin(), run.end());
     }
@@ -4174,11 +4212,17 @@ class CpgExtractorVisitor {
     }
 
     uint32_t visit_decl(const Decl* D, uint32_t parent_ast) {
-        if (!D || D->isImplicit()) return SYM_NONE;
+        if (!D) return SYM_NONE;
+        // A synthesized final overrider is a real virtual delete target.
+        if (D->isImplicit()) {
+            const auto* dtor = dyn_cast<CXXDestructorDecl>(D);
+            if (!dtor || !dtor->isVirtual() || !dtor->doesThisDeclarationHaveABody() ||
+                dtor->isDependentContext() || dtor->isInvalidDecl()) return SYM_NONE;
+        }
         if (is_system_loc(D->getLocation())) return SYM_NONE;
         if (!visited_decls.insert(D).second) return SYM_NONE;
 
-        uint8_t flags = NF_NONE;
+        uint8_t flags = D->isImplicit() ? NF_IS_IMPLICIT : NF_NONE;
         if (D->getLocation().isMacroID()) flags |= NF_IS_MACRO_EXPANDED;
         Span sp = get_span(D->getSourceRange());
 

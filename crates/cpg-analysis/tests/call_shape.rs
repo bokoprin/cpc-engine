@@ -16,6 +16,29 @@ use cpg_io::export_neo4j_csv_joern_parallel;
 use std::collections::{BTreeMap, BTreeSet};
 
 const SOURCE: &str = r#"
+struct First { ~First() {} };
+struct Last { ~Last() {} };
+struct Root { ~Root() {} };
+struct Pack : Root { First first; Last last; };
+struct Borrow { First& ref; Last value; };
+void borrowed(First& a) { Borrow b{a, {}}; }
+void ordered() { Pack p; }
+void extended() { const First& ref = First{}; }
+struct Parent { virtual ~Parent() = default; };
+struct Child : Parent { ~Child() override {} };
+void dispose(Parent* p) { delete p; }
+struct Ancestor { virtual ~Ancestor() {} };
+struct Leaf : Ancestor { ~Leaf() override {} };
+void dispose_leaf(Ancestor* p) { delete p; }
+void array_leaf(Ancestor* p) { delete[] p; }
+struct Implicit : Parent { Last last; };
+void use_implicit() { Parent* p = new Implicit; delete p; }
+void extended_child() { const Parent& ref = Child{}; }
+struct Shared { ~Shared() {} };
+struct Left : virtual Shared { First a; };
+struct Right : virtual Shared { Last b; };
+struct Diamond : Left, Right {};
+void diamond() { Diamond d; }
 struct Widget {
     explicit Widget(int v) : v_(v) { init(); }
     ~Widget() { fini(); }
@@ -446,4 +469,52 @@ fn member_calls_through_aliases_and_statement_macros_are_linked() {
 #[test]
 fn fuzzy_member_calls_through_aliases_and_statement_macros_are_linked() {
     aliases_and_statement_macros(Front::Fuzzy);
+}
+
+#[test]
+fn clang_destruction_follows_cpp_lifetime_and_order() {
+    let g = export(Front::Clang, "lifetime");
+    assert!(g.call_nodes("borrowed", "First::~First").is_empty());
+    assert_eq!(g.call_nodes("borrowed", "Last::~Last").len(), 1);
+    assert_eq!(g.call_nodes("extended", "First::~First").len(), 1);
+    assert_eq!(g.call_nodes("extended_child", "Child::~Child").len(), 1);
+    assert_eq!(g.call_nodes("diamond", "Shared::~Shared").len(), 1);
+    assert_eq!(g.call_nodes("Implicit::~Implicit", "Last::~Last").len(), 1);
+    assert!(g.edges.iter().any(|(a, b, k)| {
+        k == "INDIRECT_CALL" && g.method_of(a) == "use_implicit"
+            && unsigned(&g.nodes[b][Csv::FULL_NAME]) == "Implicit::~Implicit"
+    }));
+    let chain = ["Last::~Last", "First::~First", "Root::~Root"].map(|name| {
+        let nodes = g.call_nodes("ordered", name);
+        assert_eq!(nodes.len(), 1, "{name}");
+        nodes[0].clone()
+    });
+    for pair in chain.windows(2) {
+        assert!(g.edges.contains(&(pair[0].clone(), pair[1].clone(), "CFG".into())));
+    }
+}
+
+fn virtual_destruction(front: Front) {
+    let g = export(front, "virtual-dtor");
+    let overrides = |caller: &str, target: &str| {
+        g.edges.iter().any(|(a, b, kind)| {
+            kind == "INDIRECT_CALL" && g.method_of(a) == caller && unsigned(&g.nodes[b][Csv::FULL_NAME]) == target
+        })
+    };
+    assert!(overrides("dispose", "Child::~Child"));
+    assert!(overrides("dispose_leaf", "Leaf::~Leaf"));
+    assert!(g.calls().contains(&triple("Leaf::~Leaf", "Ancestor::~Ancestor", "Ancestor::~Ancestor")));
+    assert!(!overrides("Leaf::~Leaf", "Leaf::~Leaf"));
+    assert!(!overrides("array_leaf", "Leaf::~Leaf"));
+    assert!(g.calls().contains(&triple("array_leaf", "Ancestor::~Ancestor", "Ancestor::~Ancestor")));
+}
+
+#[test]
+fn clang_virtual_delete_and_fixed_base_destruction() {
+    virtual_destruction(Front::Clang);
+}
+
+#[test]
+fn fuzzy_virtual_delete_and_fixed_base_destruction() {
+    virtual_destruction(Front::Fuzzy);
 }

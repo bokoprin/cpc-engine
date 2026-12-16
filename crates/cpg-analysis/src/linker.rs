@@ -1369,7 +1369,9 @@ pub fn link_whole_program(
                             intra_target_opt
                         }
                     };
-                    if let Some(ov_set) = ptr_key_to_fns.get(callee_name) {
+                    // Base/member destruction is statically bound. Only virtual delete
+                    // goes through indirect dispatch below.
+                    if let Some(ov_set) = ptr_key_to_fns.get(callee_name).filter(|_| !callee_name.contains("::~")) {
                         for &ov_fn in ov_set {
                             part.indirects.push((call_gid, ov_fn));
                             if cs.enclosing_fn != u32::MAX {
