@@ -39,6 +39,9 @@ struct Left : virtual Shared { First a; };
 struct Right : virtual Shared { Last b; };
 struct Diamond : Left, Right {};
 void diamond() { Diamond d; }
+#include "parents.hpp"
+struct HeaderDiamond : HL, HR {};
+void header_diamond() { HeaderDiamond d; }
 struct Widget {
     explicit Widget(int v) : v_(v) { init(); }
     ~Widget() { fini(); }
@@ -122,6 +125,15 @@ fn export(front: Front, name: &str) -> Csv {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let file = dir.join("shape.cpp");
+    std::fs::write(dir.join("parents.hpp"), r#"
+struct SharedHeader {
+    ~SharedHeader() {}
+};
+struct HL : virtual SharedHeader {
+};
+struct HR : virtual SharedHeader {
+};
+"#).unwrap();
     std::fs::write(&file, SOURCE).unwrap();
     let cmd = CompileCommand {
         directory: dir.clone(),
@@ -478,12 +490,6 @@ fn clang_destruction_follows_cpp_lifetime_and_order() {
     assert_eq!(g.call_nodes("borrowed", "Last::~Last").len(), 1);
     assert_eq!(g.call_nodes("extended", "First::~First").len(), 1);
     assert_eq!(g.call_nodes("extended_child", "Child::~Child").len(), 1);
-    assert_eq!(g.call_nodes("diamond", "Shared::~Shared").len(), 1);
-    assert_eq!(g.call_nodes("Implicit::~Implicit", "Last::~Last").len(), 1);
-    assert!(g.edges.iter().any(|(a, b, k)| {
-        k == "INDIRECT_CALL" && g.method_of(a) == "use_implicit"
-            && unsigned(&g.nodes[b][Csv::FULL_NAME]) == "Implicit::~Implicit"
-    }));
     let chain = ["Last::~Last", "First::~First", "Root::~Root"].map(|name| {
         let nodes = g.call_nodes("ordered", name);
         assert_eq!(nodes.len(), 1, "{name}");
@@ -496,6 +502,13 @@ fn clang_destruction_follows_cpp_lifetime_and_order() {
 
 fn virtual_destruction(front: Front) {
     let g = export(front, "virtual-dtor");
+    assert_eq!(g.call_nodes("header_diamond", "SharedHeader::~SharedHeader").len(), 1);
+    assert_eq!(g.call_nodes("diamond", "Shared::~Shared").len(), 1);
+    assert_eq!(g.call_nodes("Implicit::~Implicit", "Last::~Last").len(), 1);
+    assert!(g.edges.iter().any(|(a, b, k)| {
+        k == "INDIRECT_CALL" && g.method_of(a) == "use_implicit"
+            && unsigned(&g.nodes[b][Csv::FULL_NAME]) == "Implicit::~Implicit"
+    }));
     let overrides = |caller: &str, target: &str| {
         g.edges.iter().any(|(a, b, kind)| {
             kind == "INDIRECT_CALL" && g.method_of(a) == caller && unsigned(&g.nodes[b][Csv::FULL_NAME]) == target

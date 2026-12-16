@@ -86,7 +86,7 @@ impl FuzzyExtractor {
             .enumerate()
             .map(|(idx, cmd)| -> Result<(TuShard, bool)> {
                 let mut fcmd = cmd.clone();
-                fcmd.arguments.push("__cpg_fuzzy_v23__".to_string());
+                fcmd.arguments.push("__cpg_fuzzy_v24__".to_string());
                 let digest = TuCache::hash_tu(&fcmd)?;
                 if let Some(cached) = cache.load(&digest)? {
                     return Ok((cached, true));
@@ -405,6 +405,7 @@ struct FuzzyLowerCtx<'a> {
 #[derive(Default, Clone)]
 struct RecInfo {
     virtual_dtor: bool,
+    direct_virtual: Vec<String>,
     bases: Vec<String>,
     fields: Vec<(String, String)>,
 }
@@ -431,6 +432,27 @@ impl World<'_> {
                 .get(c)
                 .map(|r| r.base_classes.iter().map(|b| short_type(b).to_string()).collect())
                 .unwrap_or_default(),
+        }
+    }
+
+    fn virtual_edge(&self, cls: &str, base: &str) -> bool {
+        let cls = short_type(cls);
+        self.records.get(cls).map(|r| &r.direct_virtual)
+            .or_else(|| self.k.virtual_bases.get(cls))
+            .is_some_and(|bases| bases.iter().any(|b| short_type(b) == base))
+    }
+
+    // Walk both local and header records in construction order. Visit each
+    // record once, but check every edge for mixed virtual/non-virtual inheritance.
+    fn collect_virtual(&self, c: &str, visited: &mut FxHashSet<String>, out: &mut Vec<String>) {
+        if visited.len() >= 256 || !visited.insert(c.to_owned()) {
+            return;
+        }
+        for base in self.bases(c) {
+            self.collect_virtual(&base, visited, out);
+            if self.virtual_edge(c, &base) && !out.contains(&base) {
+                out.push(base);
+            }
         }
     }
 
@@ -685,6 +707,16 @@ impl<'a> FuzzyLowerCtx<'a> {
 
     /// The destructors a destructor of `c` runs after its body: members', then bases', in reverse.
     fn member_dtor_effects(&self, c: &str, depth: u32, out: &mut Vec<String>) {
+        self.destroy_subobjects(c, depth, out);
+        let mut shared = Vec::new();
+        self.world().collect_virtual(c, &mut FxHashSet::default(), &mut shared);
+        for v in shared.iter().rev() {
+            self.destroy_base(v, depth + 1, out);
+        }
+    }
+
+    // A base subobject does not own its virtual bases. A field is a complete object.
+    fn destroy_subobjects(&self, c: &str, depth: u32, out: &mut Vec<String>) {
         let w = self.world();
         for (_, fty) in w.fields(c).iter().rev() {
             if let Some(fc) = self.object_class(fty) {
@@ -692,7 +724,20 @@ impl<'a> FuzzyLowerCtx<'a> {
             }
         }
         for b in w.bases(c).iter().rev() {
-            self.dtor_effects(b, depth + 1, out);
+            if !w.virtual_edge(c, b) {
+                self.destroy_base(b, depth + 1, out);
+            }
+        }
+    }
+
+    fn destroy_base(&self, c: &str, depth: u32, out: &mut Vec<String>) {
+        if depth > 8 {
+            return;
+        }
+        if self.has_user_dtor(c) {
+            out.push(format!("{}::~{}", c, c));
+        } else {
+            self.destroy_subobjects(c, depth, out);
         }
     }
 
@@ -1055,6 +1100,7 @@ impl<'a> FuzzyLowerCtx<'a> {
 
         // Extract C++ base classes from `base_class_clause`
         let mut bases: Vec<String> = Vec::new();
+        let mut direct_virtual = Vec::new();
         {
             let mut bc = n.walk();
             for ch in n.named_children(&mut bc) {
@@ -1070,6 +1116,9 @@ impl<'a> FuzzyLowerCtx<'a> {
                             .to_string();
                         if !cleaned.is_empty() {
                             let short = cleaned.rsplit("::").next().unwrap_or(&cleaned).to_string();
+                            if part.split_whitespace().any(|word| word == "virtual") {
+                                direct_virtual.push(short.clone());
+                            }
                             bases.push(short);
                         }
                     }
@@ -1083,7 +1132,8 @@ impl<'a> FuzzyLowerCtx<'a> {
         }
 
         if !name.is_empty() {
-            let info = self.record_info(body, &bases);
+            let mut info = self.record_info(body, &bases);
+            info.0.direct_virtual = direct_virtual;
             if info.1 {
                 self.user_dtors.insert(short_type(name).to_string());
             }
@@ -1098,8 +1148,42 @@ impl<'a> FuzzyLowerCtx<'a> {
             self.visit_record_member(ch, nid, name);
         }
 
+        if !name.is_empty() && !self.has_user_dtor(name) && self.has_virtual_dtor(name) {
+            self.emit_implicit_override(name, nid, self.span(n));
+        }
         self.current_record = saved_rec;
         self.current_record_bases = saved_bases;
+    }
+
+    /// A derived class inherits virtual destruction even if no destructor is written.
+    fn emit_implicit_override(&mut self, cls: &str, parent: NodeId, span: Span) {
+        let method = format!("~{}", cls);
+        let name = format!("{}::{}", cls, method);
+        let sym = self.b.intern(&name);
+        let flags = NodeFlags::IS_IMPLICIT | NodeFlags::IS_DEFINITION | NodeFlags::IS_VIRTUAL;
+        let id = self.b.add_node(NodeKind::FunctionDecl, flags, sym, SymbolId::NONE, span);
+        self.b.add_edge(EdgeLayer::Ast, parent, id);
+        self.func_nodes.insert(name.clone(), id);
+        self.func_overloads.entry(name.clone()).or_default().push(id);
+        let sig = overload::Sig { params: Vec::new(), required: 0 };
+        self.register_overload(id, &name, sig, false, true);
+        let usr_sym = self.b.intern(&self.fn_keys[&id.0].0).0;
+        let scoped_sym = self.b.intern(&format!("{}#0", name)).0;
+        self.b.add_symbol_usr(SymbolUsrMeta {
+            node_id: id.0, usr_sym, scoped_sym, is_static: 0, _pad: [0; 3],
+        });
+        self.emit_vtable_bindings(cls, &method, &name, id.0);
+        let saved = std::mem::replace(&mut self.current_fn, id.0);
+        let mut effects = Vec::new();
+        self.member_dtor_effects(cls, 0, &mut effects);
+        let end = Span { start_byte: span.start_byte + span.len.saturating_sub(1), len: 1, ..span };
+        let mut prev = id;
+        for effect in effects {
+            let call = self.emit_named_call(&effect, id, end, NodeFlags::IS_IMPLICIT);
+            self.connect_cfg(&[prev], call);
+            prev = call;
+        }
+        self.current_fn = saved;
     }
 
     /// The base and member construction a constructor of `cls` runs before its body, chained in the

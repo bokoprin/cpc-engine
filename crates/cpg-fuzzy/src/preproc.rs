@@ -48,6 +48,7 @@ pub struct ProjectKnowledge {
     pub field_to_struct: FxHashMap<String, String>,
     pub struct_fields: FxHashMap<String, Vec<String>>,
     /// Detailed record layouts (size, alignment, base class, destructor, field offsets)
+    pub virtual_bases: FxHashMap<String, Vec<String>>,
     pub record_layouts: FxHashMap<String, RecordInfo>,
     /// Function name -> return type (cleaned)
     pub func_return_types: FxHashMap<String, String>,
@@ -92,6 +93,7 @@ impl ProjectKnowledge {
             merged.typedef_map.extend(part.typedef_map);
             merged.field_to_struct.extend(part.field_to_struct);
             merged.struct_fields.extend(part.struct_fields);
+            merged.virtual_bases.extend(part.virtual_bases);
             merged.record_layouts.extend(part.record_layouts);
             merged.func_return_types.extend(part.func_return_types);
             merged.func_param_names.extend(part.func_param_names);
@@ -549,6 +551,7 @@ fn scan_text(text: &str) -> ProjectKnowledge {
     let mut is_union = false;
     // `class X : public Y` whose `{` opens on the next line.
     let mut pending_header: Option<String> = None;
+    let mut virtual_bases = Vec::new();
     let mut base_list: Vec<String> = Vec::new();
 
     for raw_line in text.lines() {
@@ -579,6 +582,7 @@ fn scan_text(text: &str) -> ProjectKnowledge {
             is_union = line.contains("union");
             base_class = None;
             base_list.clear();
+            virtual_bases.clear();
             let header = line.split('{').next().unwrap_or(line);
             if let Some((_, base_part)) = header.split_once(" : ").or_else(|| header.split_once(':').filter(|(_, r)| !r.starts_with(':'))) {
                 for part in crate::overload::split_top_level(base_part) {
@@ -588,6 +592,9 @@ fn scan_text(text: &str) -> ProjectKnowledge {
                         .collect::<Vec<_>>()
                         .join(" ");
                     if !bname.is_empty() {
+                        if part.split_whitespace().any(|t| t == "virtual") {
+                            virtual_bases.push(bname.clone());
+                        }
                         base_list.push(bname);
                     }
                 }
@@ -638,6 +645,9 @@ fn scan_text(text: &str) -> ProjectKnowledge {
                         is_union,
                         fields: cur_field_infos.clone(),
                     };
+                    if !virtual_bases.is_empty() {
+                        pk.virtual_bases.insert(record_name.clone(), virtual_bases.clone());
+                    }
                     pk.record_layouts.insert(record_name, info.clone());
                     if !named_struct.is_empty() {
                         pk.record_layouts.insert(named_struct.clone(), info);
