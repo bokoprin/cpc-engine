@@ -192,6 +192,22 @@ pub enum FeasibilityResult {
     Unknown,
 }
 
+/// For a single difference d = x - y, all constraints are upper or lower
+/// bounds on d. Widen before negation so i64::MIN remains exact.
+fn single_difference(cs: &[RelConstraint]) -> Option<FeasibilityResult> {
+    use RelConstraint::VarSubVarLe;
+    let VarSubVarLe(x, y, _) = cs.first()? else { return None };
+    let (mut lo, mut hi) = if x == y { (0, 0) } else { (i128::MIN, i128::MAX) };
+    for c in cs {
+        match c {
+            VarSubVarLe(a, b, k) if a == x && b == y => hi = hi.min(i128::from(*k)),
+            VarSubVarLe(a, b, k) if a == y && b == x => lo = lo.max(-i128::from(*k)),
+            _ => return None,
+        }
+    }
+    Some(if lo <= hi { FeasibilityResult::Sat } else { FeasibilityResult::Unsat })
+}
+
 /// Stage-2 multi-variable path feasibility checker:
 /// 1. Runs exact Difference-Bound Matrix (Zone) closure in O(V^3) to detect UNSAT relational cycles.
 /// 2. When `z3-ffi` feature is enabled, invokes a reused thread-local Z3 LIA solver with a 50ms timeout.
@@ -200,6 +216,9 @@ pub fn check_path_feasible(constraints: &[RelConstraint]) -> FeasibilityResult {
         return FeasibilityResult::Sat;
     }
 
+    if let Some(result) = single_difference(constraints) {
+        return result;
+    }
     let mut zone = crate::abstract_interp::ZoneDomain::new();
     let mut neq_checks: Vec<(&str, i64)> = Vec::new();
     for c in constraints {
@@ -506,6 +525,17 @@ mod tests {
             LinearConstraint::Gt(0),
             LinearConstraint::Eq(0),
         ]));
+    }
+
+    #[test]
+    fn exact_difference_handles_reversal_and_falls_back_on_mixed_inputs() {
+        use FeasibilityResult::{Sat, Unsat};
+        let d = |a: &str, b: &str, k| RelConstraint::VarSubVarLe(a.into(), b.into(), k);
+        assert_eq!(single_difference(&[d("a", "a", -1)]), Some(Unsat));
+        assert_eq!(single_difference(&[d("a", "a", 0)]), Some(Sat));
+        assert_eq!(single_difference(&[d("a", "b", i64::MAX), d("b", "a", i64::MIN)]), Some(Unsat));
+        assert_eq!(single_difference(&[d("a", "b", 1), d("b", "c", 0)]), None);
+        assert_eq!(single_difference(&[d("a", "b", 1), RelConstraint::VarGeConst("a".into(), 0)]), None);
     }
 
     #[test]
