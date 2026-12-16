@@ -83,8 +83,8 @@ impl TuCache {
     pub fn hash_tu(cmd: &CompileCommand) -> Result<[u8; 32]> {
         let mut hasher = Hasher::new();
         hasher.update(&SHARD_MAGIC);
-        // Both front ends use this key. Discard shards with legacy destructor order and dispatch.
-        hasher.update(b"clang-metadata-v19\0");
+        // Discard cached pre-specialization names and syntactic temporary cleanup sites.
+        hasher.update(b"clang-metadata-v20\0");
         hasher.update(cmd.directory.to_string_lossy().as_bytes());
         hasher.update(&[0]);
         hasher.update(cmd.file.to_string_lossy().as_bytes());

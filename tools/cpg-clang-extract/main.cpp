@@ -910,7 +910,6 @@ class CpgExtractorVisitor {
     /// Calls an expression makes without writing them (the destructors `delete` runs, the
     /// constructors an implicit constructor runs), in the order they run after the expression.
     std::unordered_map<const Stmt*, std::vector<uint32_t>> stmt_extra_nids;
-    std::unordered_set<const ExprWithCleanups*> handled_cleanups;
     std::unordered_map<const Stmt*, uint32_t> expr_to_nid;
     std::unordered_map<std::string, uint32_t> func_nodes;
     uint32_t current_fn = SYM_NONE;
@@ -2311,7 +2310,7 @@ class CpgExtractorVisitor {
         if (Ctx.getDiagnostics().hasFatalErrorOccurred()) return;
         CFG::BuildOptions bo;
         bo.AddImplicitDtors = !has_err;
-        bo.AddTemporaryDtors = false;
+        bo.AddTemporaryDtors = !has_err;
         bo.PruneTriviallyFalseEdges = true;
         bo.AddInitializers = !has_err;
 
@@ -2396,6 +2395,12 @@ class CpgExtractorVisitor {
                     push_stmt(nids, cs->getStmt());
                 } else if (auto init = elem.getAs<CFGInitializer>()) {
                     push_stmt(nids, init->getInitializer()->getInit());
+                } else if (auto temporary = elem.getAs<CFGTemporaryDtor>()) {
+                    // Use actual cleanup sites. An elided return or a local initializer
+                    // may contain a bind expression without a separate destruction.
+                    const auto* bound = temporary->getBindTemporaryExpr();
+                    const auto end = bound->getEndLoc();
+                    dtor_effects(bound->getType(), fn_nid, get_span(SourceRange(end, end)), nids);
                 } else if (auto local = elem.getAs<CFGAutomaticObjDtor>()) {
                     // A local object is destroyed where its scope ends.
                     const Stmt* trigger = local->getTriggerStmt();
@@ -3207,14 +3212,14 @@ class CpgExtractorVisitor {
 
     /// A call the program makes without writing it (a destructor at the end of a scope, the
     /// constructors and destructors another one runs), as an implicit CallExpr node of `fn`.
-    uint32_t implicit_call(const FunctionDecl* fn, uint32_t parent_ast, Span sp, bool dynamic = false) {
+    uint32_t implicit_call(const FunctionDecl* fn, uint32_t parent_ast, Span sp, bool dynamic = false, bool exact = false) {
         const std::string name = fn->getQualifiedNameAsString();
         const uint32_t csym = S.intern(name);
         const uint32_t nid = S.add_node(NK_CallExpr, NF_IS_IMPLICIT | (dynamic ? NF_IS_INDIRECT : 0), csym, SYM_NONE, sp);
         S.edges_ast.emplace_back(parent_ast, nid);
         auto site = direct_call_site(nid, csym, fn, name);
         if (dynamic) {
-            site.is_indirect = pure_method(cast<CXXMethodDecl>(fn)) ? 2 : 1;
+            site.is_indirect = exact ? 3 : (pure_method(cast<CXXMethodDecl>(fn)) ? 2 : 1);
             site.dispatch_kind = DK_Virtual;
         } else {
             link_direct_call(nid, fn);
@@ -3348,7 +3353,16 @@ class CpgExtractorVisitor {
         const auto* def = rd ? rd->getDefinition() : nullptr;
         const auto* dtor = def ? def->getDestructor() : nullptr;
         if (!de->isArrayForm() && dtor && dtor->isVirtual()) {
-            run.push_back(implicit_call(dtor, parent_ast, sp, true));
+            // Reuse the same proof of an unmodified receiver as virtual methods.
+            // For a borrowed or reassigned pointer retain the full candidate set.
+            const auto* cls = receiver_class(de->getArgument());
+            const auto* known = cls ? cls->getDefinition() : nullptr;
+            const auto* target = known ? known->getDestructor() : nullptr;
+            if (target && !pure_method(target) && target->isVirtual() &&
+                (known == def || known->isDerivedFrom(def)))
+                run.push_back(implicit_call(target, parent_ast, sp, true, true));
+            else
+                run.push_back(implicit_call(dtor, parent_ast, sp, true));
         } else {
             dtor_effects(destroyed, parent_ast, sp, run);
         }
@@ -3356,34 +3370,8 @@ class CpgExtractorVisitor {
         extra.insert(extra.end(), run.begin(), run.end());
     }
 
-    /// The temporaries a full expression makes, appended to `out` in the order they are made. A
-    /// temporary bound to a reference lives as long as the reference: its scope destroys it.
-    static void collect_temporaries(const Stmt* st, std::vector<const CXXBindTemporaryExpr*>& out) {
-        if (!st || isa<LambdaExpr, BlockExpr>(st)) return;
-        if (const auto* mte = dyn_cast<MaterializeTemporaryExpr>(st)) {
-            if (mte->getExtendingDecl()) return;
-        }
-        for (const Stmt* child : st->children()) collect_temporaries(child, out);
-        if (const auto* bte = dyn_cast<CXXBindTemporaryExpr>(st)) out.push_back(bte);
-    }
-
-    /// The destructors of a full expression's temporaries, run where it ends, last made first.
-    void temporary_destructors(const ExprWithCleanups* ewc, uint32_t parent_ast) {
-        if (!handled_cleanups.insert(ewc).second) return;
-        std::vector<const CXXBindTemporaryExpr*> temps;
-        collect_temporaries(ewc->getSubExpr(), temps);
-        if (temps.empty()) return;
-        const Span at = get_span(SourceRange(ewc->getEndLoc(), ewc->getEndLoc()));
-        std::vector<uint32_t> run;
-        for (auto it = temps.rbegin(); it != temps.rend(); ++it) dtor_effects((*it)->getType(), parent_ast, at, run);
-        if (run.empty()) return;
-        auto& extra = stmt_extra_nids[ewc->getSubExpr()];
-        extra.insert(extra.end(), run.begin(), run.end());
-    }
-
     uint32_t visit_expr(const Expr* E, uint32_t parent_ast, bool is_write_ctx) {
         if (!E) return SYM_NONE;
-        if (const auto* ewc = dyn_cast<ExprWithCleanups>(E)) temporary_destructors(ewc, parent_ast);
         if (isa<UnaryExprOrTypeTraitExpr, CXXNoexceptExpr>(E->IgnoreParenImpCasts())) return SYM_NONE;
         E = E->IgnoreParens();
         // Clang shares the declaration expression across omitted arguments.
@@ -4357,7 +4345,15 @@ class CpgExtractorVisitor {
             }
             std::string qname = fd->getQualifiedNameAsString();
             std::string scoped_fn = is_static_fn ? (S.tu_name + "::" + qname) : qname;
-            uint32_t sym = S.intern(qname);
+            // Keep linkage and call lookup keyed by the canonical USR. The display
+            // name must also distinguish e.g. tag<1>() and tag<2>().
+            std::string display = qname;
+            if (fd->getTemplateSpecializationArgs()) {
+                display.clear();
+                llvm::raw_string_ostream os(display);
+                fd->getNameForDiagnostic(os, Ctx.getPrintingPolicy(), true);
+            }
+            uint32_t sym = S.intern(display);
             uint32_t ty = S.intern(fd->getType().getAsString());
             uint32_t nid = S.add_node(is_method ? NK_MethodDecl : NK_FunctionDecl, flags, sym, ty, sp);
             S.edges_ast.emplace_back(parent_ast, nid);

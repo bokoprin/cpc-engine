@@ -75,6 +75,14 @@ struct Owner {
 int helper(int x) { return x; }
 int over(int x) { return x; }
 int over(double x) { return (int)x; }
+template<int N> int tag() { return N; }
+int tags() { return tag<1>() + tag<2>(); }
+struct Token { ~Token() {} };
+Token make_token() { return Token{}; }
+void consume_token(const Token&) {}
+void use_token() { Token t = make_token(); consume_token(Token{}); }
+void choose_child() { Parent* p = new Child; delete p; }
+void replace_child(Parent* other) { Parent* p = new Child; p = other; delete p; }
 template <class T> T twice(T x) { return x + x; }
 
 int on_stack() { Widget w(3); return w.v_; }
@@ -440,8 +448,8 @@ fn signatures(front: Front) {
     match front {
         // Clang instantiates the template for each argument type.
         Front::Clang => {
-            assert_eq!(target_of("twice", 0), "twice:int (int)");
-            assert_eq!(target_of("twice", 1), "twice:double (double)");
+            assert_eq!(target_of("twice", 0), "twice<int>:int (int)");
+            assert_eq!(target_of("twice", 1), "twice<double>:double (double)");
         }
         Front::Fuzzy => {
             assert_eq!(target_of("twice", 0), "twice:T (T)");
@@ -533,4 +541,20 @@ fn clang_virtual_delete_and_fixed_base_destruction() {
 #[test]
 fn fuzzy_virtual_delete_and_fixed_base_destruction() {
     virtual_destruction(Front::Fuzzy);
+}
+
+#[test]
+fn clang_distinguishes_template_values_and_elided_temporaries() {
+    let g = export(Front::Clang, "value-identity");
+    let names: BTreeSet<_> = g.call_nodes("tags", "tag").into_iter()
+        .map(|id| g.nodes[&id][Csv::METHOD_FULL_NAME].clone()).collect();
+    assert_eq!(names, BTreeSet::from(["tag<1>:int (void)".into(), "tag<2>:int (void)".into()]));
+    assert!(g.call_nodes("make_token", "Token::~Token").is_empty());
+    assert_eq!(g.call_nodes("use_token", "Token::~Token").len(), 2);
+    let targets = |caller: &str| -> BTreeSet<String> {
+        g.edges.iter().filter(|(a, _, kind)| kind == "INDIRECT_CALL" && g.method_of(a) == caller)
+            .map(|(_, b, _)| unsigned(&g.nodes[b][Csv::FULL_NAME])).collect()
+    };
+    assert_eq!(targets("choose_child"), BTreeSet::from(["Child::~Child".into()]));
+    assert!(targets("replace_child").contains("Implicit::~Implicit"));
 }
