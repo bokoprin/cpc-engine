@@ -231,6 +231,7 @@ impl TuExtractor for FuzzyExtractor {
             pending_temps: Vec::new(),
             method_fields: FxHashSet::default(),
             raii_scopes: Vec::new(),
+            namespace: String::new(),
             current_record: None,
             current_record_bases: Vec::new(),
             active_catch_targets: Vec::new(),
@@ -238,6 +239,9 @@ impl TuExtractor for FuzzyExtractor {
             records: FxHashMap::default(),
             user_dtors: FxHashSet::default(),
             fn_sigs: FxHashMap::default(),
+            const_params: FxHashSet::default(),
+            const_calls: FxHashSet::default(),
+            const_methods: FxHashSet::default(),
             fn_keys: FxHashMap::default(),
             decl_types: FxHashMap::default(),
             call_args: FxHashMap::default(),
@@ -335,7 +339,8 @@ impl TuExtractor for FuzzyExtractor {
                 if ov.len() > 1 {
                     if let Some(&target) = ov
                         .iter()
-                        .find(|&&t| t.0 != caller_fn && !overloaded_callers.contains(&(t.0, cname.clone())))
+                        .filter(|&&t| t.0 != caller_fn && !overloaded_callers.contains(&(t.0, cname.clone())))
+                        .min_by_key(|t| !ctx.fn_keys.get(&t.0).is_some_and(|k| k.2))
                     {
                         ctx.b.add_edge(EdgeLayer::Call, call_nid, target);
                     }
@@ -383,6 +388,7 @@ struct FuzzyLowerCtx<'a> {
     /// Inside a method, the fields its class (and bases) have: a bare use is `this->field`.
     method_fields: FxHashSet<String>,
     raii_scopes: Vec<Vec<(u32, u32, u8, String, Option<u32>)>>,
+    namespace: String,
     current_record: Option<String>,
     current_record_bases: Vec<String>,
     active_catch_targets: Vec<NodeId>,
@@ -395,6 +401,9 @@ struct FuzzyLowerCtx<'a> {
     fn_sigs: FxHashMap<u32, overload::Sig>,
     /// Function node -> (the overload key the linker matches calls with, internal linkage,
     /// whether the node is a definition).
+    const_params: FxHashSet<u32>,
+    const_calls: FxHashSet<u32>,
+    const_methods: FxHashSet<u32>,
     fn_keys: FxHashMap<u32, (String, bool, bool)>,
     /// Variable, parameter and field -> its full declared type (`Widget*`, `const char*`).
     decl_types: FxHashMap<String, String>,
@@ -563,6 +572,19 @@ impl<'a> FuzzyLowerCtx<'a> {
     #[allow(clippy::type_complexity)]
     fn choose_overload(&self, call: NodeId, name: &str) -> Option<(Option<NodeId>, Option<(String, bool)>)> {
         let args = self.call_args.get(&call.0)?;
+        // For a const object the mutable overload is not viable. Limit the
+        // shortcut to one defined const method with no explicit arguments.
+        if args.is_empty() && self.const_calls.contains(&call.0) {
+            let mut methods = self.func_overloads.get(name)?.iter().filter(|id| {
+                self.const_methods.contains(&id.0)
+                    && self.fn_sigs.get(&id.0).is_some_and(|sig| sig.accepts_arity(0))
+            });
+            if let Some(&id) = methods.next() {
+                if methods.next().is_none() {
+                    return Some((Some(id), None));
+                }
+            }
+        }
         // (signature, node of this TU, key, internal linkage)
         let mut cands: Vec<(&overload::Sig, Option<NodeId>, String, bool)> = Vec::new();
         for &nid in self.func_overloads.get(name).map(Vec::as_slice).unwrap_or(&[]) {
@@ -935,6 +957,18 @@ impl<'a> FuzzyLowerCtx<'a> {
         })
     }
 
+    /// Search enclosing named namespaces from the innermost scope out.
+    fn namespace_function(&self, name: &str) -> Option<String> {
+        let mut scope = self.namespace.strip_suffix("::")?;
+        loop {
+            let key = format!("{}::{}", scope, name);
+            if self.func_overloads.contains_key(&key) {
+                return Some(key);
+            }
+            scope = scope.rsplit_once("::")?.0;
+        }
+    }
+
     /// Conservative ADL for one argument of a namespace-qualified record type.
     /// Do not override an ordinary definition, or guess across multiple namespaces.
     fn associated_function(&self, call: Node<'_>, name: &str) -> Option<String> {
@@ -947,13 +981,18 @@ impl<'a> FuzzyLowerCtx<'a> {
         if args.named_child_count() != 1 { return None; }
         let arg = args.named_child(0)?;
         if arg.kind() != "identifier" { return None; }
-        let ty = self.decl_types.get(self.text(arg))?;
+        let ty = self.decl_types.get(self.text(arg))?.trim_end_matches('&');
         let (ns, record) = ty.rsplit_once("::")?;
         if !is_simple_ident(record) || !ns.split("::").all(is_simple_ident) { return None; }
         let qual = format!("{}::{}", ns, name);
         let ids = self.func_overloads.get(&qual)?;
         let mut matches = ids.iter().filter(|id| {
-            self.fn_sigs.get(&id.0).is_some_and(|sig| sig.params.len() == 1 && sig.params[0] == *ty)
+            self.fn_keys.get(&id.0).is_some_and(|k| k.2)
+                && self.fn_sigs.get(&id.0).is_some_and(|sig| {
+                    if sig.params.len() != 1 { return false; }
+                    let param = sig.params[0].trim_end_matches('&');
+                    param == ty || param == record
+                })
         });
         matches.next()?;
         matches.next().is_none().then_some(qual)
@@ -1106,7 +1145,21 @@ impl<'a> FuzzyLowerCtx<'a> {
                     }
                 }
             }
-            "namespace_definition" | "linkage_specification" | "declaration_list"
+            "namespace_definition" => {
+                let old_len = self.namespace.len();
+                if let Some(name) = n.child_by_field_name("name") {
+                    let name = self.text(name).trim();
+                    if name.split("::").all(is_simple_ident) {
+                        self.namespace.push_str(name);
+                        self.namespace.push_str("::");
+                    }
+                }
+                if let Some(body) = n.child_by_field_name("body") {
+                    self.visit_top_level(body, parent);
+                }
+                self.namespace.truncate(old_len);
+            }
+            "linkage_specification" | "declaration_list"
             | "template_declaration" | "preproc_ifdef" | "preproc_if" | "preproc_else"
             | "preproc_elif" => {
                 let mut c = n.walk();
@@ -1478,6 +1531,8 @@ impl<'a> FuzzyLowerCtx<'a> {
         let is_in_record = self.current_record.as_deref().is_some_and(|r| !r.is_empty());
         let fn_name = if is_in_record && !raw_fn_name.is_empty() && !raw_fn_name.contains("::") {
             format!("{}::{}", self.current_record.as_deref().unwrap(), raw_fn_name)
+        } else if !is_in_record && is_simple_ident(&raw_fn_name) && !self.namespace.is_empty() {
+            format!("{}{}", self.namespace, raw_fn_name)
         } else {
             raw_fn_name.clone()
         };
@@ -1487,6 +1542,15 @@ impl<'a> FuzzyLowerCtx<'a> {
             .unwrap_or("");
         let raw_text = self.text(n);
         let mut flags = NodeFlags::IS_DEFINITION;
+        let is_const_method = find_child_kind_or_self(decl, "function_declarator").is_some_and(|fd| {
+            let mut cursor = fd.walk();
+            let found = fd.named_children(&mut cursor)
+                .any(|ch| ch.kind() == "type_qualifier" && self.text(ch) == "const");
+            found
+        });
+        if is_const_method {
+            flags |= NodeFlags::IS_CONST;
+        }
         let is_static_fn = raw_text.trim_start().starts_with("static ");
         if is_static_fn {
             flags |= NodeFlags::IS_STATIC;
@@ -1531,6 +1595,9 @@ impl<'a> FuzzyLowerCtx<'a> {
                 fn_name.clone()
             };
             self.register_overload(fn_nid, &usr_name, sig, is_static_fn, true);
+            if is_const_method {
+                self.const_methods.insert(fn_nid.0);
+            }
             let usr_key = self.fn_keys[&fn_nid.0].0.clone();
             let usr_sym = self.b.intern(&usr_key).0;
             let _ = param_arity;
@@ -1565,7 +1632,9 @@ impl<'a> FuzzyLowerCtx<'a> {
         let saved_bounds = std::mem::take(&mut self.active_bounds_guards);
         let saved_mul = std::mem::take(&mut self.active_mul_factors);
         self.current_fn = fn_nid.0;
-        if let Some((cls, _)) = fn_name.rsplit_once("::") {
+        let owner = fn_name.rsplit_once("::")
+            .filter(|(c, _)| self.current_record.is_some() || self.namespace.strip_suffix("::") != Some(*c));
+        if let Some((cls, _)) = owner {
             self.var_types.insert("this".to_string(), cls.to_string());
         } else if let Some(ref cls) = self.current_record {
             if !cls.is_empty() {
@@ -1573,7 +1642,7 @@ impl<'a> FuzzyLowerCtx<'a> {
             }
         }
         // Inside a method, the class's fields (and its bases') are in scope by their bare names.
-        let method_class = fn_name.rsplit_once("::").map(|(c, _)| short_type(c).to_string());
+        let method_class = owner.map(|(c, _)| short_type(c).to_string());
         let saved_decl_types = self.decl_types.clone();
         let saved_method_fields = std::mem::take(&mut self.method_fields);
         if let Some(cls) = method_class.as_deref().filter(|c| self.is_class(c)) {
@@ -1628,6 +1697,10 @@ impl<'a> FuzzyLowerCtx<'a> {
                         );
                         self.b.add_edge(EdgeLayer::Ast, fn_nid, pnid);
                         self.local_decls.insert(pname.clone(), pnid);
+                        let mut cursor = p.walk();
+                        if p.named_children(&mut cursor).any(|ch| ch.kind() == "type_qualifier" && self.text(ch) == "const") {
+                            self.const_params.insert(pnid.0);
+                        }
                         let scoped_param = format!("{}::{}", self.current_fn_name, pname);
                         let sp_sym = self.b.intern(&scoped_param).0;
                         self.b.add_symbol_usr(SymbolUsrMeta {
@@ -1727,7 +1800,10 @@ impl<'a> FuzzyLowerCtx<'a> {
                             .is_some_and(|r| r.has_dtor)
                         || (self.object_class(ty_str).is_some() && self.ctor_decl_args(ch).is_some()));
                 if ch.kind() == "function_declarator" && !is_cpp_ctor_decl {
-                    let fname = extract_declarator_name(ch, self.src);
+                    let mut fname = extract_declarator_name(ch, self.src);
+                    if is_global && !self.namespace.is_empty() && is_simple_ident(&fname) {
+                        fname.insert_str(0, &self.namespace);
+                    }
                     if !fname.is_empty() {
                         let fsym = self.b.intern(&fname);
                         let ftysym = if ty_str.is_empty() {
@@ -4178,7 +4254,10 @@ impl<'a> FuzzyLowerCtx<'a> {
                             .and_then(|f| f.rsplit_once("::"))
                             .map(|(c, _)| c.to_string()),
                     };
-                    if let Some(qual) = cls.and_then(|c| self.find_method(&c, &callee_clean)) {
+                    let member = cls.filter(|c| self.current_record.is_some()
+                        || self.namespace.strip_suffix("::") != Some(c.as_str()))
+                        .and_then(|c| self.find_method(&c, &callee_clean));
+                    if let Some(qual) = member.or_else(|| self.namespace_function(&callee_clean)) {
                         callee_clean = qual;
                     } else if let Some(qual) = self.associated_function(e, &callee_clean) {
                         callee_clean = qual;
@@ -4195,6 +4274,11 @@ impl<'a> FuzzyLowerCtx<'a> {
                     .add_node(NodeKind::CallExpr, flags, csym, SymbolId::NONE, self.span(e));
                 self.b.add_edge(EdgeLayer::Ast, parent, nid);
                 if let Some(obj) = member_obj {
+                    if obj.kind() == "identifier"
+                        && self.local_decls.get(self.text(obj)).is_some_and(|id| self.const_params.contains(&id.0))
+                    {
+                        self.const_calls.insert(nid.0);
+                    }
                     if let Some(onid) = self.visit_expr(obj, nid, false) {
                         self.b.add_edge(EdgeLayer::Receiver, nid, onid);
                     }

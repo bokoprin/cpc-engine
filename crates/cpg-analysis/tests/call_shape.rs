@@ -43,6 +43,17 @@ void diamond() { Diamond d; }
 #include "parents.hpp"
 struct HeaderDiamond : HL, HR {};
 void header_diamond() { HeaderDiamond d; }
+struct Reading { int get() { return 1; } int get() const { return 2; } };
+int read_const(const Reading& r) { return r.get(); }
+int read_mutable(Reading& r) { return r.get(); }
+namespace outer {
+int pick(int x) { return x; }
+namespace inner {
+int pick(int x) { return 2*x; }
+int nested(int x) { return pick(x); }
+}
+int enclosing(int x) { return pick(x); }
+}
 namespace West { struct Mark {}; int choose(Mark); }
 namespace East { struct Mark {}; int choose(Mark); }
 int West::choose(West::Mark) { return 1; }
@@ -576,5 +587,13 @@ fn fuzzy_qualified_calls_and_unique_associated_namespace() {
             .map(|(_, b, _)| unsigned(&g.nodes[b][Csv::FULL_NAME])).collect()
     };
     assert_eq!(targets("fixed_rate"), BTreeSet::from(["Price::rate".to_string()]));
+    let offsets = |caller: &str| -> BTreeSet<_> {
+        g.edges.iter().filter(|(a, _, k)| k == "CALL" && g.method_of(a) == caller)
+            .map(|(_, b, _)| g.nodes[b][Csv::ORDER_OFFSET].parse::<usize>().unwrap()).collect()
+    };
+    assert_eq!(offsets("read_const"), BTreeSet::from([SOURCE.find("int get() const").unwrap()]));
+    assert_eq!(offsets("read_mutable"), BTreeSet::from([SOURCE.find("int get() {").unwrap()]));
+    assert_eq!(targets("outer::inner::nested"), BTreeSet::from(["outer::inner::pick".to_string()]));
+    assert_eq!(targets("outer::enclosing"), BTreeSet::from(["outer::pick".to_string()]));
     assert_eq!(targets("associated"), BTreeSet::from(["West::choose".to_string()]));
 }

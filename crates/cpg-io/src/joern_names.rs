@@ -7,7 +7,7 @@
 //! - A `METHOD`'s `FULL_NAME` is `name:signature`, which tells overloads and template instances apart;
 //!   a `CALL` names the `METHOD` it calls in `METHOD_FULL_NAME` and `SIGNATURE`.
 
-use cpg_core::{CsrView, EdgeLayer, MmapGraph, NodeId, NodeKind, SymbolId};
+use cpg_core::{CsrView, EdgeLayer, MmapGraph, NodeFlags, NodeId, NodeKind, SymbolId};
 use rustc_hash::FxHashMap;
 
 /// Whether the exporters label nodes of this kind `CALL`.
@@ -148,6 +148,7 @@ impl JoernNames {
         let kinds = graph.node_kinds();
         let syms = graph.node_syms();
         let types = graph.node_types();
+        let flags = graph.node_flags();
         let ast = graph.edge_layer_raw(EdgeLayer::Ast.as_u32());
         let is_method = |k: u8| k == NodeKind::FunctionDecl.as_u8() || k == NodeKind::MethodDecl.as_u8();
         let type_str = |t: SymbolId| if t == SymbolId::NONE { "" } else { graph.symbol_str(t) };
@@ -175,7 +176,8 @@ impl JoernNames {
                             .collect()
                     })
                     .unwrap_or_default();
-                format!("{} ({})", if ty.is_empty() { "ANY" } else { ty }, params.join(", "))
+                let suffix = if flags[i] & NodeFlags::IS_CONST != 0 { " const" } else { "" };
+                format!("{} ({}){}", if ty.is_empty() { "ANY" } else { ty }, params.join(", "), suffix)
             };
             full_names.insert(i as u32, format!("{}:{}", graph.symbol_str(syms[i]), sig));
             signatures.insert(i as u32, sig);
