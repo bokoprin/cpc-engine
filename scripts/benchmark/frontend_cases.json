@@ -1,0 +1,290 @@
+{
+  "cases": [
+    {
+      "source": "template<class T> int box(T v){return v?1:0;} template<> int box<int>(int v){return v+1;} int run(){return box(42);}",
+      "caller": "int run(){",
+      "dest": "template<> int box<int>(int v){",
+      "answer": 1,
+      "reason": "box(42)はT=intと型推論され、プライマリテンプレートではなく明示的特殊化box<int>(int)が直接呼出されるため到達可能。"
+    },
+    {
+      "source": "template<class T> struct Trait{static int code();}; template<class T> int Trait<T>::code(){return 1;} template<class T> struct Trait<T*>{static int code();}; template<class T> int Trait<T*>::code(){return 2;} int run(){return Trait<int>::code();}",
+      "caller": "int run(){",
+      "dest": "template<class T> int Trait<T*>::code(){",
+      "answer": 0,
+      "reason": "Trait<int>::code()は非ポインタ型intに対する実体化であり、プライマリテンプレート側が呼ばれるためポインタ型部分特殊化Trait<T*>::codeには到達しない。"
+    },
+    {
+      "source": "namespace Alpha{int pick();} namespace Beta{int pick();} int Alpha::pick(){return 1;} int Beta::pick(){return 2;} int entry(){using namespace Alpha; return Beta::pick();}",
+      "caller": "int entry(){",
+      "dest": "int Alpha::pick(){",
+      "answer": 0,
+      "reason": "using namespace Alphaが存在してもBeta::pick()は明示修飾によりBeta名前空間のpickを直接呼出すため、同名別名前空間のAlpha::pickには到達しない。"
+    },
+    {
+      "source": "namespace Left{struct Tag{}; int ping(Tag);} namespace Right{struct Tag{}; int ping(Tag);} int Left::ping(Left::Tag){return 1;} int Right::ping(Right::Tag){return 2;} int entry(){Left::Tag t; return ping(t);}",
+      "caller": "int entry(){",
+      "dest": "int Left::ping(Left::Tag){",
+      "answer": 1,
+      "reason": "ping(t)は実引数tの型Left::Tagに対する引数依存探索(ADL)によりLeft::ping(Left::Tag)へ解決されるため到達可能。"
+    },
+    {
+      "source": "int mix(int x){return x+1;} int mix(double x){return x>0?2:0;} int run(){short s=3; return mix(s);}",
+      "caller": "int run(){",
+      "dest": "int mix(int x){",
+      "answer": 1,
+      "reason": "shortからintへの整数昇格がdoubleへの標準変換よりオーバーロード解決で優先されるため、mix(int)に直接到達する。"
+    },
+    {
+      "source": "struct Box{int get(); int get() const;}; int Box::get(){return 1;} int Box::get() const{return 2;} int read(const Box& b){return b.get();}",
+      "caller": "int read(const Box& b){",
+      "dest": "int Box::get(){",
+      "answer": 0,
+      "reason": "const参照bに対するb.get()はconst修飾オーバーロードBox::get() constに解決され、非const版Box::get()には到達しない。"
+    },
+    {
+      "source": "struct Base{virtual int cost(); virtual ~Base()=default;}; struct Mid:Base{int cost() override;}; struct Leaf:Mid{int cost() override;}; int Base::cost(){return 1;} int Mid::cost(){return 2;} int Leaf::cost(){return 3;} int total(Base& b){return b.cost();}",
+      "caller": "int total(Base& b){",
+      "dest": "int Leaf::cost(){",
+      "answer": 1,
+      "reason": "Base&経由のb.cost()は仮想呼出しであり、動的型として継承階層のLeafを取り得るためLeaf::costの定義に到達可能。"
+    },
+    {
+      "source": "struct Base{virtual int step(); virtual ~Base()=default;}; struct Derived:Base{int step() override;}; int Base::step(){return 1;} int Derived::step(){return 2;} int run(Base* p){return p->Base::step();}",
+      "caller": "int run(Base* p){",
+      "dest": "int Derived::step(){",
+      "answer": 0,
+      "reason": "p->Base::step()は明示修飾により仮想ディスパッチを抑止してBase::stepを静的に直接呼出すため、Derived::stepには到達しない。"
+    },
+    {
+      "source": "struct Base{virtual int rate(); virtual ~Base()=default;}; struct Mid:Base{int rate() override final;}; struct Leaf:Mid{int tag();}; int Base::rate(){return 1;} int Mid::rate(){return 2;} int Leaf::tag(){return 3;} int quote(Leaf& l){return l.rate();}",
+      "caller": "int quote(Leaf& l){",
+      "dest": "int Mid::rate(){",
+      "answer": 1,
+      "reason": "Mid::rateはfinal指定された仮想関数オーバーライドであり、Midを継承するLeafの参照lに対するl.rate()はMid::rateに到達する。"
+    },
+    {
+      "source": "struct Base{virtual int work(int x); virtual ~Base()=default;}; struct Derived final:Base{int work(double x);}; int Base::work(int x){return x+1;} int Derived::work(double x){return x>0?2:0;} int invoke(Base& b){return b.work(5);}",
+      "caller": "int invoke(Base& b){",
+      "dest": "int Derived::work(double x){",
+      "answer": 0,
+      "reason": "finalクラスDerivedのwork(double)は引数型が異なりBase::work(int)をオーバーライドしていないため、Base&経由の仮想呼出しb.work(5)から到達しない。"
+    }
+  ],
+  "round2": [
+    {
+      "source": "namespace app::net{struct Packet{int id;};int inspect(const Packet& p){return p.id;}} int process(const app::net::Packet& pkt){return inspect(pkt);}",
+      "caller": "int process(const app::net::Packet& pkt){",
+      "dest": "int inspect(const Packet& p){",
+      "answer": 1,
+      "reason": "process内の非修飾呼出しinspect(pkt)は、実引数の型app::net::Packetに対するADLによりapp::net::inspectへ直接解決される。"
+    },
+    {
+      "source": "namespace core{int score(int base){return base+1;} namespace sub{int score(int local){return local*2;} int evaluate(int n){return score(n);}}}",
+      "caller": "int evaluate(int n){",
+      "dest": "int score(int base){",
+      "answer": 0,
+      "reason": "core::sub::evaluate内の非修飾呼出しscore(n)は内側名前空間のcore::sub::scoreに解決され、外側のcore::scoreには到達しない。"
+    },
+    {
+      "source": "struct Shape{virtual int area() const;}; struct Polygon:Shape{int area() const override;}; struct Triangle:Polygon{int area() const override;}; int Shape::area() const{return 0;} int Polygon::area() const{return 1;} int Triangle::area() const{return 3;} int measure(const Shape& s){return s.area();}",
+      "caller": "int measure(const Shape& s){",
+      "dest": "int Triangle::area() const{",
+      "answer": 1,
+      "reason": "measure内のs.area()は基底クラスShapeの参照を介した仮想呼出しであり、孫派生クラスTriangleのオーバーライド定義へ直接到達可能である。"
+    },
+    {
+      "source": "struct Engine{virtual int step(){return 1;}}; struct TurboEngine:Engine{int step() override;}; int TurboEngine::step(){return 5;} int tick(Engine* e){return e->Engine::step();}",
+      "caller": "int tick(Engine* e){",
+      "dest": "int TurboEngine::step(){",
+      "answer": 0,
+      "reason": "tick内のe->Engine::step()は修飾名による静的バインド呼出しのため仮想ディスパッチが抑制され、TurboEngine::stepには到達しない。"
+    },
+    {
+      "source": "struct Logger{int level() const{return 0;}}; struct VerboseLogger:Logger{int level() const;}; int VerboseLogger::level() const{return 2;} int readLevel(const Logger* lg){return lg->level();}",
+      "caller": "int readLevel(const Logger* lg){",
+      "dest": "int VerboseLogger::level() const{",
+      "answer": 0,
+      "reason": "Logger::levelは非仮想関数のため、const Logger*経由のlg->level()は静的にLogger::levelへ解決され、VerboseLogger::levelには到達しない。"
+    },
+    {
+      "source": "int store(const int& lv){return lv;} int store(int&& rv){return rv+10;} int feed(int x){return store(x+1);}",
+      "caller": "int feed(int x){",
+      "dest": "int store(int&& rv){",
+      "answer": 1,
+      "reason": "feed内のstore(x+1)では実引数x+1がint型の右辺値(prvalue)であるため、const int&版より優先して右辺値参照オーバーロードstore(int&&)が選択される。"
+    },
+    {
+      "source": "int encode(int i){return i;} int encode(double d){return static_cast<int>(d);} int encode(long l){return static_cast<int>(l);} int dispatchShort(short s){return encode(s);}",
+      "caller": "int dispatchShort(short s){",
+      "dest": "int encode(double d){",
+      "answer": 0,
+      "reason": "dispatchShort内のencode(s)ではshort型からint型への整数昇格が標準変換より優先されるためencode(int)が選択され、encode(double)には到達しない。"
+    },
+    {
+      "source": "struct Buffer{int v=7; int& at(){return v;} int at() const{return v;}}; int peek(const Buffer& b){return b.at();}",
+      "caller": "int peek(const Buffer& b){",
+      "dest": "int at() const{",
+      "answer": 1,
+      "reason": "peekの仮引数bはconst Buffer&型であるため、b.at()は非const版ではなくconst修飾されたメンバ関数オーバーロードint at() constへ直接解決される。"
+    },
+    {
+      "source": "struct Task{virtual int run()=0;}; struct NetTask final:Task{int run() override;}; struct DiskTask:Task{int run() override;}; int NetTask::run(){return 10;} int DiskTask::run(){return 20;} int execNet(NetTask* nt){return nt->run();}",
+      "caller": "int execNet(NetTask* nt){",
+      "dest": "int DiskTask::run(){",
+      "answer": 0,
+      "reason": "execNet内のnt->run()はfinal指定されたNetTask*に対する仮想呼出しであり、兄弟派生クラスであるDiskTask::runには到達しない。"
+    },
+    {
+      "source": "template<typename T> int normalize(T val){return static_cast<int>(val);} int normalize(int val){return val*2;} int applyNorm(int n){return normalize(n);}",
+      "caller": "int applyNorm(int n){",
+      "dest": "int normalize(int val){",
+      "answer": 1,
+      "reason": "applyNorm内のnormalize(n)ではテンプレート版と非テンプレート版がいずれもint型に完全一致するが、オーバーロード解決規則により非テンプレート関数int normalize(int val)が優先選択される。"
+    }
+  ],
+  "last": [
+    {
+      "source": "namespace alpha { struct Token { int v; }; int evaluate(Token t) { return t.v + 1; } } int evaluate(double d) { return static_cast<int>(d); } int entry_adl(alpha::Token t) { return evaluate(t); }",
+      "caller": "int entry_adl(alpha::Token t)",
+      "dest": "int evaluate(Token t)",
+      "answer": 1,
+      "reason": "引数tの型alpha::Tokenに対するADL（実引数依存探索）により、alpha::evaluate(Token)が候補に加わり直接呼び出されるため。"
+    },
+    {
+      "source": "namespace outer { int scale(int x) { return x * 2; } namespace inner { int scale(double x) { return static_cast<int>(x * 3.0); } int run_scale(int n) { return scale(n); } } }",
+      "caller": "int run_scale(int n)",
+      "dest": "int scale(int x)",
+      "answer": 0,
+      "reason": "非修飾名前探索は内側の名前空間outer::innerでscale(double)を見つけた時点で終了し、外側のouter::scale(int)は隠蔽されて呼び出されないため。"
+    },
+    {
+      "source": "namespace lib { namespace v1 { int compute(int old_val) { return old_val + 10; } } inline namespace v2 { int compute(int new_val) { return new_val + 20; } } } int client_call(int v) { return lib::compute(v); }",
+      "caller": "int client_call(int v)",
+      "dest": "int compute(int new_val)",
+      "answer": 1,
+      "reason": "v2はinline namespaceであるため、修飾呼び出しlib::compute(v)はlib::v2::compute(int)を直接探索して呼び出すため。"
+    },
+    {
+      "source": "namespace ext { int normalize(int val) { return val - 1; } } namespace app { using namespace ext; int normalize(double dval) { return static_cast<int>(dval); } int invoke_norm(int x) { return normalize(x); } }",
+      "caller": "int invoke_norm(int x)",
+      "dest": "int normalize(int val)",
+      "answer": 0,
+      "reason": "using namespace extによる名前は共通包含スコープであるグローバル名前空間で探索されるため、app内に直接宣言されたnormalize(double)が優先されext::normalize(int)は呼び出されないため。"
+    },
+    {
+      "source": "int convert_val(int a) { return a + 1; } int convert_val(double b) { return static_cast<int>(b) + 2; } int run_overload_pos(short s) { return convert_val(s); }",
+      "caller": "int run_overload_pos(short s)",
+      "dest": "int convert_val(int a)",
+      "answer": 1,
+      "reason": "short型引数sに対し、intへの変換は整数昇格でありdoubleへの標準変換より優先されるため、convert_val(int)が選択されるため。"
+    },
+    {
+      "source": "int classify(const int& lv) { return lv + 10; } int classify(int&& rv) { return rv + 20; } int forward_without_move(int&& r) { return classify(r); }",
+      "caller": "int forward_without_move(int&& r)",
+      "dest": "int classify(int&& rv)",
+      "answer": 0,
+      "reason": "右辺値参照パラメータrは名前を持つため式としては左辺値となり、std::moveなしではclassify(int&&)に束縛されずclassify(const int&)が選ばれるため。"
+    },
+    {
+      "source": "struct BaseSensor { virtual ~BaseSensor() = default; virtual int read() const { return 1; } }; struct TempSensor : BaseSensor { int read() const override { return 42; } }; int sample_sensor(const BaseSensor& s) { return s.read(); }",
+      "caller": "int sample_sensor(const BaseSensor& s)",
+      "dest": "int read() const override",
+      "answer": 1,
+      "reason": "BaseSensor::readは仮想関数であり、const BaseSensor&経由の呼び出しは動的ディスパッチにより派生クラスTempSensorのオーバーライド定義に直接到達し得るため。"
+    },
+    {
+      "source": "struct BaseWorker { int cost(int base_units) const { return base_units * 5; } }; struct FastWorker : BaseWorker { int cost(int fast_units) const { return fast_units * 2; } }; int estimate_cost(const BaseWorker& w, int u) { return w.cost(u); }",
+      "caller": "int estimate_cost(const BaseWorker& w, int u)",
+      "dest": "int cost(int fast_units) const",
+      "answer": 0,
+      "reason": "BaseWorker::costは非仮想関数であるため、const BaseWorker&経由の呼び出しは静的型に基づきBaseWorker::costへ解決され、派生クラスFastWorker::costには到達しないため。"
+    }
+  ],
+  "blind": [
+    {
+      "source": "struct S { int f() { return 1; } int f() const { return 2; } }; int g(const S& s) { return s.f(); }",
+      "caller": "int g(const S& s) {",
+      "dest": "int f() const {",
+      "answer": 1,
+      "reason": "const参照sに対するs.f()はconst版メンバ関数int f() constを直接呼び出すため。"
+    },
+    {
+      "source": "struct B { int get() { return 10; } int get() const { return 20; } }; int run(B& b) { return b.get(); }",
+      "caller": "int run(B& b) {",
+      "dest": "int get() const {",
+      "answer": 0,
+      "reason": "非const参照bに対するb.get()は非const版int get()を呼び出し、const版int get() constは呼び出さないため。"
+    },
+    {
+      "source": "struct C { int v() { return 0; } int v() const { return 3; } int k() const { return v(); } };",
+      "caller": "int k() const {",
+      "dest": "int v() const {",
+      "answer": 1,
+      "reason": "constメンバ関数k内のv()はconstなthis経由で解決され、const版int v() constを直接呼び出すため。"
+    },
+    {
+      "source": "struct D { int m() { return 4; } int m() const { return 5; } }; int h(const D* p) { return p->m(); }",
+      "caller": "int h(const D* p) {",
+      "dest": "int m() {",
+      "answer": 0,
+      "reason": "constポインタpに対するp->m()はconst版int m() constを呼び出し、非const版int m()は呼び出さないため。"
+    },
+    {
+      "source": "namespace a { int f(int x); } namespace b { int f(int x) { return x + 2; } int g(int x) { return a::f(x); } } int a::f(int x) { return x + 1; }",
+      "caller": "int g(int x) {",
+      "dest": "int a::f(int x) {",
+      "answer": 1,
+      "reason": "namespace b内のgが修飾名a::f(x)によりnamespace aの関数a::fを直接呼び出すため。"
+    },
+    {
+      "source": "namespace p { int h(); } namespace q { int h(); int call() { return h(); } } int p::h() { return 1; } int q::h() { return 2; }",
+      "caller": "int call() {",
+      "dest": "int p::h() {",
+      "answer": 0,
+      "reason": "namespace q内のcallが呼ぶ無修飾のh()はq::hに解決され、namespace pのp::hは呼び出さないため。"
+    },
+    {
+      "source": "namespace ns { struct X {}; int pick(X) { return 7; } } int use(ns::X x) { return pick(x); }",
+      "caller": "int use(ns::X x) {",
+      "dest": "int pick(X) {",
+      "answer": 1,
+      "reason": "引数xの型ns::Xに対するADLにより、use内のpick(x)はnamespace ns内のpickを直接呼び出すため。"
+    },
+    {
+      "source": "namespace a { int f(); namespace b { int f(); int g() { return f(); } } } int a::f() { return 1; } int a::b::f() { return 2; }",
+      "caller": "int g() {",
+      "dest": "int a::f() {",
+      "answer": 0,
+      "reason": "a::b::g内の無修飾呼び出しf()は内側namespaceのa::b::fに解決され、外側のa::fは呼び出さないため。"
+    },
+    {
+      "source": "int add(int x) { return x + 1; } double add(double x) { return x + 0.5; } double run(double v) { return add(v); }",
+      "caller": "double run(double v) {",
+      "dest": "double add(double x) {",
+      "answer": 1,
+      "reason": "double型の実引数vによるオーバーロード解決で、runはdouble add(double x)を直接呼び出すため。"
+    },
+    {
+      "source": "int leaf() { return 9; } int mid() { return leaf(); } int top() { return mid(); }",
+      "caller": "int top() {",
+      "dest": "int leaf() {",
+      "answer": 0,
+      "reason": "topはmidのみを直接呼び出し、leafはmid経由の間接的な推移呼び出しであって直接呼び出しではないため。"
+    },
+    {
+      "source": "struct M { static int sq(int x); }; int M::sq(int x) { return x * x; } int calc(int a) { return M::sq(a); }",
+      "caller": "int calc(int a) {",
+      "dest": "int M::sq(int x) {",
+      "answer": 1,
+      "reason": "calcが静的メンバ関数M::sqを修飾名M::sq(a)で直接呼び出すため。"
+    },
+    {
+      "source": "int op(int x) { return x; } int op(int x, int y) { return x + y; } int entry(int a) { return op(a); }",
+      "caller": "int entry(int a) {",
+      "dest": "int op(int x, int y) {",
+      "answer": 0,
+      "reason": "entry内のop(a)は1引数版int op(int x)を呼び出し、2引数版int op(int x, int y)は呼び出さないため。"
+    }
+  ]
+}
