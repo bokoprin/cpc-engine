@@ -43,6 +43,14 @@ void diamond() { Diamond d; }
 #include "parents.hpp"
 struct HeaderDiamond : HL, HR {};
 void header_diamond() { HeaderDiamond d; }
+namespace West { struct Mark {}; int choose(Mark); }
+namespace East { struct Mark {}; int choose(Mark); }
+int West::choose(West::Mark) { return 1; }
+int East::choose(East::Mark) { return 2; }
+int associated() { West::Mark m; return choose(m); }
+struct Price { virtual int rate() { return 1; } };
+struct Sale : Price { int rate() override { return 2; } };
+int fixed_rate(Price* p) { return p->Price::rate(); }
 struct Widget {
     explicit Widget(int v) : v_(v) { init(); }
     ~Widget() { fini(); }
@@ -557,4 +565,16 @@ fn clang_distinguishes_template_values_and_elided_temporaries() {
     };
     assert_eq!(targets("choose_child"), BTreeSet::from(["Child::~Child".into()]));
     assert!(targets("replace_child").contains("Implicit::~Implicit"));
+}
+
+#[test]
+fn fuzzy_qualified_calls_and_unique_associated_namespace() {
+    let g = export(Front::Fuzzy, "qualification");
+    let targets = |caller: &str| -> BTreeSet<_> {
+        g.edges.iter().filter(|(a, _, k)| (k == "CALL" || k == "INDIRECT_CALL")
+            && g.method_of(a) == caller)
+            .map(|(_, b, _)| unsigned(&g.nodes[b][Csv::FULL_NAME])).collect()
+    };
+    assert_eq!(targets("fixed_rate"), BTreeSet::from(["Price::rate".to_string()]));
+    assert_eq!(targets("associated"), BTreeSet::from(["West::choose".to_string()]));
 }

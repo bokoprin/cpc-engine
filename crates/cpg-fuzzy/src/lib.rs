@@ -86,7 +86,7 @@ impl FuzzyExtractor {
             .enumerate()
             .map(|(idx, cmd)| -> Result<(TuShard, bool)> {
                 let mut fcmd = cmd.clone();
-                fcmd.arguments.push("__cpg_fuzzy_v25__".to_string());
+                fcmd.arguments.push("__cpg_fuzzy_v26__".to_string());
                 let digest = TuCache::hash_tu(&fcmd)?;
                 if let Some(cached) = cache.load(&digest)? {
                     return Ok((cached, true));
@@ -933,6 +933,30 @@ impl<'a> FuzzyLowerCtx<'a> {
             "true" | "false" => "bool",
             _ => return None,
         })
+    }
+
+    /// Conservative ADL for one argument of a namespace-qualified record type.
+    /// Do not override an ordinary definition, or guess across multiple namespaces.
+    fn associated_function(&self, call: Node<'_>, name: &str) -> Option<String> {
+        if !is_simple_ident(name) || self.local_decls.contains_key(name)
+            || self.func_overloads.get(name).is_some_and(|ids|
+                ids.iter().any(|id| self.fn_keys.get(&id.0).is_some_and(|k| k.2))) {
+            return None;
+        }
+        let args = call.child_by_field_name("arguments")?;
+        if args.named_child_count() != 1 { return None; }
+        let arg = args.named_child(0)?;
+        if arg.kind() != "identifier" { return None; }
+        let ty = self.decl_types.get(self.text(arg))?;
+        let (ns, record) = ty.rsplit_once("::")?;
+        if !is_simple_ident(record) || !ns.split("::").all(is_simple_ident) { return None; }
+        let qual = format!("{}::{}", ns, name);
+        let ids = self.func_overloads.get(&qual)?;
+        let mut matches = ids.iter().filter(|id| {
+            self.fn_sigs.get(&id.0).is_some_and(|sig| sig.params.len() == 1 && sig.params[0] == *ty)
+        });
+        matches.next()?;
+        matches.next().is_none().then_some(qual)
     }
 
     /// The type of an expression, as far as declarations in reach tell it.
@@ -4107,12 +4131,15 @@ impl<'a> FuzzyLowerCtx<'a> {
                 let member_obj = (func_node.kind() == "field_expression")
                     .then(|| func_node.child_by_field_name("argument"))
                     .flatten();
-                let member_method = member_obj.and_then(|obj| {
+                let explicit = member_obj.and_then(|_| func_node.child_by_field_name("field"))
+                    .filter(|field| field.kind() == "qualified_identifier")
+                    .map(|field| self.text(field).trim().to_string());
+                let member_method = explicit.clone().or_else(|| member_obj.and_then(|obj| {
                     let m = self.text(func_node.child_by_field_name("field")?).trim();
                     let cls = clean_type_name(&self.expr_type(obj)?);
                     let cls = short_type(&cls);
                     self.is_class(cls).then(|| self.find_method(cls, m).unwrap_or_else(|| format!("{}::{}", cls, m)))
-                });
+                }));
                 let is_indirect = raw_callee.contains("->")
                     || raw_callee.contains('.')
                     || raw_callee.contains('[')
@@ -4153,6 +4180,8 @@ impl<'a> FuzzyLowerCtx<'a> {
                     };
                     if let Some(qual) = cls.and_then(|c| self.find_method(&c, &callee_clean)) {
                         callee_clean = qual;
+                    } else if let Some(qual) = self.associated_function(e, &callee_clean) {
+                        callee_clean = qual;
                     }
                 }
                 let csym = self.b.intern(&callee_clean);
@@ -4186,6 +4215,9 @@ impl<'a> FuzzyLowerCtx<'a> {
                     _pad: [0; 7],
                 };
 
+                if explicit.is_some() && !is_indirect {
+                    meta._pad[0] = CallSiteMeta::QUALIFIED_DIRECT;
+                }
                 let is_input_src = matches!(
                     callee_clean.as_str(),
                     "read" | "recv" | "recvfrom" | "fread" | "fgets" | "recv_msg" | "xQueueReceive"

@@ -186,9 +186,11 @@ impl JoernNames {
                 if k != NodeKind::CallExpr.as_u8() {
                     continue;
                 }
-                let targets: Vec<u32> =
-                    call.neighbors(NodeId(i as u32)).iter().map(|t| t.0).filter(|&t| is_method(kinds[t as usize])).collect();
-                if let [only] = targets[..] {
+                // A unique method is enough. Do not allocate a Vec for every CALL
+                // or enumerate more targets once ambiguity is established.
+                let mut targets = call.neighbors(NodeId(i as u32)).iter()
+                    .map(|t| t.0).filter(|&t| is_method(kinds[t as usize]));
+                if let (Some(only), None) = (targets.next(), targets.next()) {
                     call_targets.insert(i as u32, only);
                 }
             }

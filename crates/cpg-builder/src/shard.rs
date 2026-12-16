@@ -41,6 +41,9 @@ pub struct CallSiteMeta {
 }
 
 impl CallSiteMeta {
+    /// Low nibble of byte 49 for a statically qualified member call (p->Base::f()).
+    pub const QUALIFIED_DIRECT: u8 = 9;
+
     /// TUSHARD6 bytes 50..53 and SymbolUsrMeta bytes 13..16 encode the
     /// first 12 C parameters, two bits each. Unspecified types, old shards
     /// and C++ producers provide zeros. Only integer vs pointer conflicts
@@ -85,6 +88,7 @@ impl CallSiteMeta {
             6 => "member",
             7 => "index",
             8 => "expression",
+            Self::QUALIFIED_DIRECT => "qualified_direct",
             _ => "unknown",
         }
     }
